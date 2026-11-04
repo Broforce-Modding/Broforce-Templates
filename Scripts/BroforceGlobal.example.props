@@ -24,10 +24,10 @@
     <!-- For Thunderstore/r2modman: -->
     <!-- <BroforcePath>C:/Users/YourName/AppData/Roaming/r2modmanPlus-local/Broforce/profiles/Default/UMM</BroforcePath> -->
 
-    <!-- Close game before build to prevent file locking (default: true) -->
+    <!-- Close game when a build installs (default: true) -->
     <CloseBroforceOnBuild>true</CloseBroforceOnBuild>
 
-    <!-- Launch game via Steam after build (default: false) -->
+    <!-- Launch game after installing (default: false) -->
     <LaunchBroforceOnBuild>false</LaunchBroforceOnBuild>
 
     <!-- Use hard links for ModContent files - faster but DLL always copied (default: false) -->

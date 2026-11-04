@@ -58,7 +58,6 @@
     <BroforceInstallBackupRoot Condition="'$(BroforceInstallBackupRoot)' == ''">$(HOME)/.local/share/broforce-install-backup</BroforceInstallBackupRoot>
     <BroforceSessionStage Condition="'$(CLAUDE_SESSION_ID)' != ''">$(BroforceStageRoot)/$(CLAUDE_SESSION_ID)/UMM</BroforceSessionStage>
     <BroforceStageExists Condition="'$(BroforceSessionStage)' != '' AND Exists('$(BroforceSessionStage)')">true</BroforceStageExists>
-    <BroforceInstallLockWait Condition="'$(BroforceInstallLockWait)' == ''">120</BroforceInstallLockWait>
     <BroforceInstancesRoot Condition="'$(BroforceInstancesRoot)' == ''">$(HOME)/.local/share/broforce-gog/instances</BroforceInstancesRoot>
     <AllowStageRefs Condition="'$(AllowStageRefs)' == ''">false</AllowStageRefs>
     <RelaunchInstanceOnBuild Condition="'$(RelaunchInstanceOnBuild)' == '' AND '$(IsLinux)' == 'true' AND '$(CLAUDECODE)' != '' AND '$(CLAUDE_SESSION_ID)' != ''">true</RelaunchInstanceOnBuild>
@@ -177,15 +176,17 @@
   </Target>
 
   <Target Name="KillGameProcess" BeforeTargets="Build"
-          Condition="'$(CloseBroforceOnBuild)' == 'true' AND '$(IsWindows)' == 'true'">
+          Condition="'$(CloseBroforceOnBuild)' == 'true' AND '$(IsWindows)' == 'true' AND '$(SkipInstall)' != 'true'">
     <Exec Command="taskkill /f /t /im Broforce_beta.exe &gt;nul 2&gt;&amp;1"
           IgnoreExitCode="true"
           ContinueOnError="true" />
     <Message Text="Closed Broforce" Importance="high" Condition="'$(MSBuildLastTaskResult)' == 'true' AND '$(VerboseBuildOutput)' == 'true'" />
   </Target>
 
-  <Target Name="KillGameProcessLinux" BeforeTargets="Build"
-          Condition="'$(CloseBroforceOnBuild)' == 'true' AND '$(IsLinux)' == 'true'">
+  <!-- MSBuild still runs the AfterTargets hooks of a skipped target, hence the SkipInstall check -->
+  <!-- AfterTargets hooks run in declaration order, so this kill runs before LaunchGameLinux -->
+  <Target Name="KillGameProcessLinux" AfterTargets="InstallToGame"
+          Condition="'$(CloseBroforceOnBuild)' == 'true' AND '$(IsLinux)' == 'true' AND '$(SkipInstall)' != 'true'">
     <PropertyGroup>
       <_InstancesRootTrimmed Condition="'$(BroforceInstancesRoot)' != ''">$(BroforceInstancesRoot.TrimEnd('/'))</_InstancesRootTrimmed>
       <_InstanceSkip Condition="'$(_InstancesRootTrimmed)' != ''">cwd=`readlink /proc/%24p/cwd 2&gt;/dev/null`; case "%24cwd" in '$(_InstancesRootTrimmed)'|'$(_InstancesRootTrimmed)'/*) continue;; esac; </_InstanceSkip>
@@ -249,12 +250,8 @@
              Condition="Exists('$(XmlDocPath)') AND '$(VerboseBuildOutput)' == 'true'" />
   </Target>
 
-  <!-- Runs before the kill step so a LAUNCH=yes build reads the instance's state before the kill
-       (which skips instance processes under BroforceInstancesRoot anyway). Under
-       DeferInstanceRelaunch the post-build LaunchOnly run decides instead, so the check is skipped.
-       %24 is MSBuild's escape for a literal $. Exec rewrites every backslash in the command to a
-       forward slash, so nothing here may rely on one -->
-  <Target Name="CheckInstanceRelaunch" BeforeTargets="KillGameProcessLinux;InstallToGame"
+  <!-- %24 is MSBuild's escape for a literal $. Exec rewrites every backslash in the command to a forward slash -->
+  <Target Name="CheckInstanceRelaunch" BeforeTargets="InstallToGame"
           Condition="'$(IsLinux)' == 'true' AND '$(SkipInstall)' != 'true' AND '$(RelaunchInstanceOnBuild)' == 'true' AND '$(DeferInstanceRelaunch)' != 'true' AND '$(InstallTarget)' != 'custom'">
     <Exec Command="if command -v bf &gt;/dev/null 2&gt;&amp;1; then s=`bf instance &quot;$(CLAUDE_SESSION_ID)&quot; status 2&gt;/dev/null`; case &quot;%24s&quot; in running=1*) echo running;; *) echo stopped;; esac; else echo nobf; fi"
           ConsoleToMSBuild="true" IgnoreExitCode="true" StandardOutputImportance="low">
@@ -352,21 +349,21 @@
       <_InstallSwapPre Condition="'$(InstallTarget)' == 'default'">rm -rf '$(BroforceInstallBackupRoot)/$(InstallFolderName)'; if [ -e '$(InstallDir)' ]; then mkdir -p '$(BroforceInstallBackupRoot)'; mv '$(InstallDir)' '$(BroforceInstallBackupRoot)/$(InstallFolderName)'; fi</_InstallSwapPre>
       <_InstallSwapPre Condition="'$(InstallTarget)' != 'default'">rm -rf '$(InstallDir)'</_InstallSwapPre>
       <!-- The launcher composes from the stage under the stage's own lock, so take it for the removal -->
-      <_InstallSwapPost Condition="'$(InstallTarget)' == 'default' AND '$(InstallTo)' == 'default' AND '$(BroforceStageExists)' == 'true'">; exec 8&gt;'$(BroforceSessionStage)/.install.lock'; flock -E 76 -w $(BroforceInstallLockWait) 8 || exit %24?; rm -rf '$(BroforceSessionStage)/$(InstallKind)/$(InstallFolderName)'</_InstallSwapPost>
+      <_InstallSwapPost Condition="'$(InstallTarget)' == 'default' AND '$(InstallTo)' == 'default' AND '$(BroforceStageExists)' == 'true'">; exec 8&gt;'$(BroforceSessionStage)/.install.lock'; flock -E 76 -w 120 8 || exit %24?; rm -rf '$(BroforceSessionStage)/$(InstallKind)/$(InstallFolderName)'</_InstallSwapPost>
     </PropertyGroup>
 
     <!-- %24 is MSBuild's escape for a literal $; flock exits 75 (76 for the stage's lock) on a wait expiry -->
     <Exec Condition="'$(IsLinux)' == 'true'" IgnoreExitCode="true"
-          Command="set -e; mkdir -p '$(BroforceInstallRoot)'; exec 9&gt;'$(BroforceInstallRoot)/.install.lock'; flock -E 75 -w $(BroforceInstallLockWait) 9 || exit %24?; find '$(BroforceInstallRoot)/.install-staging' -mindepth 1 -maxdepth 1 -name '$(InstallFolderName).*' ! -path '$(_InstallStagingDir)' -mmin +60 -exec rm -rf {} + || true; mkdir -p '$(BroforceInstallRoot)/$(InstallKind)'; $(_InstallSwapPre); mv '$(_InstallStagingDir)' '$(InstallDir)'$(_InstallSwapPost)">
+          Command="set -e; mkdir -p '$(BroforceInstallRoot)'; exec 9&gt;'$(BroforceInstallRoot)/.install.lock'; flock -E 75 -w 120 9 || exit %24?; find '$(BroforceInstallRoot)/.install-staging' -mindepth 1 -maxdepth 1 -name '$(InstallFolderName).*' ! -path '$(_InstallStagingDir)' -mmin +60 -exec rm -rf {} + || true; mkdir -p '$(BroforceInstallRoot)/$(InstallKind)'; $(_InstallSwapPre); mv '$(_InstallStagingDir)' '$(InstallDir)'$(_InstallSwapPost)">
       <Output TaskParameter="ExitCode" PropertyName="_InstallSwapExit" />
     </Exec>
 
     <Error Code="BRO0006"
            Condition="'$(IsLinux)' == 'true' AND '$(_InstallSwapExit)' == '75'"
-           Text="Timed out after $(BroforceInstallLockWait)s waiting for .install.lock in $(BroforceInstallRoot). Nothing was installed." />
+           Text="Timed out after 120s waiting for .install.lock in $(BroforceInstallRoot). Nothing was installed." />
     <Error Code="BRO0006"
            Condition="'$(IsLinux)' == 'true' AND '$(_InstallSwapExit)' == '76'"
-           Text="Installed into $(InstallDir), then timed out after $(BroforceInstallLockWait)s waiting for .install.lock in $(BroforceSessionStage). This session's stage still holds its own $(InstallFolderName)." />
+           Text="Installed into $(InstallDir), then timed out after 120s waiting for .install.lock in $(BroforceSessionStage). This session's stage still holds its own $(InstallFolderName)." />
     <Error Code="BRO0007"
            Condition="'$(IsLinux)' == 'true' AND '$(_InstallSwapExit)' != '0' AND '$(_InstallSwapExit)' != '75' AND '$(_InstallSwapExit)' != '76'"
            Text="Installing into $(InstallDir) failed with exit code $(_InstallSwapExit)." />
@@ -409,7 +406,7 @@
   </Target>
 
   <Target Name="LaunchGame" AfterTargets="InstallToGame"
-          Condition="'$(LaunchBroforceOnBuild)' == 'true' AND '$(IsWindows)' == 'true'">
+          Condition="'$(LaunchBroforceOnBuild)' == 'true' AND '$(IsWindows)' == 'true' AND '$(SkipInstall)' != 'true'">
     <Exec Command="start &quot;&quot; &quot;steam://rungameid/274190&quot;"
           Condition="'$(LaunchArgs)' == ''" />
     <Exec Command="start &quot;&quot; &quot;steam://run/274190//$(LaunchArgs)/&quot;"
@@ -418,7 +415,7 @@
   </Target>
 
   <Target Name="LaunchGameLinux" AfterTargets="InstallToGame"
-          Condition="'$(LaunchBroforceOnBuild)' == 'true' AND '$(IsLinux)' == 'true'">
+          Condition="'$(LaunchBroforceOnBuild)' == 'true' AND '$(IsLinux)' == 'true' AND '$(SkipInstall)' != 'true'">
     <Exec Command="if command -v bf &gt;/dev/null 2&gt;&amp;1; then bf; else xdg-open steam://rungameid/274190; fi"
           Condition="'$(LaunchArgs)' == ''" />
     <Exec Command="if command -v bf &gt;/dev/null 2&gt;&amp;1; then bf $(LaunchArgs); else xdg-open 'steam://run/274190//$(LaunchArgs)/'; fi"

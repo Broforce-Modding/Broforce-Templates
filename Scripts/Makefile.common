@@ -30,16 +30,12 @@
 # Command-line variables:
 #   MSBUILD=<path>    - MSBuild binary to use
 #   LAUNCH=no         - Don't kill or launch the game
-#   INSTALL=no        - Don't copy built DLLs into the game directory
+#   INSTALL=no        - Build without installing, killing or launching the game
 #   INSTALL=default   - Install into the Default profile instead of this session's stage
 #   ALLOW_STAGE_REFS=1 - Let INSTALL=default proceed when the mod was compiled against a RocketLib or
 #                      BroMakerLib from this session's stage
 #   LAUNCH_ARGS="..." - Extra args forwarded to the launch command
 #   PROJECT=<name>    - Scope the cleanup targets to one discovered project
-#
-# In AUTO_DISCOVER mode and with a .sln SOLUTION, `build` and `rebuild` build every project with
-# launching disabled and then, unless LAUNCH=no, launch the game once through a separate
-# `/t:LaunchOnly` MSBuild invocation.
 
 # MSBuild configuration - override with: make MSBUILD="/path/to/msbuild" build
 # Detect if running in WSL (Windows Subsystem for Linux)
@@ -58,9 +54,8 @@ MSBUILD_FLAGS := /p:Configuration=Release /verbosity:minimal /nologo
 # $(call _MSB,<msbuild arguments>) - one msbuild run; a failure ends the recipe
 _MSB = "$(MSBUILD)" $(1) || exit $$?
 
-# Session stage used by unisolate; BROFORCE_STAGE_ROOT is a test override
-BROFORCE_STAGE_ROOT ?= $(HOME)/.local/share/broforce-stages
-_STAGE_DIR = $(BROFORCE_STAGE_ROOT)/$(CLAUDE_SESSION_ID)
+# Session stage used by unisolate
+_STAGE_DIR = $(HOME)/.local/share/broforce-stages/$(CLAUDE_SESSION_ID)
 
 # LAUNCH variable controls both kill and launch behavior
 # Usage: make build LAUNCH=no
@@ -131,7 +126,7 @@ _NO_LAUNCH_FLAGS := /p:CloseBroforceOnBuild=false /p:LaunchBroforceOnBuild=false
 # $(call _POST_BUILD,"<project>") - one msbuild run after building every project: launches the
 # game when LAUNCH is on, and relaunches this session's own game instance when one is running
 _POST_BUILD = $(call _MSB,$(1) /t:LaunchOnly $(MSBUILD_FLAGS) /p:CloseBroforceOnBuild=false /p:LaunchBroforceOnBuild=$(if $(_DO_LAUNCH),true,false) $(INSTALL_FLAGS) $(RELAUNCH_FLAGS) $(LAUNCH_ARGS_FLAGS))
-_DO_POST_BUILD := $(if $(_DO_LAUNCH)$(_DO_RELAUNCH),1)
+_DO_POST_BUILD := $(if $(filter no,$(INSTALL)),,$(if $(_DO_LAUNCH)$(_DO_RELAUNCH),1))
 
 # Code cleanup configuration (JetBrains ReSharper CLI)
 CLEANUP_SETTINGS ?= Scripts/BroforceMods.DotSettings
@@ -385,7 +380,7 @@ endif
 	@echo "Options:"
 	@echo "  LAUNCH=no               Don't kill or launch game"
 	@echo "  LAUNCH=yes              Kill and launch game"
-	@echo "  INSTALL=no              Don't copy DLL to game directory"
+	@echo "  INSTALL=no              Build without installing, killing or launching game"
 	@echo "  INSTALL=default         Install into the Default profile instead of this session's stage"
 	@echo "  ALLOW_STAGE_REFS=1      Let INSTALL=default proceed when the mod was compiled against a RocketLib or BroMakerLib from this session's stage"
 	@echo "  LAUNCH_ARGS=\"...\"       Forward extra args to the launch command"
@@ -395,7 +390,7 @@ endif
 	@echo "  make build                  Build everything, then launch the game unless LAUNCH=no"
 	@echo "  make build LAUNCH=no        Build without disrupting running game"
 	@echo "  make build LAUNCH=yes       Build and relaunch the game"
-	@echo "  make build INSTALL=no       Build without installing to game"
+	@echo "  make build INSTALL=no       Build without installing, killing or launching game"
 
 # Build targets - can be overridden by setting CUSTOM_BUILD=1 before including
 ifndef CUSTOM_BUILD
