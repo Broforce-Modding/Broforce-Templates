@@ -30,7 +30,7 @@
 #
 # Command-line variables:
 #   MSBUILD=<path>    - MSBuild binary to use
-#   LAUNCH=no         - Don't kill or launch the game, or relaunch this session's game instance
+#   LAUNCH=no         - Don't kill, launch or restart the user's game, or relaunch this session's game instance
 #   INSTALL=no        - Build without installing, killing or launching the game
 #   INSTALL=default   - Install into the Default profile instead of this session's stage
 #   ALLOW_STAGE_REFS=1 - Let INSTALL=default proceed when the mod was compiled against a RocketLib or
@@ -61,15 +61,13 @@ _STAGE_DIR = $(HOME)/.local/share/broforce-stages/$(CLAUDE_SESSION_ID)
 # LAUNCH variable controls both kill and launch behavior
 # Usage: make build LAUNCH=no
 ifeq ($(LAUNCH),no)
-    RELAUNCH_FLAGS := /p:RelaunchInstanceOnBuild=false
+    RELAUNCH_FLAGS := /p:RelaunchInstanceOnBuild=false /p:RestartUserGameOnPromotion=false
 endif
 ifndef CLAUDECODE
 ifneq ($(LAUNCH),no)
     _LAUNCH_ON := 1
 endif
 endif
-# Relaunching this session's own instance is Linux-only and needs both session variables, the
-# same conditions the RelaunchInstanceOnBuild default uses
 ifndef IS_WSL
 ifneq ($(OS),Windows_NT)
 ifneq ($(and $(strip $(CLAUDECODE)),$(strip $(CLAUDE_SESSION_ID))),)
@@ -113,7 +111,7 @@ endif
 _BUILD_ONLY_FLAGS := /p:CloseBroforceOnBuild=$(if $(_LAUNCH_ON),true,false) /p:LaunchBroforceOnBuild=false
 _BUILD_ONLY_FLAGS += /p:DeferInstanceRelaunch=true $(RELAUNCH_FLAGS)
 
-_NO_LAUNCH_FLAGS := /p:CloseBroforceOnBuild=false /p:LaunchBroforceOnBuild=false /p:RelaunchInstanceOnBuild=false
+_NO_LAUNCH_FLAGS := /p:CloseBroforceOnBuild=false /p:LaunchBroforceOnBuild=false /p:RelaunchInstanceOnBuild=false /p:RestartUserGameOnPromotion=false
 
 _POST_BUILD = $(call _MSB,$(1) /t:LaunchOnly $(MSBUILD_FLAGS) /p:CloseBroforceOnBuild=false /p:LaunchBroforceOnBuild=$(if $(_LAUNCH_ON),true,false) $(INSTALL_FLAGS) $(RELAUNCH_FLAGS) $(LAUNCH_ARGS_FLAGS))
 _DO_POST_BUILD := $(if $(filter no,$(INSTALL)),,$(if $(_LAUNCH_ON)$(_DO_RELAUNCH),1))
@@ -382,10 +380,10 @@ ifdef EXTRA_HELP
 endif
 	@echo ""
 	@echo "Options:"
-	@echo "  LAUNCH=no               Don't kill or launch game, or relaunch this session's game instance"
+	@echo "  LAUNCH=no               Don't kill or launch game, relaunch this session's game instance, or restart the game after INSTALL=default"
 	@echo "  LAUNCH=yes              Kill and launch game (never under a Claude Code session)"
 	@echo "  INSTALL=no              Build without installing, killing or launching game"
-	@echo "  INSTALL=default         Install into the Default profile instead of this session's stage"
+	@echo "  INSTALL=default         Install into the Default profile instead of this session's stage; under a Claude Code session, then restart the user's game visibly once at the end unless LAUNCH=no"
 	@echo "  ALLOW_STAGE_REFS=1      Let INSTALL=default proceed when the mod was compiled against a RocketLib or BroMakerLib from this session's stage"
 	@echo "  LAUNCH_ARGS=\"...\"       Forward extra args to the launch command"
 	@echo "  PROJECT=<name>          Scope cleanup to one project (AUTO_DISCOVER or PROJECTS)"

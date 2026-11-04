@@ -58,6 +58,8 @@
     <RelaunchInstanceOnBuild Condition="'$(RelaunchInstanceOnBuild)' == '' AND '$(IsLinux)' == 'true' AND '$(CLAUDECODE)' != '' AND '$(CLAUDE_SESSION_ID)' != ''">true</RelaunchInstanceOnBuild>
     <RelaunchInstanceOnBuild Condition="'$(RelaunchInstanceOnBuild)' == ''">false</RelaunchInstanceOnBuild>
     <DeferInstanceRelaunch Condition="'$(DeferInstanceRelaunch)' == ''">false</DeferInstanceRelaunch>
+    <RestartUserGameOnPromotion Condition="'$(RestartUserGameOnPromotion)' == '' AND '$(IsLinux)' == 'true' AND '$(CLAUDECODE)' != ''">true</RestartUserGameOnPromotion>
+    <RestartUserGameOnPromotion Condition="'$(RestartUserGameOnPromotion)' == ''">false</RestartUserGameOnPromotion>
 
     <BroforceInstallRoot Condition="'$(BroforceInstallRoot)' == '' AND '$(InstallTo)' == 'default'">$(BroforcePath)</BroforceInstallRoot>
     <BroforceInstallRoot Condition="'$(BroforceInstallRoot)' == '' AND '$(BroforceSessionStage)' != '' AND '$(CLAUDECODE)' != '' AND '$(IsLinux)' == 'true'">$(BroforceSessionStage)</BroforceInstallRoot>
@@ -65,6 +67,7 @@
     <InstallTarget Condition="'$(BroforceInstallRoot)' == '$(BroforcePath)'">default</InstallTarget>
     <InstallTarget Condition="'$(InstallTarget)' == '' AND '$(BroforceSessionStage)' != '' AND '$(BroforceInstallRoot)' == '$(BroforceSessionStage)'">stage</InstallTarget>
     <InstallTarget Condition="'$(InstallTarget)' == ''">custom</InstallTarget>
+    <_PromotesIntoDefault Condition="'$(InstallTo)' == 'default' AND '$(InstallTarget)' == 'default' AND '$(CLAUDE_SESSION_ID)' != ''">true</_PromotesIntoDefault>
   </PropertyGroup>
 
   <PropertyGroup>
@@ -365,7 +368,7 @@
            Text="Installing into $(InstallDir) failed with exit code $(_InstallSwapExit)." />
 
     <Message Importance="high"
-             Condition="'$(IsLinux)' == 'true' AND '$(_InstallSwapExit)' == '0' AND '$(InstallTo)' == 'default' AND '$(InstallTarget)' == 'default' AND '$(CLAUDE_SESSION_ID)' != ''"
+             Condition="'$(IsLinux)' == 'true' AND '$(_InstallSwapExit)' == '0' AND '$(_PromotesIntoDefault)' == 'true'"
              Text="Promoted $(InstallFolderName) into the Default profile ($(InstallDir)); any previous copy is in $(BroforceInstallBackupRoot)/$(InstallFolderName). Other builds in this session install into $(BroforceSessionStage)." />
     <Message Text="✓ Installed successfully" Importance="high" Condition="'$(VerboseBuildOutput)' == 'true'" />
     <Message Text="  Files: @(CopiedContentFiles->Count()) files" Importance="high" Condition="'$(VerboseBuildOutput)' == 'true'" />
@@ -401,6 +404,21 @@
              Text="Relaunched instance $(CLAUDE_SESSION_ID) on the new build. Call wait_for_game before the next inspector call." />
   </Target>
 
+  <Target Name="RestartUserGame" BeforeTargets="RelaunchInstance"
+          Condition="'$(RestartUserGameOnPromotion)' == 'true' AND '$(IsLinux)' == 'true' AND '$(_PromotesIntoDefault)' == 'true' AND '$(SkipInstall)' != 'true' AND '$(DeferInstanceRelaunch)' != 'true' AND ('$(_InstallSwapExit)' == '0' OR '$(_InstallSwapExit)' == '')">
+    <Exec Command="bf --kill; sleep 1; bf --visible $(LaunchArgs)" IgnoreExitCode="true">
+      <Output TaskParameter="ExitCode" PropertyName="_UserGameLaunchExit" />
+    </Exec>
+
+    <Warning Code="BRO0010"
+             Condition="'$(_UserGameLaunchExit)' != '0'"
+             Text="The mod is promoted into the Default profile, but bf --visible exited with code $(_UserGameLaunchExit), so the user's game may not have started." />
+
+    <Message Importance="high"
+             Condition="'$(_UserGameLaunchExit)' == '0'"
+             Text="Restarted the user's game on the Default profile." />
+  </Target>
+
   <Target Name="LaunchGame" AfterTargets="InstallToGame"
           Condition="'$(LaunchBroforceOnBuild)' == 'true' AND '$(IsWindows)' == 'true' AND '$(SkipInstall)' != 'true' AND '$(CLAUDECODE)' == ''">
     <Exec Command="start &quot;&quot; &quot;steam://rungameid/274190&quot;"
@@ -419,12 +437,10 @@
     <Message Text="Launching Broforce" Importance="high" Condition="'$(VerboseBuildOutput)' == 'true'" />
   </Target>
 
-  <!-- Launch the game, and relaunch this session's instance, without building or installing:
-       msbuild <csproj> /t:LaunchOnly /p:LaunchBroforceOnBuild=true -->
-  <Target Name="LaunchOnly" DependsOnTargets="CheckInstanceRelaunch;LaunchGame;LaunchGameLinux;RelaunchInstance">
+  <Target Name="LaunchOnly" DependsOnTargets="CheckInstanceRelaunch;LaunchGame;LaunchGameLinux;RestartUserGame;RelaunchInstance">
     <Warning Code="BRO0004"
-             Condition="('$(LaunchBroforceOnBuild)' != 'true' OR '$(CLAUDECODE)' != '') AND '$(RelaunchInstanceOnBuild)' != 'true'"
-             Text="LaunchOnly has nothing to do unless LaunchBroforceOnBuild=true is passed outside a Claude Code session or a running instance of this session is due a relaunch" />
+             Condition="('$(LaunchBroforceOnBuild)' != 'true' OR '$(CLAUDECODE)' != '') AND '$(RelaunchInstanceOnBuild)' != 'true' AND ('$(RestartUserGameOnPromotion)' != 'true' OR '$(_PromotesIntoDefault)' != 'true')"
+             Text="LaunchOnly has nothing to do unless LaunchBroforceOnBuild=true is passed outside a Claude Code session, a running instance of this session is due a relaunch, or InstallTo=default is passed under a session with RestartUserGameOnPromotion on" />
   </Target>
 
 </Project>
