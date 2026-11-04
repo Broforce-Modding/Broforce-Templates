@@ -7,7 +7,7 @@
 #
 # Build mode (set ONE before including):
 #   SOLUTION      - Solution or project file to build (single/solution build)
-#   AUTO_DISCOVER - Set to 1 to auto-discover projects matching Name/Name/Name.csproj
+#   AUTO_DISCOVER - Set to 1 to auto-discover projects matching Name/Name/Name.csproj or Name/Name.csproj
 #   PROJECTS      - Explicit <target>=<csproj> list for other layouts, paths relative to the repo root
 #   CUSTOM_BUILD  - Set to 1 to define your own build/clean/rebuild targets
 #
@@ -22,10 +22,7 @@
 #                        EXCLUDE := ExampleMod "Bro Template" mission-impossibro
 #   CLEANUP_SETTINGS - Path to ReSharper .DotSettings file (default: Scripts/BroforceMods.DotSettings)
 #   CLEANUP_PROFILE  - Cleanup profile name (default: BroforceMods)
-#   CLEANUP_EXCLUDE  - Paths or globs jb cleanupcode skips, relative to the solution and
-#                      separated by ";", no quotes even around spaces. In AUTO_DISCOVER repos
-#                      the solution sits in <Project>/, so entries start with the project
-#                      directory (e.g. Mod/Lib/**;Mod/Gen*.cs).
+#   CLEANUP_EXCLUDE  - ";"-separated paths or globs, relative to the solution, that jb cleanupcode skips; no quotes even around spaces
 #   JB               - jb binary (default: jb; override for dotnet local tools: JB="dotnet jb")
 #
 # Command-line variables:
@@ -213,7 +210,7 @@ ifeq ($(strip $(_PROJ_PAIRS)),)
 # Nothing discovered: fail before running MSBuild. `make help` still works.
 .PHONY: build build-no-launch clean rebuild
 build build-no-launch clean rebuild:
-	@echo "Error: no projects matching Name/Name/Name.csproj found"
+	@echo "Error: no projects matching Name/Name/Name.csproj or Name/Name.csproj found"
 	@exit 1
 
 else
@@ -274,16 +271,12 @@ _CLEANUP_PREFLIGHT = @L=$$($(_CLEANUP_LIST_CMD) 2>/dev/null); \
 	fi
 
 # jb cleanupcode needs a .sln for full C# transforms; a bare .csproj gets reformat-only.
-ifneq ($(strip $(PROJECTS)),)
 _SLN_FOR_CSPROJ = d="$$(dirname "$$f")"; b="$$(basename "$$f")"; sln=; \
 	      for c in "$$d|$$b" "$$(dirname "$$d")|$$(basename "$$d")/$$b"; do \
 	        for s in "$${c%%|*}"/*.sln; do \
 	          [ -f "$$s" ] && tr '\\' '/' < "$$s" | grep -qF "\"$${c\#*|}\"" && { sln="$$s"; break 2; }; \
 	        done; \
 	      done
-else
-_SLN_FOR_CSPROJ = sln="$$(dirname "$$(dirname "$$f")")/$$(basename "$$f" .csproj).sln"
-endif
 _RESOLVE_CLEANUP_TARGETS = while IFS= read -r f; do \
 	  case "$$f" in \
 	    *.sln) echo "$$f" ;; \
