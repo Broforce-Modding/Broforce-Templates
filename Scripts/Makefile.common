@@ -8,12 +8,13 @@
 # Build mode (set ONE before including):
 #   SOLUTION      - Solution or project file to build (single/solution build)
 #   AUTO_DISCOVER - Set to 1 to auto-discover projects matching Name/Name/Name.csproj
+#   PROJECTS      - Explicit <target>=<csproj> list for other layouts, paths relative to the repo root
 #   CUSTOM_BUILD  - Set to 1 to define your own build/clean/rebuild targets
 #
 # Optional variables:
 #   EXTRA_HELP       - Additional help text. Must be a canned recipe (define ... endef) whose
 #                      lines are @echo commands: it is expanded as recipe lines, so a plain
-#                      string would be run as a command. Auto-generated with AUTO_DISCOVER.
+#                      string would be run as a command. Auto-generated with AUTO_DISCOVER and PROJECTS.
 #   EXCLUDE          - Projects to skip during discovery (AUTO_DISCOVER only). Space-separated;
 #                      an entry matches either the project's directory/file name or its
 #                      kebab-case target name (lowercase, spaces to hyphens). Quote entries
@@ -29,13 +30,13 @@
 #
 # Command-line variables:
 #   MSBUILD=<path>    - MSBuild binary to use
-#   LAUNCH=no         - Don't kill or launch the game
+#   LAUNCH=no         - Don't kill or launch the game, or relaunch this session's game instance
 #   INSTALL=no        - Build without installing, killing or launching the game
 #   INSTALL=default   - Install into the Default profile instead of this session's stage
 #   ALLOW_STAGE_REFS=1 - Let INSTALL=default proceed when the mod was compiled against a RocketLib or
 #                      BroMakerLib from this session's stage
 #   LAUNCH_ARGS="..." - Extra args forwarded to the launch command
-#   PROJECT=<name>    - Scope the cleanup targets to one discovered project
+#   PROJECT=<name>    - Scope the cleanup targets to one discovered or listed project
 
 # MSBuild configuration - override with: make MSBUILD="/path/to/msbuild" build
 # Detect if running in WSL (Windows Subsystem for Linux)
@@ -59,16 +60,13 @@ _STAGE_DIR = $(HOME)/.local/share/broforce-stages/$(CLAUDE_SESSION_ID)
 
 # LAUNCH variable controls both kill and launch behavior
 # Usage: make build LAUNCH=no
-ifdef CLAUDECODE
-    LAUNCH ?= no
+ifeq ($(LAUNCH),no)
+    RELAUNCH_FLAGS := /p:RelaunchInstanceOnBuild=false
 endif
-
-# An explicit LAUNCH=no also turns off relaunching this session's own game instance; the
-# default LAUNCH=no above leaves it on
-ifneq ($(filter command line environment,$(origin LAUNCH)),)
-    ifeq ($(LAUNCH),no)
-        RELAUNCH_FLAGS := /p:RelaunchInstanceOnBuild=false
-    endif
+ifndef CLAUDECODE
+ifneq ($(LAUNCH),no)
+    _LAUNCH_ON := 1
+endif
 endif
 # Relaunching this session's own instance is Linux-only and needs both session variables, the
 # same conditions the RelaunchInstanceOnBuild default uses
@@ -80,10 +78,10 @@ endif
 endif
 endif
 
-ifeq ($(LAUNCH),no)
-    LAUNCH_FLAGS := /p:CloseBroforceOnBuild=false /p:LaunchBroforceOnBuild=false $(RELAUNCH_FLAGS)
-else
+ifdef _LAUNCH_ON
     LAUNCH_FLAGS := /p:CloseBroforceOnBuild=true /p:LaunchBroforceOnBuild=true
+else
+    LAUNCH_FLAGS := /p:CloseBroforceOnBuild=false /p:LaunchBroforceOnBuild=false $(RELAUNCH_FLAGS)
 endif
 
 # INSTALL variable controls where (or whether) the built DLL is installed
@@ -112,21 +110,13 @@ endif
 
 # Flags for the build half of build/rebuild: never launch from the build itself, and leave the
 # instance relaunch to the single run at the end
-ifeq ($(LAUNCH),no)
-    _BUILD_ONLY_FLAGS := /p:CloseBroforceOnBuild=false /p:LaunchBroforceOnBuild=false
-    _DO_LAUNCH :=
-else
-    _BUILD_ONLY_FLAGS := /p:CloseBroforceOnBuild=true /p:LaunchBroforceOnBuild=false
-    _DO_LAUNCH := 1
-endif
+_BUILD_ONLY_FLAGS := /p:CloseBroforceOnBuild=$(if $(_LAUNCH_ON),true,false) /p:LaunchBroforceOnBuild=false
 _BUILD_ONLY_FLAGS += /p:DeferInstanceRelaunch=true $(RELAUNCH_FLAGS)
 
 _NO_LAUNCH_FLAGS := /p:CloseBroforceOnBuild=false /p:LaunchBroforceOnBuild=false /p:RelaunchInstanceOnBuild=false
 
-# $(call _POST_BUILD,"<project>") - one msbuild run after building every project: launches the
-# game when LAUNCH is on, and relaunches this session's own game instance when one is running
-_POST_BUILD = $(call _MSB,$(1) /t:LaunchOnly $(MSBUILD_FLAGS) /p:CloseBroforceOnBuild=false /p:LaunchBroforceOnBuild=$(if $(_DO_LAUNCH),true,false) $(INSTALL_FLAGS) $(RELAUNCH_FLAGS) $(LAUNCH_ARGS_FLAGS))
-_DO_POST_BUILD := $(if $(filter no,$(INSTALL)),,$(if $(_DO_LAUNCH)$(_DO_RELAUNCH),1))
+_POST_BUILD = $(call _MSB,$(1) /t:LaunchOnly $(MSBUILD_FLAGS) /p:CloseBroforceOnBuild=false /p:LaunchBroforceOnBuild=$(if $(_LAUNCH_ON),true,false) $(INSTALL_FLAGS) $(RELAUNCH_FLAGS) $(LAUNCH_ARGS_FLAGS))
+_DO_POST_BUILD := $(if $(filter no,$(INSTALL)),,$(if $(_LAUNCH_ON)$(_DO_RELAUNCH),1))
 
 # Code cleanup configuration (JetBrains ReSharper CLI)
 CLEANUP_SETTINGS ?= Scripts/BroforceMods.DotSettings
@@ -152,14 +142,18 @@ IS_SOLUTION := $(filter %.sln,$(subst ",,$(SOLUTION)))
 # Default target shows help
 .DEFAULT_GOAL := help
 
-# Auto-discover projects matching Name/Name/Name.csproj convention
-ifdef AUTO_DISCOVER
+_PROJECT_TABLE := $(if $(strip $(PROJECTS))$(AUTO_DISCOVER),1)
+
+ifdef _PROJECT_TABLE
 CUSTOM_BUILD := 1
 
-# _PROJ_PAIRS holds one "target=path" word per project; spaces in the path are encoded as
-# 0x1f so each pair stays a single word for both make and the shell.
+# Spaces in a discovered path are encoded as 0x1f so each "target=path" pair stays one word for make and the shell
 _US := $(shell printf '\037')
 
+ifneq ($(strip $(PROJECTS)),)
+$(foreach p,$(PROJECTS),$(if $(and $(findstring =,$(p)),$(filter-out =% %=,$(p))),,$(error Error: PROJECTS entry '$(p)' is not <target>=<path>)))
+_PROJ_PAIRS := $(PROJECTS)
+else
 _PROJ_PAIRS := $(shell find . -maxdepth 3 -name '*.csproj' -type f 2>/dev/null | sort | \
   while IFS= read -r f; do \
     f="$${f#./}"; \
@@ -174,6 +168,7 @@ _PROJ_PAIRS := $(shell find . -maxdepth 3 -name '*.csproj' -type f 2>/dev/null |
     done; \
     $$skip || printf '%s=%s\n' "$$target" "$$(printf '%s' "$$f" | tr ' ' '\037')"; \
   done)
+endif
 
 DISCOVER_TARGETS := $(foreach p,$(_PROJ_PAIRS),$(firstword $(subst =, ,$(p))))
 
@@ -243,10 +238,10 @@ rebuild: clean
 
 endif # discovery non-empty
 
-endif # AUTO_DISCOVER
+endif # _PROJECT_TABLE
 
-# Solution mode has no discovery table; keep the cleanup recipes syntactically valid
-ifndef AUTO_DISCOVER
+# Solution mode has no project table; keep the cleanup recipes syntactically valid
+ifndef _PROJECT_TABLE
 _EACH_PROJECT = printf ''
 endif
 
@@ -260,7 +255,7 @@ _CHECK_SETTINGS = @test -f "$(CLEANUP_SETTINGS)" || { \
 	echo "Copy it from the Broforce-Templates repo: cp <Broforce-Templates>/Scripts/BroforceMods.DotSettings $(CLEANUP_SETTINGS)"; \
 	exit 1; }
 
-ifdef AUTO_DISCOVER
+ifdef _PROJECT_TABLE
 ifdef PROJECT
 _CLEANUP_LIST_CMD = $(_EACH_PROJECT) | awk -F'\t' '$$1 == "$(PROJECT)" {print $$2}'
 else
@@ -275,20 +270,29 @@ _CLEANUP_PREFLIGHT = @L=$$($(_CLEANUP_LIST_CMD) 2>/dev/null); \
 	  if [ -n "$(PROJECT)" ]; then \
 	    echo "Error: PROJECT='$(PROJECT)' not found. Run 'make help' to list available projects."; \
 	  else \
-	    echo "Error: no cleanup targets. Set SOLUTION or AUTO_DISCOVER before including Makefile.common."; \
+	    echo "Error: no cleanup targets. Set SOLUTION, AUTO_DISCOVER or PROJECTS before including Makefile.common."; \
 	  fi; \
 	  exit 1; \
 	fi
 
 # jb cleanupcode needs a .sln for full C# transforms; a bare .csproj gets reformat-only.
-# Map .csproj → sibling .sln when one exists; skip with a warning otherwise.
+ifneq ($(strip $(PROJECTS)),)
+_SLN_FOR_CSPROJ = d="$$(dirname "$$f")"; b="$$(basename "$$f")"; sln=; \
+	      for c in "$$d|$$b" "$$(dirname "$$d")|$$(basename "$$d")/$$b"; do \
+	        for s in "$${c%%|*}"/*.sln; do \
+	          [ -f "$$s" ] && tr '\\' '/' < "$$s" | grep -qF "\"$${c\#*|}\"" && { sln="$$s"; break 2; }; \
+	        done; \
+	      done
+else
+_SLN_FOR_CSPROJ = sln="$$(dirname "$$(dirname "$$f")")/$$(basename "$$f" .csproj).sln"
+endif
 _RESOLVE_CLEANUP_TARGETS = while IFS= read -r f; do \
 	  case "$$f" in \
 	    *.sln) echo "$$f" ;; \
 	    *.csproj) \
-	      sln="$$(dirname "$$(dirname "$$f")")/$$(basename "$$f" .csproj).sln"; \
+	      $(_SLN_FOR_CSPROJ); \
 	      if [ -f "$$sln" ]; then echo "$$sln"; \
-	      else echo "Skipping $$f: no sibling .sln found" >&2; fi ;; \
+	      else echo "Skipping $$f: no .sln found" >&2; fi ;; \
 	    *) echo "$$f" ;; \
 	  esac; \
 	done
@@ -300,7 +304,7 @@ cleanup:
 	$(_CHECK_JB)
 	$(_CHECK_SETTINGS)
 	$(_CLEANUP_PREFLIGHT)
-	@if [ -n "$(AUTO_DISCOVER)" ] && [ -z "$(PROJECT)" ] && [ -z "$(ALL)" ]; then \
+	@if [ -n "$(_PROJECT_TABLE)" ] && [ -z "$(PROJECT)" ] && [ -z "$(ALL)" ]; then \
 	  echo "Error: unscoped 'make cleanup' touches every project in this repo."; \
 	  echo "  Scope to one project:  make cleanup PROJECT=<name>"; \
 	  echo "  Or opt into all:       make cleanup ALL=1"; \
@@ -322,7 +326,7 @@ cleanup-changed:
 	  exit 0; \
 	fi; \
 	AUTO_PROJECT=; \
-	if [ -z "$(PROJECT)" ] && [ -n "$(AUTO_DISCOVER)" ]; then \
+	if [ -z "$(PROJECT)" ] && [ -n "$(_PROJECT_TABLE)" ]; then \
 	  DIRS=$$(echo "$$FILES" | awk -F/ '{print $$1}' | sort -u); \
 	  if [ "$$(echo "$$DIRS" | wc -l)" = "1" ]; then \
 	    AUTO_PROJECT=$$($(_EACH_PROJECT) | awk -F'\t' -v d="$$DIRS" '{ split($$2, p, "/"); if (p[1] == d) {print $$1; exit} }'); \
@@ -378,18 +382,18 @@ ifdef EXTRA_HELP
 endif
 	@echo ""
 	@echo "Options:"
-	@echo "  LAUNCH=no               Don't kill or launch game"
-	@echo "  LAUNCH=yes              Kill and launch game"
+	@echo "  LAUNCH=no               Don't kill or launch game, or relaunch this session's game instance"
+	@echo "  LAUNCH=yes              Kill and launch game (never under a Claude Code session)"
 	@echo "  INSTALL=no              Build without installing, killing or launching game"
 	@echo "  INSTALL=default         Install into the Default profile instead of this session's stage"
 	@echo "  ALLOW_STAGE_REFS=1      Let INSTALL=default proceed when the mod was compiled against a RocketLib or BroMakerLib from this session's stage"
 	@echo "  LAUNCH_ARGS=\"...\"       Forward extra args to the launch command"
-	@echo "  PROJECT=<name>          Scope cleanup to one project (AUTO_DISCOVER only)"
+	@echo "  PROJECT=<name>          Scope cleanup to one project (AUTO_DISCOVER or PROJECTS)"
 	@echo ""
 	@echo "Examples:"
-	@echo "  make build                  Build everything, then launch the game unless LAUNCH=no"
+	@echo "  make build                  Build everything, then launch the game (under a Claude Code session, relaunch its running instance) unless LAUNCH=no"
 	@echo "  make build LAUNCH=no        Build without disrupting running game"
-	@echo "  make build LAUNCH=yes       Build and relaunch the game"
+	@echo "  make build LAUNCH=yes       Build and relaunch the game (never under a Claude Code session)"
 	@echo "  make build INSTALL=no       Build without installing, killing or launching game"
 
 # Build targets - can be overridden by setting CUSTOM_BUILD=1 before including

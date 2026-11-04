@@ -17,11 +17,6 @@
   <!-- Import local props second (overrides global) -->
   <Import Project="$(LocalBroforceProps)" Condition="'$(LocalBroforceProps)' != ''" />
 
-  <PropertyGroup Condition="'$(CLAUDECODE)' != ''">
-    <CloseBroforceOnBuild>false</CloseBroforceOnBuild>
-    <LaunchBroforceOnBuild>false</LaunchBroforceOnBuild>
-  </PropertyGroup>
-
   <PropertyGroup>
     <!-- Windows default -->
     <BroforcePath Condition="'$(BroforcePath)' == '' AND '$(OS)' == 'Windows_NT'">C:\Program Files (x86)\Steam\steamapps\common\Broforce</BroforcePath>
@@ -175,8 +170,9 @@
            Text="This mod was compiled against the BroMakerLib in this session's stage ($(BroMakerLibPath)), so it must not be promoted into the Default profile. Promote BroMakerLib with INSTALL=default first and rebuild, or pass ALLOW_STAGE_REFS=1 to override." />
   </Target>
 
+  <!-- A /p: global overrides any property set here but not a target condition, hence CLAUDECODE in the kill and launch conditions -->
   <Target Name="KillGameProcess" BeforeTargets="Build"
-          Condition="'$(CloseBroforceOnBuild)' == 'true' AND '$(IsWindows)' == 'true' AND '$(SkipInstall)' != 'true'">
+          Condition="'$(CloseBroforceOnBuild)' == 'true' AND '$(IsWindows)' == 'true' AND '$(SkipInstall)' != 'true' AND '$(CLAUDECODE)' == ''">
     <Exec Command="taskkill /f /t /im Broforce_beta.exe &gt;nul 2&gt;&amp;1"
           IgnoreExitCode="true"
           ContinueOnError="true" />
@@ -186,7 +182,7 @@
   <!-- MSBuild still runs the AfterTargets hooks of a skipped target, hence the SkipInstall check -->
   <!-- AfterTargets hooks run in declaration order, so this kill runs before LaunchGameLinux -->
   <Target Name="KillGameProcessLinux" AfterTargets="InstallToGame"
-          Condition="'$(CloseBroforceOnBuild)' == 'true' AND '$(IsLinux)' == 'true' AND '$(SkipInstall)' != 'true'">
+          Condition="'$(CloseBroforceOnBuild)' == 'true' AND '$(IsLinux)' == 'true' AND '$(SkipInstall)' != 'true' AND '$(CLAUDECODE)' == ''">
     <PropertyGroup>
       <_InstancesRootTrimmed Condition="'$(BroforceInstancesRoot)' != ''">$(BroforceInstancesRoot.TrimEnd('/'))</_InstancesRootTrimmed>
       <_InstanceSkip Condition="'$(_InstancesRootTrimmed)' != ''">cwd=`readlink /proc/%24p/cwd 2&gt;/dev/null`; case "%24cwd" in '$(_InstancesRootTrimmed)'|'$(_InstancesRootTrimmed)'/*) continue;; esac; </_InstanceSkip>
@@ -406,7 +402,7 @@
   </Target>
 
   <Target Name="LaunchGame" AfterTargets="InstallToGame"
-          Condition="'$(LaunchBroforceOnBuild)' == 'true' AND '$(IsWindows)' == 'true' AND '$(SkipInstall)' != 'true'">
+          Condition="'$(LaunchBroforceOnBuild)' == 'true' AND '$(IsWindows)' == 'true' AND '$(SkipInstall)' != 'true' AND '$(CLAUDECODE)' == ''">
     <Exec Command="start &quot;&quot; &quot;steam://rungameid/274190&quot;"
           Condition="'$(LaunchArgs)' == ''" />
     <Exec Command="start &quot;&quot; &quot;steam://run/274190//$(LaunchArgs)/&quot;"
@@ -415,7 +411,7 @@
   </Target>
 
   <Target Name="LaunchGameLinux" AfterTargets="InstallToGame"
-          Condition="'$(LaunchBroforceOnBuild)' == 'true' AND '$(IsLinux)' == 'true' AND '$(SkipInstall)' != 'true'">
+          Condition="'$(LaunchBroforceOnBuild)' == 'true' AND '$(IsLinux)' == 'true' AND '$(SkipInstall)' != 'true' AND '$(CLAUDECODE)' == ''">
     <Exec Command="if command -v bf &gt;/dev/null 2&gt;&amp;1; then bf; else xdg-open steam://rungameid/274190; fi"
           Condition="'$(LaunchArgs)' == ''" />
     <Exec Command="if command -v bf &gt;/dev/null 2&gt;&amp;1; then bf $(LaunchArgs); else xdg-open 'steam://run/274190//$(LaunchArgs)/'; fi"
@@ -427,8 +423,8 @@
        msbuild <csproj> /t:LaunchOnly /p:LaunchBroforceOnBuild=true -->
   <Target Name="LaunchOnly" DependsOnTargets="CheckInstanceRelaunch;LaunchGame;LaunchGameLinux;RelaunchInstance">
     <Warning Code="BRO0004"
-             Condition="'$(LaunchBroforceOnBuild)' != 'true' AND '$(RelaunchInstanceOnBuild)' != 'true'"
-             Text="LaunchOnly has nothing to do unless LaunchBroforceOnBuild=true is passed or a running instance of this session is due a relaunch" />
+             Condition="('$(LaunchBroforceOnBuild)' != 'true' OR '$(CLAUDECODE)' != '') AND '$(RelaunchInstanceOnBuild)' != 'true'"
+             Text="LaunchOnly has nothing to do unless LaunchBroforceOnBuild=true is passed outside a Claude Code session or a running instance of this session is due a relaunch" />
   </Target>
 
 </Project>
