@@ -1,6 +1,10 @@
 """Tests for the create command - project creation from templates."""
 import json
 import os
+import re
+import shutil
+import stat
+import subprocess
 
 import pytest
 from typer.testing import CliRunner
@@ -181,3 +185,286 @@ class TestCreateBro:
         project_dir = create_env["repo"] / "TestBro"
         assert project_dir.is_dir()
         assert (project_dir / "TestBro" / "TestBro.csproj").exists()
+
+
+def _create(*args):
+    return runner.invoke(app, ["create", *args, "-a", "TestAuthor", "-o", "TestRepo", "-y", "--no-thunderstore"])
+
+
+# (path in the created repo, canonical path in Broforce-Templates)
+SHARED_FILES = [
+    ("Scripts/BroforceModBuild.targets", "Scripts/BroforceModBuild.targets"),
+    ("Scripts/Makefile.common", "Scripts/Makefile.common"),
+    ("Scripts/BroforceMods.DotSettings", "Scripts/BroforceMods.DotSettings"),
+    ("LocalBroforcePath.example.props", "Scripts/LocalBroforcePath.example.props"),
+    (".editorconfig", ".editorconfig"),
+]
+
+
+@pytest.fixture
+def bundle_env(create_env, tmp_path, monkeypatch):
+    """Templates read from a read-only bundle copy, as the Nix-installed bt does."""
+    bundle = tmp_path / "bundle"
+    real = create_env["templates_dir"]
+    for d in ("Mod Template", "Bro Template", "Wardrobe Template", "ThunderstorePackage"):
+        shutil.copytree(os.path.join(real, d), bundle / d, ignore=shutil.ignore_patterns("bin", "obj"))
+    (bundle / "Scripts").mkdir()
+    for _, canonical in SHARED_FILES:
+        target = bundle / canonical
+        shutil.copyfile(os.path.join(real, canonical), target)
+        target.chmod(stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH)
+    monkeypatch.setenv("BROFORCE_TEMPLATES_DIR", str(bundle))
+    return {**create_env, "bundle": bundle}
+
+
+class TestCreateSeedsBuildSystem:
+    def test_new_repo_gets_every_shared_file_and_a_makefile(self, bundle_env):
+        result = _create("-t", "mod", "-n", "TestMod")
+        assert result.exit_code == 0
+        repo = bundle_env["repo"]
+        for rel, _ in SHARED_FILES:
+            assert (repo / rel).is_file(), rel
+        makefile = (repo / "Makefile").read_text()
+        assert "PROJECT_NAME := TestRepo" in makefile
+        assert "AUTO_DISCOVER := 1" in makefile
+        assert "include Scripts/Makefile.common" in makefile
+        assert "SYNCED_REPOS" in result.output
+
+    def test_copies_are_user_writable_from_a_read_only_bundle(self, bundle_env):
+        _create("-t", "mod", "-n", "TestMod")
+        for rel, _ in SHARED_FILES:
+            assert (bundle_env["repo"] / rel).stat().st_mode & stat.S_IWUSR, rel
+
+    def test_existing_makefile_and_files_are_kept(self, bundle_env):
+        repo = bundle_env["repo"]
+        (repo / "Makefile").write_text("custom\n")
+        (repo / ".editorconfig").write_text("root = true\n")
+        _create("-t", "mod", "-n", "TestMod")
+        assert (repo / "Makefile").read_text() == "custom\n"
+        assert (repo / ".editorconfig").read_text() == "root = true\n"
+
+    def test_repo_with_targets_gets_nothing_else(self, bundle_env):
+        scripts = bundle_env["repo"] / "Scripts"
+        scripts.mkdir()
+        shutil.copyfile(bundle_env["bundle"] / "Scripts" / "BroforceModBuild.targets", scripts / "BroforceModBuild.targets")
+        result = _create("-t", "mod", "-n", "TestMod")
+        assert "already up-to-date" in result.output
+        assert not (scripts / "Makefile.common").exists()
+        assert not (bundle_env["repo"] / "Makefile").exists()
+
+    def test_prefers_the_canonical_checkout_over_the_bundle(self, bundle_env):
+        live = bundle_env["repos_parent"] / "Broforce-Templates" / "Scripts"
+        live.mkdir(parents=True)
+        (live / "BroforceModBuild.targets").write_text("<Project>live</Project>")
+        _create("-t", "mod", "-n", "TestMod")
+        assert (bundle_env["repo"] / "Scripts" / "BroforceModBuild.targets").read_text() == "<Project>live</Project>"
+
+    def test_copy_matching_the_canonical_checkout_is_up_to_date(self, bundle_env):
+        live = bundle_env["repos_parent"] / "Broforce-Templates" / "Scripts"
+        live.mkdir(parents=True)
+        (live / "BroforceModBuild.targets").write_text("<Project>live</Project>")
+        scripts = bundle_env["repo"] / "Scripts"
+        scripts.mkdir()
+        (scripts / "BroforceModBuild.targets").write_text("<Project>live</Project>")
+        result = _create("-t", "mod", "-n", "TestMod")
+        assert "already up-to-date" in result.output
+        assert "differs" not in result.output
+
+    def test_template_build_outputs_are_not_copied(self, bundle_env):
+        mod_content = bundle_env["bundle"] / "Mod Template" / "Mod Template" / "_ModContent"
+        (mod_content / "Mod Template.dll").write_bytes(b"stale")
+        _create("-t", "mod", "-n", "TestMod")
+        assert not list((bundle_env["repo"] / "TestMod").rglob("*.dll"))
+
+
+def _git_init(repo):
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+
+
+def _check_ignore(repo):
+    return subprocess.run(
+        ["git", "check-ignore", "-q", "--no-index", "LocalBroforcePath.props"], cwd=repo,
+    ).returncode == 0
+
+
+class TestCreateIgnoresLocalProps:
+    def test_new_repo_gets_a_gitignore_with_the_build_outputs(self, bundle_env):
+        repo = bundle_env["repo"]
+        _git_init(repo)
+        result = _create("-t", "mod", "-n", "TestMod")
+        assert result.exit_code == 0
+        assert (repo / ".gitignore").read_text().splitlines() == [
+            "LocalBroforcePath.props", "bin/", "obj/", "**/_ModContent/*.dll",
+        ]
+        assert _check_ignore(repo)
+        assert "Created .gitignore" in result.output
+        assert "Added LocalBroforcePath.props" not in result.output
+
+    def test_new_repo_that_is_not_a_git_checkout_still_gets_the_gitignore(self, bundle_env):
+        _create("-t", "bro", "-n", "TestBro")
+        assert "LocalBroforcePath.props" in (bundle_env["repo"] / ".gitignore").read_text().splitlines()
+
+    def test_existing_gitignore_without_the_line_gets_it_appended(self, bundle_env):
+        repo = bundle_env["repo"]
+        _git_init(repo)
+        original = b"*.vs/\r\nbin/\nlast-line-without-newline"
+        (repo / ".gitignore").write_bytes(original)
+        result = _create("-t", "mod", "-n", "TestMod")
+        data = (repo / ".gitignore").read_bytes()
+        assert data.startswith(original)
+        assert data[len(original):] == b"\nLocalBroforcePath.props\n"
+        assert _check_ignore(repo)
+        assert "Added LocalBroforcePath.props" in result.output
+
+    def test_existing_repo_with_targets_gets_the_line_too(self, bundle_env):
+        repo = bundle_env["repo"]
+        _git_init(repo)
+        scripts = repo / "Scripts"
+        scripts.mkdir()
+        shutil.copyfile(bundle_env["bundle"] / "Scripts" / "BroforceModBuild.targets", scripts / "BroforceModBuild.targets")
+        (repo / ".gitignore").write_text("obj/\n")
+        _create("-t", "mod", "-n", "TestMod")
+        assert (repo / ".gitignore").read_text() == "obj/\nLocalBroforcePath.props\n"
+
+    def test_repo_with_targets_and_no_gitignore_gets_one_with_only_the_line(self, bundle_env):
+        repo = bundle_env["repo"]
+        _git_init(repo)
+        scripts = repo / "Scripts"
+        scripts.mkdir()
+        shutil.copyfile(bundle_env["bundle"] / "Scripts" / "BroforceModBuild.targets", scripts / "BroforceModBuild.targets")
+        _create("-t", "mod", "-n", "TestMod")
+        assert (repo / ".gitignore").read_text() == "LocalBroforcePath.props\n"
+
+    def test_repo_already_ignoring_the_file_is_not_written(self, bundle_env):
+        repo = bundle_env["repo"]
+        _git_init(repo)
+        original = "# local\n*.props\n"
+        (repo / ".gitignore").write_text(original)
+        result = _create("-t", "mod", "-n", "TestMod")
+        assert (repo / ".gitignore").read_text() == original
+        assert "Added LocalBroforcePath.props" not in result.output
+
+    def test_ignore_only_under_a_subdirectory_still_appends_the_root_line(self, bundle_env):
+        repo = bundle_env["repo"]
+        _git_init(repo)
+        original = "BroMakerLib/LocalBroforcePath.props\n"
+        (repo / ".gitignore").write_text(original)
+        result = _create("-t", "mod", "-n", "TestMod")
+        assert (repo / ".gitignore").read_text() == original + "LocalBroforcePath.props\n"
+        assert _check_ignore(repo)
+        assert "Added LocalBroforcePath.props" in result.output
+
+    def test_wardrobe_does_not_touch_the_gitignore(self, bundle_env):
+        repo = bundle_env["repo"]
+        _git_init(repo)
+        _create("-t", "wardrobe", "-n", "TestWardrobe")
+        assert not (repo / ".gitignore").exists()
+
+
+class TestCreateNameRules:
+    @pytest.mark.parametrize("name", [
+        "Rambro's Mod", "R&D Mod", 'Quote"Mod', "Foo/Bar", "Foo\\Bar", "../Escaped", "..", "Mod.",
+        "Cash$(X) Mod", "-Mod", "Tab\tMod",
+    ])
+    def test_rejects_unusable_names_before_writing(self, create_env, name):
+        result = _create("-t", "mod", "-n", name)
+        assert result.exit_code == 1
+        assert "names may contain only" in result.output
+        assert list(create_env["repo"].iterdir()) == []
+        assert sorted(p.name for p in create_env["repos_parent"].iterdir()) == ["TestRepo"]
+
+    def test_hyphen_and_leading_digit_give_valid_identifiers(self, create_env):
+        result = _create("-t", "mod", "-n", "2Fast-Mod")
+        assert result.exit_code == 0
+        inner = create_env["repo"] / "2Fast-Mod" / "2Fast-Mod"
+        assert "namespace _2Fast_Mod" in (inner / "Main.cs").read_text(encoding="utf-8-sig")
+        assert "<RootNamespace>_2Fast_Mod</RootNamespace>" in (inner / "2Fast-Mod.csproj").read_text(encoding="utf-8-sig")
+        info = json.loads((inner / "_ModContent" / "Info.json").read_text(encoding="utf-8-sig"))
+        assert info["EntryMethod"] == "_2Fast_Mod.Main.Load"
+        assert info["Id"] == "2Fast-Mod"
+
+    def test_bro_class_name_drops_non_identifier_characters(self, create_env):
+        result = _create("-t", "bro", "-n", "Bro-Man 2")
+        assert result.exit_code == 0
+        inner = create_env["repo"] / "Bro-Man 2" / "Bro-Man 2"
+        assert (inner / "BroMan2.cs").exists()
+        assert "public class BroMan2 : CustomHero" in (inner / "BroMan2.cs").read_text(encoding="utf-8-sig")
+        assert '<Compile Include="BroMan2.cs"' in (inner / "Bro-Man 2.csproj").read_text(encoding="utf-8-sig")
+
+    @pytest.mark.parametrize("name", ["my cool mod", "My-Cool-Mod", "MY COOL MOD"])
+    def test_rejects_a_name_whose_make_target_is_taken(self, create_env, name):
+        (create_env["repo"] / "My Cool Mod").mkdir()
+        result = _create("-t", "mod", "-n", name)
+        assert result.exit_code == 1
+        assert "already has the make target 'my-cool-mod'" in result.output
+
+    @pytest.mark.parametrize("name", ["Build", "clean", "Cleanup-Changed", "help"])
+    def test_rejects_makefile_common_target_names(self, create_env, name):
+        result = _create("-t", "mod", "-n", name)
+        assert result.exit_code == 1
+        assert "is a Makefile.common target" in result.output
+
+    def test_author_is_json_escaped(self, create_env):
+        result = runner.invoke(app, [
+            "create", "-t", "mod", "-n", "TestMod", "-a", 'Al "AJ" \\ N',
+            "-o", "TestRepo", "-y", "--no-thunderstore",
+        ])
+        assert result.exit_code == 0
+        info = create_env["repo"] / "TestMod" / "TestMod" / "_ModContent" / "Info.json"
+        assert json.loads(info.read_text(encoding="utf-8-sig"))["Author"] == 'Al "AJ" \\ N'
+
+
+class TestCreateIntoProjectsListRepo:
+    @pytest.fixture
+    def projects_repo(self, create_env):
+        (create_env["repo"] / "Makefile").write_text(
+            "PROJECT_NAME := TestRepo\n\nPROJECTS := \\\n  one=One/src/One.csproj\n\ninclude Scripts/Makefile.common\n"
+        )
+        return create_env
+
+    def test_rejects_names_with_spaces(self, projects_repo):
+        result = _create("-t", "mod", "-n", "New Thing")
+        assert result.exit_code == 1
+        assert "PROJECTS" in result.output
+        assert not (projects_repo["repo"] / "New Thing").exists()
+
+    def test_prints_the_projects_entry_to_add(self, projects_repo):
+        result = _create("-t", "mod", "-n", "NewThing")
+        assert result.exit_code == 0
+        assert "newthing=NewThing/NewThing/NewThing.csproj" in result.output
+
+
+class TestCreateGuids:
+    TEMPLATE_GUIDS = {"52724136-162b-41e7-94f7-ea1e65b59a0c", "f637a9e4-6c18-40e6-834a-0a75c00103c5"}
+
+    def _guids(self, project_dir, name):
+        csproj = (project_dir / name / f"{name}.csproj").read_text(encoding="utf-8-sig")
+        sln = (project_dir / f"{name}.sln").read_text(encoding="utf-8-sig")
+        info = (project_dir / name / "Properties" / "AssemblyInfo.cs").read_text(encoding="utf-8-sig")
+        project_guid = re.search(r"<ProjectGuid>\{(.*?)\}</ProjectGuid>", csproj).group(1)
+        solution_guid = re.search(r"SolutionGuid = \{(.*?)\}", sln).group(1)
+        return project_guid, solution_guid, sln, info
+
+    @pytest.mark.parametrize("project_type", ["mod", "bro"])
+    def test_each_project_gets_fresh_consistent_guids(self, create_env, project_type):
+        _create("-t", project_type, "-n", "First")
+        _create("-t", project_type, "-n", "Second")
+        first = self._guids(create_env["repo"] / "First", "First")
+        second = self._guids(create_env["repo"] / "Second", "Second")
+        assert first[0] != second[0] and first[1] != second[1]
+        for project_guid, solution_guid, sln, info in (first, second):
+            assert project_guid.lower() not in self.TEMPLATE_GUIDS
+            assert sln.count(project_guid) == 5
+            assert re.search(rf'Guid\( ?"{project_guid.lower()}" ?\)', info)
+
+
+class TestCreateFromWorktree:
+    def test_creates_in_the_worktree_holding_cwd(self, create_env, monkeypatch):
+        worktree = create_env["repo"] / ".worktrees" / "wt"
+        (worktree / "Scripts").mkdir(parents=True)
+        monkeypatch.chdir(worktree)
+        result = runner.invoke(app, ["create", "-t", "mod", "-n", "WtMod", "-a", "A", "-y", "--no-thunderstore"])
+        assert result.exit_code == 0
+        assert (worktree / "WtMod" / "WtMod" / "WtMod.csproj").exists()
+        assert (worktree / "Releases" / "WtMod" / "Changelog.md").exists()
+        assert not (create_env["repo"] / "WtMod").exists()

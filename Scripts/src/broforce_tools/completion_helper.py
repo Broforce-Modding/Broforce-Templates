@@ -7,19 +7,20 @@ def emit_completions(mode: str) -> None:
     """Print one completion candidate per line for the given mode."""
     from .config import load_config
     from .paths import get_repos_parent, TemplatesDirNotFound
-    from .project import find_projects
+    from .project import find_projects, get_repos_to_search
 
     config = load_config()
     try:
         repos_parent = str(get_repos_parent())
     except TemplatesDirNotFound:
         return
-    repos = config.get('repos', [])
 
     if mode == 'repos':
-        for repo in repos:
+        for repo in config.get('repos', []):
             print(repo)
-    elif mode == 'init':
+        return
+    repos = get_repos_to_search(repos_parent)[0] or []
+    if mode == 'init':
         projects = find_projects(repos_parent, repos, exclude_with_metadata=True)
         for project in projects:
             print(project.name)

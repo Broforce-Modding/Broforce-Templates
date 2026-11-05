@@ -27,14 +27,17 @@ _broforce_tools_completions()
             if [[ "$prev" == "-t" ]] || [[ "$prev" == "--type" ]]; then
                 COMPREPLY=($(compgen -W "mod bro wardrobe" -- "$cur"))
             elif [[ "$prev" == "-o" ]] || [[ "$prev" == "--output-repo" ]]; then
+                compopt -o filenames 2>/dev/null
                 local IFS=$'\n'
-                COMPREPLY=($(compgen -W "$(_get_projects repos)" -- "$cur"))
+                COMPREPLY=($(compgen -W "$(_get_projects repos)" -- "$cur") $(compgen -d -- "$cur"))
             elif [[ "$cur" == -* ]]; then
                 COMPREPLY=($(compgen -W "-t --type -n --name -a --author -o --output-repo -r --with-rocketlib -y --non-interactive --no-thunderstore --help -h" -- "$cur"))
             fi
             ;;
         init-thunderstore)
-            if [[ "$cur" == -* ]]; then
+            if [[ "$prev" =~ ^(-n|--namespace|-d|--description|-w|--website-url|-p|--package-name)$ ]]; then
+                return 0
+            elif [[ "$cur" == -* ]]; then
                 COMPREPLY=($(compgen -W "-y --non-interactive -n --namespace -d --description -w --website-url -p --package-name --all-repos --help -h" -- "$cur"))
             else
                 compopt -o filenames 2>/dev/null
@@ -59,7 +62,7 @@ _broforce_tools_completions()
                 local IFS=$'\n'
                 COMPREPLY=($(compgen -W "$(_get_projects package)" -- "$cur"))
             elif [[ "$cur" == -* ]]; then
-                COMPREPLY=($(compgen -W "-y --non-interactive --all-repos --package-all --package --help -h" -- "$cur"))
+                COMPREPLY=($(compgen -W "-y --non-interactive --all-repos --package-all --package --allow-outdated-changelog --overwrite --keep-unreleased --update-deps --no-update-deps --add-missing-deps --no-add-missing-deps --help -h" -- "$cur"))
             fi
             ;;
         deps)
@@ -75,9 +78,13 @@ _broforce_tools_completions()
                 local changelog_subcommand="${COMP_WORDS[2]}"
                 case "$changelog_subcommand" in
                     add|show|edit)
+                        local i positional=0
+                        for ((i = 3; i < COMP_CWORD; i++)); do
+                            [[ "${COMP_WORDS[i]}" != -* ]] && positional=$((positional + 1))
+                        done
                         if [[ "$cur" == -* ]]; then
                             COMPREPLY=($(compgen -W "-y --non-interactive --all-repos --help -h" -- "$cur"))
-                        else
+                        elif [ "$positional" -eq 0 ]; then
                             compopt -o filenames 2>/dev/null
                             local IFS=$'\n'
                             COMPREPLY=($(compgen -W "$(_get_projects package)" -- "$cur"))
@@ -96,6 +103,13 @@ _broforce_tools_completions()
                     set)
                         if [ $COMP_CWORD -eq 3 ]; then
                             COMPREPLY=($(compgen -W "repos_parent release_dir templates_dir defaults.namespace defaults.website_url" -- "$cur"))
+                        fi
+                        ;;
+                    add-repo)
+                        if [ $COMP_CWORD -eq 3 ]; then
+                            compopt -o filenames 2>/dev/null
+                            local IFS=$'\n'
+                            COMPREPLY=($(compgen -d -- "$cur"))
                         fi
                         ;;
                     remove-repo)

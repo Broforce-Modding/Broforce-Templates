@@ -1,6 +1,10 @@
 """Shared test fixtures for broforce-tools."""
 import json
 import os
+import struct
+import subprocess
+import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -8,6 +12,7 @@ import pytest
 
 from broforce_tools import thunderstore
 
+SRC_DIR = Path(__file__).parent.parent / "src"
 FIXTURES_DIR = Path(__file__).parent.parent / "test-fixtures"
 FIXTURES_REPOS = FIXTURES_DIR / "repos"
 
@@ -17,6 +22,12 @@ STUB_DEPENDENCY_VERSIONS = {
     "BroMaker": "3.0.0",
     "DresserMod": "4.0.0",
 }
+
+
+def png_bytes(width: int = 256, height: int = 256) -> bytes:
+    """A PNG header with the given size: what bt reads of an icon."""
+    ihdr = struct.pack(">II", width, height) + b"\x08\x06\x00\x00\x00"
+    return b"\x89PNG\r\n\x1a\n" + struct.pack(">I", 13) + b"IHDR" + ihdr + b"\x00\x00\x00\x00"
 
 
 @pytest.fixture(autouse=True)
@@ -77,21 +88,72 @@ def tmp_mod_project(tmp_path):
 
 
 @pytest.fixture
-def tmp_bro_project(tmp_path):
-    """Create a minimal bro project structure in tmp_path."""
-    project = tmp_path / "TestBro"
-    modcontent = project / "_ModContent"
-    modcontent.mkdir(parents=True)
-
-    mod_json = {"Version": "1.0.0", "Name": "TestBro"}
-    (modcontent / "TestBro.mod.json").write_text(json.dumps(mod_json), encoding="utf-8")
-    (modcontent / "TestBro.dll").write_bytes(b"")
-
-    return project
-
-
-@pytest.fixture
 def isolated_config(tmp_path, monkeypatch):
     """Isolate config to a temp directory so tests don't touch real config."""
     monkeypatch.setenv("BROFORCE_CONFIG_DIR", str(tmp_path))
     return tmp_path
+
+
+def run_bt(args: list[str], cwd, timeout: float = 20, env: dict = None) -> subprocess.CompletedProcess:
+    """Run bt in a subprocess whose stdin is a pipe held open and never written, as an agent's shell holds it.
+
+    Fails the test when bt is still running after timeout, i.e. when it waits on stdin.
+    """
+    run_env = dict(os.environ, PYTHONPATH=str(SRC_DIR), COLUMNS="80", **(env or {}))
+    with tempfile.TemporaryFile(mode="w+") as out:
+        proc = subprocess.Popen([sys.executable, "-m", "broforce_tools", *args], cwd=str(cwd), env=run_env,
+                                stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT, text=True)
+        try:
+            proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+            out.seek(0)
+            pytest.fail(f"bt {' '.join(args)} was still waiting after {timeout}s:\n{out.read()}")
+        finally:
+            proc.stdin.close()
+        out.seek(0)
+        return subprocess.CompletedProcess(proc.args, proc.returncode, out.read(), None)
+
+
+def make_release(releases: Path, package_name: str, changelog: str = "## v1.0.0 (unreleased)\n- Initial\n",
+                 deps: list = None) -> Path:
+    """Thunderstore metadata in releases: manifest.json, README.md, a 256x256 icon.png and Changelog.md."""
+    releases.mkdir(parents=True)
+    (releases / "manifest.json").write_text(json.dumps({
+        "name": package_name, "author": "Tester", "version_number": "1.0.0", "website_url": "",
+        "description": "d", "dependencies": deps if deps is not None else [f"UMM-UMM-{STUB_DEPENDENCY_VERSIONS['UMM']}"],
+    }))
+    (releases / "README.md").write_text("r")
+    (releases / "icon.png").write_bytes(png_bytes())
+    (releases / "Changelog.md").write_text(changelog)
+    return releases
+
+
+def make_mod(repo: Path, name: str, changelog: str = "## v1.0.0 (unreleased)\n- Initial\n", manifest: bool = True,
+             release_folder: str = "Releases", deps: list = None) -> Path:
+    """A built mod project in repo, with Thunderstore metadata in <release_folder>/<name>/ unless manifest is False."""
+    modcontent = repo / name / "_ModContent"
+    modcontent.mkdir(parents=True)
+    (modcontent / "Info.json").write_text(json.dumps({"Id": name, "Version": "1.0.0"}))
+    (modcontent / f"{name}.dll").write_bytes(b"")
+    releases = repo / release_folder / name
+    if manifest:
+        make_release(releases, name.replace(" ", "_"), changelog, deps)
+    return releases
+
+
+@pytest.fixture
+def bt_env(tmp_path, monkeypatch):
+    """repos_parent/TestRepo with no projects yet, configured as bt's only repo; returns the repo path."""
+    repos_parent = tmp_path / "repos"
+    repo = repos_parent / "TestRepo"
+    repo.mkdir(parents=True)
+    config_dir = tmp_path / "config"
+    config_dir.mkdir()
+    (config_dir / "config.json").write_text(json.dumps({"repos": ["TestRepo"], "defaults": {"namespace": "Tester"}}))
+    monkeypatch.setenv("BROFORCE_CONFIG_DIR", str(config_dir))
+    monkeypatch.setenv("BROFORCE_REPOS_PARENT", str(repos_parent))
+    monkeypatch.setenv("BROFORCE_TEMPLATES_DIR", str(Path(__file__).parent.parent.parent))
+    monkeypatch.delenv("NO_COLOR", raising=False)
+    return repo

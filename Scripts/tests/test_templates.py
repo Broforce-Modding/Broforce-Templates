@@ -4,7 +4,9 @@ import stat
 import pytest
 
 from broforce_tools.templates import (
+    copy_file,
     copyanything,
+    regenerate_guids,
     find_props_file,
     find_replace,
     parse_props_file,
@@ -130,6 +132,61 @@ class TestCopyanything:
         copyanything(str(src), str(dst))
         dst_file = dst / "readonly.txt"
         assert dst_file.stat().st_mode & stat.S_IWUSR
+
+
+    def test_exclude_built_skips_assemblies(self, tmp_path):
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "Mod.dll").write_bytes(b"x")
+        (src / "Mod.pdb").write_bytes(b"x")
+        (src / "Info.json").write_text("{}")
+        copyanything(str(src), str(tmp_path / "plain"))
+        copyanything(str(src), str(tmp_path / "clean"), exclude_built=True)
+        assert (tmp_path / "plain" / "Mod.dll").exists()
+        assert sorted(p.name for p in (tmp_path / "clean").iterdir()) == ["Info.json"]
+
+
+class TestCopyFile:
+    def test_copy_of_a_read_only_file_is_writable(self, tmp_path):
+        src = tmp_path / "src.targets"
+        src.write_text("data")
+        src.chmod(stat.S_IRUSR)
+        dst = tmp_path / "dst.targets"
+        copy_file(str(src), str(dst))
+        assert dst.read_text() == "data"
+        assert dst.stat().st_mode & stat.S_IWUSR
+
+
+class TestRegenerateGuids:
+    OLD_PROJECT = "52724136-162B-41E7-94F7-EA1E65B59A0C"
+    OLD_SOLUTION = "082FDE00-FA5B-42E7-823D-6F1FA64169EF"
+    CSHARP_TYPE = "FAE04EC0-301F-11D3-BF4B-00C04F79EFBC"
+
+    def test_replaces_project_and_solution_guids_everywhere(self, tmp_path):
+        (tmp_path / "P.csproj").write_text(f"<ProjectGuid>{{{self.OLD_PROJECT}}}</ProjectGuid>")
+        (tmp_path / "P.sln").write_text(
+            f'Project("{{{self.CSHARP_TYPE}}}") = "P", "P.csproj", "{{{self.OLD_PROJECT}}}"\r\n'
+            f"{{{self.OLD_PROJECT}}}.Debug|Any CPU.ActiveCfg = Debug|Any CPU\r\n"
+            f"SolutionGuid = {{{self.OLD_SOLUTION}}}\r\n"
+        )
+        (tmp_path / "AssemblyInfo.cs").write_text(f'[assembly: Guid( "{self.OLD_PROJECT.lower()}" )]')
+        regenerate_guids(str(tmp_path))
+
+        csproj = (tmp_path / "P.csproj").read_text()
+        sln = (tmp_path / "P.sln").read_bytes().decode()
+        info = (tmp_path / "AssemblyInfo.cs").read_text()
+        new_project = csproj.split("{")[1].split("}")[0]
+        assert new_project != self.OLD_PROJECT and new_project == new_project.upper()
+        assert self.OLD_PROJECT not in sln and self.OLD_SOLUTION not in sln
+        assert sln.count(new_project) == 2
+        assert self.CSHARP_TYPE in sln
+        assert "\r\n" in sln
+        assert f'"{new_project.lower()}"' in info
+
+    def test_no_guids_leaves_files_alone(self, tmp_path):
+        (tmp_path / "a.cs").write_text("class A {}")
+        regenerate_guids(str(tmp_path))
+        assert (tmp_path / "a.cs").read_text() == "class A {}"
 
 
 class TestFindPropsFile:

@@ -6,6 +6,7 @@ import json
 import os
 import re
 import shutil
+import struct
 import tempfile
 import time
 import urllib.request
@@ -13,14 +14,14 @@ import xml.etree.ElementTree as ET
 import zipfile
 from typing import Optional
 
-import questionary
 import typer
 
-from . import __version__
+from . import __version__, prompts
+from .assembly import assembly_references
 from .colors import Colors, CHECK, WARNING_ICON, ARROW
 from .config import get_cache_file, get_defaults, get_release_dir
 from .paths import ensure_dir, get_cache_dir, get_templates_dir
-from .project import Project, detect_project_type, find_mod_metadata_dir
+from .project import CHANGELOG_NAMES, Project, detect_project_type, find_mod_metadata_dir
 from .project_types import PROJECT_TYPES
 from .templates import copyanything
 
@@ -36,6 +37,37 @@ CACHE_DURATION = 24 * 60 * 60
 FETCH_RETRY_INTERVAL = 10 * 60
 
 CACHE_SCHEMA = 2
+
+
+class PackageInputError(Exception):
+    pass
+
+
+class PromptCancelled(typer.Exit):
+    pass
+
+
+def read_text_file(path: str) -> str:
+    try:
+        with open(path, 'r', encoding='utf-8-sig') as f:
+            return f.read()
+    except UnicodeDecodeError as e:
+        raise PackageInputError(f"{path} is not UTF-8 (byte {e.start}: {e.reason}); re-save it as UTF-8") from e
+
+
+def read_json_file(path: str) -> dict:
+    try:
+        data = json.loads(read_text_file(path))
+    except json.JSONDecodeError as e:
+        raise PackageInputError(f"{path} is not valid JSON: {e}") from e
+    if not isinstance(data, dict):
+        raise PackageInputError(f"{path} does not hold a JSON object")
+    return data
+
+
+def write_json_file(path: str, data: dict) -> None:
+    with open(path, 'w', encoding='utf-8') as f:
+        json.dump(data, f, indent=2)
 
 
 class DependencyVersionsUnavailable(Exception):
@@ -116,16 +148,21 @@ def get_dependency_versions(force_refresh: bool = False) -> dict[str, str]:
     versions = {}
     fallbacks = []
     unavailable = []
+    now = time.time()
+    previous_fetched_at = cache_data.get('fetched_at') or {}
+    fetched_at = {}
     for dep_name, (namespace, package) in THUNDERSTORE_PACKAGES.items():
         version = fetch_thunderstore_version(namespace, package)
         if version:
             versions[dep_name] = version
+            fetched_at[dep_name] = now
             continue
 
         fallbacks.append(dep_name)
         previous = cached_versions.get(dep_name)
         if previous:
             versions[dep_name] = previous
+            fetched_at[dep_name] = previous_fetched_at.get(dep_name, cache_data.get('timestamp', now))
         else:
             unavailable.append(dep_name)
 
@@ -136,9 +173,10 @@ def get_dependency_versions(force_refresh: bool = False) -> dict[str, str]:
         ensure_dir(get_cache_dir())
         cache_data = {
             'schema': CACHE_SCHEMA,
-            'timestamp': time.time(),
+            'timestamp': now,
             'versions': versions,
             'fallbacks': fallbacks,
+            'fetched_at': fetched_at,
         }
         with open(cache_file, 'w', encoding='utf-8') as f:
             json.dump(cache_data, f, indent=2)
@@ -212,6 +250,15 @@ def get_csproj_references(csproj_path: str) -> list[str]:
     return [ref.get('Include', '') for ref in refs]
 
 
+def detect_dependencies(project_path: str, project_type: Optional[str]) -> list[str]:
+    dependencies = detect_dependencies_from_csproj(project_path)
+    dependencies_map = get_dependencies()
+    for dep_key in PROJECT_TYPES.get(project_type, {}).get("extra_dependencies", []):
+        if dependencies_map[dep_key] not in dependencies:
+            dependencies.append(dependencies_map[dep_key])
+    return dependencies
+
+
 def detect_dependencies_from_csproj(project_path: str) -> list[str]:
     """Detect RocketLib and BroMaker dependencies from the project's .csproj files."""
     dependencies_map = get_dependencies()
@@ -230,7 +277,7 @@ def detect_dependencies_from_csproj(project_path: str) -> list[str]:
 
 def find_changelog(releases_path: str) -> Optional[str]:
     """Find changelog file, checking both Changelog.md and CHANGELOG.md."""
-    for name in ['Changelog.md', 'CHANGELOG.md']:
+    for name in CHANGELOG_NAMES:
         path = os.path.join(releases_path, name)
         if os.path.exists(path):
             return path
@@ -277,32 +324,38 @@ def get_latest_version_entries(changelog_path: str) -> tuple[Optional[str], bool
         return (None, False, [])
 
     try:
-        with open(changelog_path, 'r', encoding='utf-8') as f:
-            content = f.read()
-
-        # Match first version header (with optional unreleased marker)
-        match = re.search(
-            r'##\s*v?(\d+\.\d+\.\d+)(.*?)\n(.*?)(?=\n##\s|$)',
-            content,
-            re.DOTALL
-        )
-        if not match:
-            return (None, False, [])
-
-        version = match.group(1)
-        header_rest = match.group(2).lower()
-        is_unreleased = 'unreleased' in header_rest
-        entries_text = match.group(3).strip()
-
-        entries = []
-        for line in entries_text.split('\n'):
-            line = line.strip()
-            if line and line.startswith('-'):
-                entries.append(line)
-
-        return (version, is_unreleased, entries)
-    except Exception:
+        return parse_changelog(read_text_file(changelog_path))
+    except (PackageInputError, OSError) as e:
+        print(f"{Colors.WARNING}Warning: {e}{Colors.ENDC}")
         return (None, False, [])
+
+
+def parse_changelog(content: str) -> tuple[Optional[str], bool, list[str]]:
+    match = re.search(
+        r'##\s*v?(\d+\.\d+\.\d+)(.*?)\n(.*?)(?=\n##\s|$)',
+        content,
+        re.DOTALL
+    )
+    if not match:
+        return (None, False, [])
+
+    version = match.group(1)
+    is_unreleased = 'unreleased' in match.group(2).lower()
+    entries = []
+    for line in match.group(3).strip().split('\n'):
+        line = line.strip()
+        if line and line.startswith('-'):
+            entries.append(line)
+
+    return (version, is_unreleased, entries)
+
+
+def next_unreleased_header(changelog_path: str) -> str:
+    version, _, _ = get_latest_version_entries(changelog_path)
+    parts = parse_version(version)
+    if not parts or len(parts) != 3:
+        return "## v1.0.0 (unreleased)"
+    return f"## v{parts[0]}.{parts[1]}.{parts[2] + 1} (unreleased)"
 
 
 def add_changelog_entry(changelog_path: str, entry: str) -> bool:
@@ -316,8 +369,7 @@ def add_changelog_entry(changelog_path: str, entry: str) -> bool:
         return False
 
     try:
-        with open(changelog_path, 'r', encoding='utf-8') as f:
-            lines = f.readlines()
+        lines = read_text_file(changelog_path).splitlines(keepends=True)
 
         for i, line in enumerate(lines):
             if line.startswith('##') and 'unreleased' in line.lower():
@@ -334,18 +386,6 @@ def add_changelog_entry(changelog_path: str, entry: str) -> bool:
         return False
 
 
-def find_dll_in_modcontent(modcontent_path: str) -> Optional[str]:
-    """Find DLL file in mod metadata folder (_Mod or _ModContent)."""
-    if not os.path.exists(modcontent_path):
-        return None
-
-    for file in os.listdir(modcontent_path):
-        if file.endswith('.dll'):
-            return os.path.join(modcontent_path, file)
-
-    return None
-
-
 def _find_metadata_file(dir_path: str, patterns: list[str]) -> Optional[str]:
     """Find first file matching any of the metadata patterns in a directory."""
     try:
@@ -356,27 +396,6 @@ def _find_metadata_file(dir_path: str, patterns: list[str]) -> Optional[str]:
     except (OSError, FileNotFoundError):
         pass
     return None
-
-
-def get_version_from_info_json(modcontent_path: str, project_type: str) -> Optional[str]:
-    """Get version from project metadata file (Info.json, .mod.json, etc.)."""
-    if not os.path.exists(modcontent_path):
-        return None
-
-    type_info = PROJECT_TYPES.get(project_type)
-    if not type_info or not type_info["version_file_label"]:
-        return None
-
-    version_file = _find_metadata_file(modcontent_path, type_info["metadata_patterns"])
-    if not version_file:
-        return None
-
-    try:
-        with open(version_file, 'r', encoding='utf-8') as f:
-            version_data = json.load(f)
-        return version_data.get('Version', None)
-    except Exception:
-        return None
 
 
 def parse_version(version: Optional[str]) -> Optional[tuple[int, ...]]:
@@ -420,40 +439,6 @@ def compare_versions(v1: Optional[str], v2: Optional[str]) -> int:
     return 0
 
 
-def sync_version_file(modcontent_path: str, project_type: str, target_version: str) -> tuple[bool, Optional[str]]:
-    """Sync version in metadata file (Info.json, .mod.json, etc.) with target version."""
-    if not os.path.exists(modcontent_path):
-        return (False, None)
-
-    type_info = PROJECT_TYPES.get(project_type)
-    if not type_info or not type_info["version_file_label"]:
-        return (False, None)
-
-    version_file = _find_metadata_file(modcontent_path, type_info["metadata_patterns"])
-    if not version_file:
-        return (False, None)
-
-    try:
-        with open(version_file, 'r', encoding='utf-8') as f:
-            version_data = json.load(f)
-
-        current_version = version_data.get('Version', '')
-
-        if current_version == target_version:
-            return (False, version_file)
-
-        version_data['Version'] = target_version
-
-        with open(version_file, 'w', encoding='utf-8') as f:
-            json.dump(version_data, f, indent=2)
-
-        return (True, version_file)
-
-    except Exception as e:
-        print(f"{Colors.WARNING}Warning: Could not sync version file: {e}{Colors.ENDC}")
-        return (False, version_file)
-
-
 def clear_cache() -> bool:
     """Clear the dependency cache file."""
     cache_file = get_cache_file()
@@ -488,14 +473,16 @@ def do_init_thunderstore(
     project_name = project.name
     print(f"{Colors.HEADER}Initializing Thunderstore metadata for '{project_name}'{Colors.ENDC}")
 
+    existing = project.get_releases_path(create=False)
+    if existing:
+        print(f"{Colors.FAIL}Error: '{project_name}' already has Thunderstore metadata: "
+              f"{os.path.join(existing, 'manifest.json')}{Colors.ENDC}")
+        raise typer.Exit(1)
+
     template_dir = get_templates_dir()
 
     project_path = project.project_dir
     releases_path = project.get_releases_path(create=True)
-
-    if not releases_path:
-        print(f"{Colors.FAIL}Error: Could not find releases path for '{project_name}'{Colors.ENDC}")
-        raise typer.Exit(1)
 
     if project.project_type:
         project_type = project.project_type
@@ -513,6 +500,12 @@ def do_init_thunderstore(
 
     missing: list[tuple[str, str]] = []
 
+    def ask(message: str, hint: str, **kwargs) -> str:
+        answer = prompts.text(message, hint, **kwargs)
+        if answer is None:
+            raise PromptCancelled()
+        return answer
+
     if namespace is not None:
         final_namespace = namespace
     elif non_interactive:
@@ -523,22 +516,16 @@ def do_init_thunderstore(
             final_namespace = ""
     else:
         print(f"\n{Colors.HEADER}Enter Thunderstore package information:{Colors.ENDC}")
+        hint = "Pass -n/--namespace" + (", or -y to use the configured default." if default_namespace else ".")
         if default_namespace:
-            final_namespace = questionary.text(
-                f"Namespace/Author [{default_namespace}]:",
-                default=default_namespace,
-                validate=lambda text: validate_package_name(text)[0] if text else True
-            ).ask()
-            if final_namespace is None:
-                raise typer.Exit()
+            final_namespace = ask(f"Namespace/Author [{default_namespace}]:", hint, default=default_namespace,
+                                  validate=lambda text: validate_package_name(text)[0] if text else True)
             if not final_namespace:
                 final_namespace = default_namespace
         else:
-            final_namespace = questionary.text(
-                "Namespace/Author (e.g., AlexNeargarder):",
-                validate=lambda text: validate_package_name(text)[0]
-            ).ask()
-            if final_namespace is None or not final_namespace:
+            final_namespace = ask("Namespace/Author (e.g., AlexNeargarder):", hint,
+                                  validate=lambda text: validate_package_name(text)[0])
+            if not final_namespace:
                 raise typer.Exit()
 
     suggested_name = sanitize_package_name(project_name)
@@ -547,15 +534,20 @@ def do_init_thunderstore(
     elif non_interactive:
         final_package_name = suggested_name
     else:
-        final_package_name = questionary.text(
-            f"Package name [{suggested_name}]:",
-            default=suggested_name,
-            validate=lambda text: validate_package_name(text)[0] if text else True
-        ).ask()
-        if final_package_name is None:
-            raise typer.Exit()
+        final_package_name = ask(f"Package name [{suggested_name}]:",
+                                 "Pass -p/--package-name, or -y to use the suggested name.",
+                                 default=suggested_name,
+                                 validate=lambda text: validate_package_name(text)[0] if text else True)
         if not final_package_name:
             final_package_name = suggested_name
+
+    for flag, label, value in (("-n/--namespace", "Namespace", final_namespace),
+                               ("-p/--package-name", "Package name", final_package_name)):
+        if value:
+            valid, rule = validate_package_name(value)
+            if not valid:
+                print(f"{Colors.FAIL}Error: {label} '{value}' ({flag}): {rule}{Colors.ENDC}")
+                raise typer.Exit(1)
 
     if description is not None:
         final_description = description
@@ -563,9 +555,7 @@ def do_init_thunderstore(
         missing.append(("--description / -d", "Package description (max 250 chars)"))
         final_description = ""
     else:
-        final_description = questionary.text("Description (max 250 chars):").ask()
-        if final_description is None:
-            raise typer.Exit()
+        final_description = ask("Description (max 250 chars):", "Pass -d/--description.")
 
     if len(final_description) > 250:
         print(f"{Colors.WARNING}Warning: Description truncated to 250 characters{Colors.ENDC}")
@@ -577,42 +567,35 @@ def do_init_thunderstore(
         final_website_url = default_website
     else:
         if default_website:
-            final_website_url = questionary.text(
-                f"Website/GitHub URL [{default_website}]:",
-                default=default_website
-            ).ask()
-            if final_website_url is None:
-                raise typer.Exit()
+            final_website_url = ask(f"Website/GitHub URL [{default_website}]:",
+                                    "Pass -w/--website-url, or -y to use the configured default.",
+                                    default=default_website)
             if not final_website_url:
                 final_website_url = default_website
         else:
-            final_website_url = questionary.text("Website/GitHub URL:").ask()
-            if final_website_url is None:
-                raise typer.Exit()
-            final_website_url = final_website_url or ""
+            final_website_url = ask("Website/GitHub URL:", "Pass -w/--website-url, or -y to leave it empty.")
 
     check_missing_required(missing)
 
+    existing_changelog = project.get_changelog_path()
     os.makedirs(releases_path, exist_ok=True)
 
     changelog_path = find_changelog(releases_path)
-    if not changelog_path:
+    if not changelog_path and existing_changelog:
+        changelog_path = os.path.join(releases_path, os.path.basename(existing_changelog))
+        shutil.move(existing_changelog, changelog_path)
+        print(f"{Colors.GREEN}Moved {existing_changelog} to {changelog_path}{Colors.ENDC}")
+    elif not changelog_path:
         changelog_path = os.path.join(releases_path, 'Changelog.md')
         print(f"{Colors.WARNING}Changelog not found, creating default{Colors.ENDC}")
         with open(changelog_path, 'w', encoding='utf-8') as f:
             f.write('## v1.0.0 (unreleased)\n- Initial release\n')
 
     try:
-        detected_deps = detect_dependencies_from_csproj(project_path)
+        detected_deps = detect_dependencies(project_path, project_type)
         dependencies = get_dependencies()
     except DependencyVersionsUnavailable as e:
         fail_dependency_versions(e)
-
-    type_info = PROJECT_TYPES.get(project_type, {})
-    for dep_key in type_info.get("extra_dependencies", []):
-        dep_str = dependencies.get(dep_key)
-        if dep_str and dep_str not in detected_deps:
-            detected_deps.append(dep_str)
 
     if len(detected_deps) > 1:
         print(f"{Colors.BLUE}Detected dependencies:{Colors.ENDC}")
@@ -702,6 +685,245 @@ def _copy_to_release_dir(zip_path: str, namespace: str, package_name: str) -> No
         print(f"{Colors.WARNING}Warning: Could not copy to release dir: {e}{Colors.ENDC}")
 
 
+PACKAGE_VERSION_RE = re.compile(r'^\d+\.\d+\.\d+$')
+
+
+def _dependency_parts(dep: str) -> tuple[str, str]:
+    name, _, version = dep.rpartition('-')
+    return name, version
+
+
+def _three_part(version: str) -> str:
+    return '.'.join(version.split('.')[:3])
+
+
+def _csproj_property(project_path: str, name: str) -> Optional[str]:
+    ns = {'msbuild': 'http://schemas.microsoft.com/developer/msbuild/2003'}
+    for csproj in find_csproj_files(project_path):
+        try:
+            root = ET.parse(csproj).getroot()
+        except ET.ParseError:
+            continue
+        for element in root.findall(f'.//msbuild:{name}', ns) + root.findall(f'.//{name}'):
+            if element.text and element.text.strip():
+                return element.text.strip()
+    return None
+
+
+def _expected_assemblies(project: Project, version_data: Optional[dict]) -> list[str]:
+    data = version_data or {}
+    if isinstance(data.get('AssemblyName'), str) and data['AssemblyName']:
+        return [data['AssemblyName']]
+    if isinstance(data.get('Assemblies'), list) and data['Assemblies']:
+        return [str(a) for a in data['Assemblies']]
+    assembly = _csproj_property(project.project_dir, 'AssemblyName')
+    return [f"{assembly or project.name}.dll"]
+
+
+def _stale_assembly_warnings(project_dir: str, dll_path: str) -> list[str]:
+    dll_name = os.path.basename(dll_path)
+    dll_mtime = os.path.getmtime(dll_path)
+    newer_build = None
+    newest_source = 0.0
+    for root, dirs, files in os.walk(project_dir):
+        in_bin = f"{os.sep}bin{os.sep}" in f"{root}{os.sep}"
+        dirs[:] = [d for d in dirs if d not in ('obj', '.vs', '.git')]
+        for f in files:
+            path = os.path.join(root, f)
+            if in_bin and f == dll_name and os.path.getmtime(path) > dll_mtime \
+                    and not filecmp.cmp(path, dll_path, shallow=False):
+                newer_build = path
+            elif not in_bin and f.endswith('.cs'):
+                newest_source = max(newest_source, os.path.getmtime(path))
+    warnings = []
+    if newer_build:
+        warnings.append(f"{dll_name} in the metadata folder is older than the build output {newer_build} "
+                        f"(a build with INSTALL=no or SkipInstall=true does not refresh it)")
+    if newest_source > dll_mtime:
+        warnings.append(f"source files changed after {dll_name} was built")
+    return warnings
+
+
+def _install_folder(project: Project) -> str:
+    return _csproj_property(project.project_dir, 'InstallFolderName') or project.name
+
+
+def _ask_yes_no(question: str, hint: str, default: bool) -> bool:
+    answer = prompts.confirm(question, hint, default=default)
+    if answer is None:
+        raise PromptCancelled()
+    return answer
+
+
+def _check_bromaker_version(declared: Optional[str], compiled: Optional[str], latest: str, file_name: str) -> None:
+    if compiled and declared and compare_versions(compiled, declared) > 0:
+        print(f"\n{Colors.WARNING}{WARNING_ICON}Warning: the DLL was built against BroMakerLib {compiled}, "
+              f"but {file_name} declares BroMakerVersion {declared}; on BroMaker {declared} it can fail "
+              f"with MissingMethodException.{Colors.ENDC}")
+    if compiled and compare_versions(compiled, latest) > 0:
+        print(f"{Colors.WARNING}{WARNING_ICON}Warning: BroMakerLib {compiled} is newer than the latest published "
+              f"BroMaker {latest}: the DLL was built against an unreleased BroMaker.{Colors.ENDC}")
+
+
+def _resolve_dependencies(
+    current_deps: list[str],
+    required_deps: list[str],
+    floors: dict[str, list[str]],
+    non_interactive: bool,
+    update_deps: Optional[bool],
+    add_missing_deps: Optional[bool],
+    from_fallback: list[str],
+) -> list[str]:
+    versions = get_dependency_versions()
+    key_for = {f"{ns}-{pkg}": key for key, (ns, pkg) in THUNDERSTORE_PACKAGES.items()}
+    latest = {key: f"{ns}-{pkg}-{versions[key]}" for key, (ns, pkg) in THUNDERSTORE_PACKAGES.items()}
+
+    if from_fallback:
+        print(f"\n{Colors.WARNING}{WARNING_ICON}Warning: Thunderstore was unreachable on the last fetch; "
+              f"versions for {', '.join(from_fallback)} are cached values. Run 'bt deps --refresh' once "
+              f"online to check them.{Colors.ENDC}")
+
+    deps = list(current_deps)
+    upgrades = []
+    for i, dep in enumerate(deps):
+        name, version = _dependency_parts(dep)
+        key = key_for.get(name)
+        if key and compare_versions(versions[key], version) > 0:
+            upgrades.append((i, dep, latest[key]))
+
+    if upgrades:
+        print(f"\n{Colors.WARNING}Outdated dependencies detected:{Colors.ENDC}")
+        for _, old_dep, new_dep in upgrades:
+            print(f"  {old_dep} {ARROW} {new_dep}")
+        if update_deps is not None or non_interactive:
+            should_update = update_deps is not False
+        else:
+            should_update = _ask_yes_no("Update dependencies to latest versions?",
+                                        "Pass --update-deps or --no-update-deps.", True)
+        if should_update:
+            for i, _, new_dep in upgrades:
+                deps[i] = new_dep
+            print(f"{Colors.GREEN}Updating dependencies to the latest versions{Colors.ENDC}")
+        else:
+            print(f"{Colors.CYAN}Keeping existing dependency versions{Colors.ENDC}")
+
+    present = {_dependency_parts(dep)[0] for dep in deps}
+    missing = [dep for dep in required_deps if _dependency_parts(dep)[0] not in present]
+    if missing:
+        print(f"\n{Colors.WARNING}Warning: Dependencies the project needs but manifest.json lacks:{Colors.ENDC}")
+        for dep in missing:
+            print(f"  + {dep}")
+        if add_missing_deps is not None or non_interactive:
+            should_add = add_missing_deps is not False
+        else:
+            should_add = _ask_yes_no("Add missing dependencies to manifest?",
+                                     "Pass --add-missing-deps or --no-add-missing-deps.", True)
+        if should_add:
+            deps.extend(missing)
+            print(f"{Colors.GREEN}Adding missing dependencies{Colors.ENDC}")
+        else:
+            print(f"{Colors.CYAN}Continuing without adding missing dependencies{Colors.ENDC}")
+
+    for i, dep in enumerate(deps):
+        name, version = _dependency_parts(dep)
+        key = key_for.get(name)
+        published = None
+        for floor in (floors.get(key) or []) if key else []:
+            if compare_versions(floor, version) <= 0:
+                continue
+            if compare_versions(floor, versions[key]) <= 0:
+                if compare_versions(floor, published) > 0:
+                    published = floor
+            else:
+                print(f"{Colors.WARNING}{WARNING_ICON}Warning: the mod needs {key} {floor}, newer than the latest "
+                      f"published {versions[key]}. Run 'bt deps --refresh' if {key} {floor} "
+                      f"has been published.{Colors.ENDC}")
+        if published:
+            deps[i] = f"{name}-{published}"
+            print(f"{Colors.GREEN}Raising {dep} {ARROW} {deps[i]}: the mod needs {key} {published}{Colors.ENDC}")
+    return deps
+
+
+PNG_SIGNATURE = b'\x89PNG\r\n\x1a\n'
+
+ICON_SIZE = (256, 256)
+
+DEPENDENCY_RE = re.compile(r'^[A-Za-z0-9_]+-[A-Za-z0-9_]+-\d+\.\d+\.\d+$')
+
+
+def png_size(path: str) -> Optional[tuple[int, int]]:
+    with open(path, 'rb') as f:
+        head = f.read(24)
+    if len(head) < 24 or head[:8] != PNG_SIGNATURE or head[12:16] != b'IHDR':
+        return None
+    return struct.unpack('>II', head[16:24])
+
+
+def package_failures(
+    manifest: dict, icon_path: str, project_type: str, metadata_dir: str,
+    declared_bromaker: Optional[str], version_file: Optional[str], latest_bromaker: str,
+) -> list[str]:
+    failures = []
+
+    size = png_size(icon_path)
+    if size is None:
+        failures.append(f"{icon_path} is not a PNG file; Thunderstore needs a 256x256 PNG icon")
+    elif size != ICON_SIZE:
+        failures.append(f"{icon_path} is {size[0]}x{size[1]}; Thunderstore needs a 256x256 PNG icon")
+
+    name = manifest.get('name')
+    if not isinstance(name, str) or not name:
+        failures.append("manifest.json has no name")
+    else:
+        valid, rule = validate_package_name(name)
+        if not valid:
+            failures.append(f"manifest.json name '{name}': {rule}")
+    version = manifest.get('version_number')
+    if not isinstance(version, str) or not PACKAGE_VERSION_RE.match(version):
+        failures.append(f"manifest.json version_number '{version}' is not Major.Minor.Patch")
+    description = manifest.get('description', '')
+    if not isinstance(description, str):
+        failures.append("manifest.json description is not text")
+    elif len(description) > 250:
+        failures.append(f"manifest.json description is {len(description)} characters; Thunderstore allows 250")
+    dependencies = manifest.get('dependencies', [])
+    if not isinstance(dependencies, list):
+        failures.append("manifest.json dependencies is not a list")
+        dependencies = []
+    for dep in dependencies:
+        if not isinstance(dep, str) or not DEPENDENCY_RE.match(dep):
+            failures.append(f"manifest.json dependency '{dep}' is not Namespace-Name-Major.Minor.Patch")
+
+    if declared_bromaker:
+        bromaker_name = '-'.join(THUNDERSTORE_PACKAGES['BroMaker'])
+        named = [_dependency_parts(d)[1] for d in dependencies
+                 if isinstance(d, str) and _dependency_parts(d)[0] == bromaker_name]
+        bound = (f"BroMaker {named[0]} manifest.json depends on", named[0]) if named else \
+            (f"latest published BroMaker {latest_bromaker}", latest_bromaker)
+        if compare_versions(declared_bromaker, bound[1]) > 0:
+            failures.append(
+                f"{os.path.basename(version_file)} declares BroMakerVersion {declared_bromaker}, above the "
+                f"{bound[0]}, and BroMaker {bound[1]} refuses to load it. Lower BroMakerVersion, or "
+                f"publish BroMaker {declared_bromaker} and run 'bt deps --refresh'")
+
+    if project_type == 'wardrobe':
+        for f in sorted(os.listdir(metadata_dir)):
+            if fnmatch.fnmatch(f, '*.fa.json'):
+                wearer = read_json_file(os.path.join(metadata_dir, f)).get('Wearer')
+                if not isinstance(wearer, str) or not wearer.strip():
+                    failures.append(f"{f} has an empty Wearer; set it to the bro who wears this outfit")
+
+    return failures
+
+
+def _zip_tree(source_dir: str, zip_path: str) -> None:
+    with zipfile.ZipFile(zip_path, 'w', zipfile.ZIP_DEFLATED, strict_timestamps=False) as zipf:
+        for root, dirs, files in os.walk(source_dir):
+            for file in files:
+                file_path = os.path.join(root, file)
+                zipf.write(file_path, os.path.relpath(file_path, source_dir))
+
+
 def do_package(
     project: Project,
     version_override: Optional[str] = None,
@@ -713,13 +935,34 @@ def do_package(
     keep_unreleased: bool = False,
 ) -> None:
     """Create Thunderstore package for an existing project."""
+    try:
+        _do_package(project, version_override, non_interactive, allow_outdated_changelog,
+                    overwrite, update_deps, add_missing_deps, keep_unreleased)
+    except PackageInputError as e:
+        print(f"{Colors.FAIL}Error: {e}{Colors.ENDC}")
+        raise typer.Exit(1)
+    except DependencyVersionsUnavailable as e:
+        fail_dependency_versions(e)
+
+
+def _do_package(
+    project: Project,
+    version_override: Optional[str],
+    non_interactive: bool,
+    allow_outdated_changelog: bool,
+    overwrite: bool,
+    update_deps: Optional[bool],
+    add_missing_deps: Optional[bool],
+    keep_unreleased: bool,
+) -> None:
     template_dir = get_templates_dir()
     project_name = project.name
     project_path = project.project_dir
     releases_path = project.get_releases_path(create=False)
 
     if not releases_path:
-        print(f"{Colors.FAIL}Error: Could not find releases path for '{project_name}'{Colors.ENDC}")
+        print(f"{Colors.FAIL}Error: '{project_name}' has no Thunderstore metadata (manifest.json){Colors.ENDC}")
+        print(f"Run: bt init-thunderstore \"{project_name}\"")
         raise typer.Exit(1)
 
     manifest_path = os.path.join(releases_path, 'manifest.json')
@@ -727,22 +970,10 @@ def do_package(
     icon_path = os.path.join(releases_path, 'icon.png')
     changelog_path = find_changelog(releases_path)
 
-    if not os.path.exists(manifest_path):
-        print(f"{Colors.FAIL}Error: manifest.json not found{Colors.ENDC}")
-        print(f"Run: bt init-thunderstore \"{project_name}\"")
-        raise typer.Exit(1)
-
-    if not os.path.exists(readme_path):
-        print(f"{Colors.FAIL}Error: README.md not found{Colors.ENDC}")
-        raise typer.Exit(1)
-
-    if not os.path.exists(icon_path):
-        print(f"{Colors.FAIL}Error: icon.png not found{Colors.ENDC}")
-        raise typer.Exit(1)
-
-    if not changelog_path:
-        print(f"{Colors.FAIL}Error: Changelog.md or CHANGELOG.md not found{Colors.ENDC}")
-        raise typer.Exit(1)
+    for path, label in ((readme_path, 'README.md'), (icon_path, 'icon.png')):
+        if not os.path.exists(path):
+            print(f"{Colors.FAIL}Error: {label} not found{Colors.ENDC}")
+            raise typer.Exit(1)
 
     project_type = detect_project_type(project_path)
     if not project_type:
@@ -753,66 +984,77 @@ def do_package(
     if not metadata_dir:
         print(f"{Colors.FAIL}Error: Could not find metadata folder{Colors.ENDC}")
         raise typer.Exit(1)
-
     type_info = PROJECT_TYPES.get(project_type, {})
-    if type_info.get("has_code", True):
-        dll_path = find_dll_in_modcontent(metadata_dir)
 
-        if not dll_path:
-            print(f"{Colors.FAIL}Error: No DLL found in metadata folder{Colors.ENDC}")
+    manifest_data = read_json_file(manifest_path)
+    changelog_content = read_text_file(changelog_path) if changelog_path else None
+    version_file = None
+    version_data = None
+    if type_info.get("version_file_label"):
+        version_file = _find_metadata_file(metadata_dir, type_info["metadata_patterns"])
+        if version_file:
+            version_data = read_json_file(version_file)
+
+    compiled_refs: dict[str, str] = {}
+    if type_info.get("has_code", True):
+        expected = _expected_assemblies(project, version_data)
+        missing_dlls = [n for n in expected if not os.path.isfile(os.path.join(metadata_dir, n))]
+        if missing_dlls:
+            print(f"{Colors.FAIL}Error: {', '.join(missing_dlls)} not found in {metadata_dir}{Colors.ENDC}")
             print(f"Build the project first")
             raise typer.Exit(1)
+        for name in expected:
+            dll_path = os.path.join(metadata_dir, name)
+            for warning in _stale_assembly_warnings(project_path, dll_path):
+                print(f"{Colors.WARNING}{WARNING_ICON}Warning: {warning}{Colors.ENDC}")
+            for ref, ref_version in assembly_references(dll_path).items():
+                if compare_versions(ref_version, compiled_refs.get(ref)) > 0:
+                    compiled_refs[ref] = ref_version
 
     icon_template = os.path.join(template_dir, 'ThunderstorePackage', 'icon.png')
     if os.path.exists(icon_template) and filecmp.cmp(icon_path, icon_template, shallow=False):
         print(f"{Colors.WARNING}{WARNING_ICON}Warning: Using placeholder icon{Colors.ENDC}")
 
-    changelog_name = os.path.basename(changelog_path)
+    changelog_name = os.path.basename(changelog_path) if changelog_path else None
+    if not changelog_path:
+        print(f"{Colors.WARNING}{WARNING_ICON}Warning: no Changelog.md in {releases_path}; "
+              f"the package will have no CHANGELOG.md{Colors.ENDC}")
+    version_label = type_info.get("version_file_label") or "metadata"
 
     if version_override:
-        version = version_override
+        version = version_override[1:] if version_override[:1] in ('v', 'V') else version_override
+        if not PACKAGE_VERSION_RE.match(version):
+            print(f"{Colors.FAIL}Error: --version must be Major.Minor.Patch (e.g. 1.2.0), got '{version_override}'{Colors.ENDC}")
+            raise typer.Exit(1)
         print(f"{Colors.CYAN}Using version override: {version}{Colors.ENDC}")
     else:
-        changelog_version = get_version_from_changelog(changelog_path)
-        manifest_version = None
-
-        try:
-            with open(manifest_path, 'r', encoding='utf-8') as f:
-                manifest_data_temp = json.load(f)
-            manifest_version = manifest_data_temp.get('version_number', None)
-        except Exception:
-            pass
-
-        info_version = get_version_from_info_json(metadata_dir, project_type)
-
+        changelog_version = parse_changelog(changelog_content)[0] if changelog_content is not None else None
         versions = {
-            changelog_name: changelog_version,
-            'manifest.json': manifest_version,
-            (type_info.get("version_file_label") or "metadata"): info_version
+            'manifest.json': manifest_data.get('version_number'),
+            version_label: (version_data or {}).get('Version'),
         }
+        if changelog_name:
+            versions = {changelog_name: changelog_version, **versions}
 
         valid_versions = {}
         for source, ver in versions.items():
             if ver is None:
                 continue
-            if parse_version(ver) is None:
-                print(f"{Colors.WARNING}Warning: {source} version '{ver}' is not a numeric version and will be ignored{Colors.ENDC}")
+            if not isinstance(ver, str) or not PACKAGE_VERSION_RE.match(ver):
+                print(f"{Colors.WARNING}Warning: {source} version '{ver}' is not a numeric version (Major.Minor.Patch) and will be ignored{Colors.ENDC}")
                 continue
             valid_versions[source] = ver
 
         if not valid_versions:
             print(f"{Colors.FAIL}Error: Could not find version in any file{Colors.ENDC}")
-            print(f"Expected version in {changelog_name}, manifest.json, or Info.json/.mod.json")
+            print(f"Expected version in Changelog.md, manifest.json, or Info.json/.mod.json")
             raise typer.Exit(1)
 
-        highest_version = None
         highest_source = None
         for source, ver in valid_versions.items():
-            if highest_version is None or compare_versions(ver, highest_version) > 0:
-                highest_version = ver
+            if highest_source is None or compare_versions(ver, valid_versions[highest_source]) > 0:
                 highest_source = source
-
-        version = highest_version
+        version = valid_versions[highest_source]
 
         print(f"{Colors.CYAN}Package version: {version}{Colors.ENDC}")
 
@@ -822,23 +1064,17 @@ def do_package(
             print(f"{Colors.CYAN}Highest version found: {version} (from {highest_source}){Colors.ENDC}")
             print(f"\n{Colors.WARNING}Did you forget to update {changelog_name}?{Colors.ENDC}")
 
-            if non_interactive:
-                if not allow_outdated_changelog:
-                    print(f"\n{Colors.FAIL}Error: Changelog is outdated. Use --allow-outdated-changelog to package anyway.{Colors.ENDC}")
-                    raise typer.Exit(1)
+            if allow_outdated_changelog:
+                pass
+            elif non_interactive:
+                print(f"\n{Colors.FAIL}Error: Changelog is outdated. Use --allow-outdated-changelog to package anyway.{Colors.ENDC}")
+                raise typer.Exit(1)
             else:
-                continue_package = questionary.confirm(
-                    f"Continue packaging with version {version}?",
-                    default=False
-                ).ask()
-
-                if continue_package is None or not continue_package:
+                if not _ask_yes_no(f"Continue packaging with version {version}?",
+                                   "Pass --allow-outdated-changelog to package anyway.", False):
                     print(f"\n{Colors.CYAN}Packaging cancelled.{Colors.ENDC}")
                     print(f"Update {changelog_name} to version {version} before packaging.")
                     raise typer.Exit()
-
-    with open(manifest_path, 'r', encoding='utf-8') as f:
-        manifest_data = json.load(f)
 
     namespace = manifest_data.get('author', 'Unknown')
     package_name = manifest_data.get('name', project_name.replace(' ', '_'))
@@ -851,208 +1087,76 @@ def do_package(
             print(f"\n{Colors.FAIL}Error: No author set in manifest.json. Edit manifest.json to add an author.{Colors.ENDC}")
             raise typer.Exit(1)
 
-        set_author = questionary.confirm(
-            "Set author name now?",
-            default=True
-        ).ask()
-
-        if set_author is None:
-            raise typer.Exit()
-        elif set_author:
-            namespace = questionary.text(
-                "Enter namespace/author (alphanumeric + underscores only):",
+        no_author_hint = "Edit manifest.json to add an author."
+        if _ask_yes_no("Set author name now?", no_author_hint, True):
+            namespace = prompts.text(
+                "Enter namespace/author (alphanumeric + underscores only):", no_author_hint,
                 validate=lambda text: validate_package_name(text)[0]
-            ).ask()
-
+            )
             if namespace is None:
-                raise typer.Exit()
-
+                raise PromptCancelled()
             manifest_data['author'] = namespace
             print(f"{Colors.GREEN}Author set to: {namespace}{Colors.ENDC}")
         else:
             print(f"{Colors.WARNING}Continuing with 'Unknown' as author (package will be named Unknown-{package_name}-{version}.zip){Colors.ENDC}")
 
-    try:
-        dependencies = get_dependencies()
-    except DependencyVersionsUnavailable as e:
-        fail_dependency_versions(e)
-    current_deps = manifest_data.get('dependencies', [])
-    outdated_deps = []
-    updated_deps = []
+    dep_versions = get_dependency_versions()
+    cache = _read_dependency_cache() or {}
+    floors: dict[str, list[str]] = {}
+    for library, dep_key in CSPROJ_LIBRARY_DEPENDENCIES:
+        if library in compiled_refs:
+            floors[dep_key] = [_three_part(compiled_refs[library])]
 
-    for dep in current_deps:
-        parts = dep.rsplit('-', 1)
-        if len(parts) == 2:
-            dep_name_part, dep_version = parts
-            for dep_key, current_dep_string in dependencies.items():
-                if current_dep_string.startswith(dep_name_part + '-'):
-                    if dep != current_dep_string:
-                        outdated_deps.append((dep, current_dep_string))
-                        updated_deps.append(current_dep_string)
-                    else:
-                        updated_deps.append(dep)
-                    break
-            else:
-                updated_deps.append(dep)
-        else:
-            updated_deps.append(dep)
+    declared_bromaker = None
+    if project_type == 'bro' and version_data is not None:
+        declared_bromaker = version_data.get('BroMakerVersion')
+        if not isinstance(declared_bromaker, str) or not parse_version(declared_bromaker):
+            declared_bromaker = None
+        compiled_bromaker = (floors.get('BroMaker') or [None])[0]
+        _check_bromaker_version(declared_bromaker, compiled_bromaker, dep_versions['BroMaker'],
+                                os.path.basename(version_file))
+        if declared_bromaker:
+            floors.setdefault('BroMaker', []).append(declared_bromaker)
 
-    if outdated_deps:
-        print(f"\n{Colors.WARNING}Outdated dependencies detected:{Colors.ENDC}")
-        for old_dep, new_dep in outdated_deps:
-            print(f"  {old_dep} {ARROW} {new_dep}")
-
-        if non_interactive:
-            should_update = update_deps if update_deps is not None else True
-        else:
-            update = questionary.confirm(
-                "Update dependencies to latest versions?",
-                default=True
-            ).ask()
-
-            if update is None:
-                raise typer.Exit()
-            should_update = update
-
-        if should_update:
-            manifest_data['dependencies'] = updated_deps
-            print(f"{Colors.GREEN}Dependencies updated{Colors.ENDC}")
-        else:
-            print(f"{Colors.CYAN}Keeping existing dependency versions{Colors.ENDC}")
-    else:
-        updated_deps = current_deps
-
-    try:
-        detected_deps = detect_dependencies_from_csproj(project_path)
-    except DependencyVersionsUnavailable as e:
-        fail_dependency_versions(e)
-    current_dep_set = set(updated_deps if updated_deps else current_deps)
-    missing_deps = []
-
-    for dep in detected_deps:
-        if dep not in current_dep_set:
-            missing_deps.append(dep)
-
-    if missing_deps:
-        print(f"\n{Colors.WARNING}Warning: Dependencies detected in .csproj but not in manifest.json:{Colors.ENDC}")
-        for dep in missing_deps:
-            print(f"  + {dep}")
-
-        if non_interactive:
-            should_add = add_missing_deps if add_missing_deps is not None else True
-        else:
-            add_deps_prompt = questionary.confirm(
-                "Add missing dependencies to manifest?",
-                default=True
-            ).ask()
-
-            if add_deps_prompt is None:
-                raise typer.Exit()
-            should_add = add_deps_prompt
-
-        if should_add:
-            if updated_deps:
-                updated_deps.extend(missing_deps)
-            else:
-                updated_deps = list(current_dep_set) + missing_deps
-            manifest_data['dependencies'] = updated_deps
-            print(f"{Colors.GREEN}Missing dependencies added{Colors.ENDC}")
-        else:
-            print(f"{Colors.CYAN}Continuing without adding missing dependencies{Colors.ENDC}")
-
-    old_manifest_version = manifest_data.get('version_number', None)
+    manifest_data['dependencies'] = _resolve_dependencies(
+        manifest_data.get('dependencies', []),
+        detect_dependencies(project_path, project_type),
+        floors, non_interactive, update_deps, add_missing_deps,
+        sorted(cache.get('fallbacks') or []),
+    )
+    old_manifest_version = manifest_data.get('version_number')
     manifest_data['version_number'] = version
 
-    with open(manifest_path, 'w', encoding='utf-8') as f:
-        json.dump(manifest_data, f, indent=2)
+    new_version_data = None
+    if version_data is not None:
+        new_version_data = dict(version_data, Version=version)
 
-    if old_manifest_version != version:
-        print(f"{Colors.GREEN}Updated manifest.json version to {version}{Colors.ENDC}")
-    else:
-        print(f"{Colors.BLUE}manifest.json already at version {version}{Colors.ENDC}")
-
-    updated, version_file_path = sync_version_file(metadata_dir, project_type, version)
-    if updated:
-        version_file_name = os.path.basename(version_file_path)
-        print(f"{Colors.GREEN}Updated {version_file_name} version to {version}{Colors.ENDC}")
-    elif version_file_path:
-        version_file_name = os.path.basename(version_file_path)
-        print(f"{Colors.BLUE}{version_file_name} already at version {version}{Colors.ENDC}")
-    else:
-        label = type_info.get("version_file_label")
-        if label:
-            print(f"{Colors.WARNING}Warning: Could not find {label} to sync version{Colors.ENDC}")
-
-    if project_type == 'bro' and version_file_path:
-        try:
-            with open(version_file_path, 'r', encoding='utf-8') as f:
-                mod_json_data = json.load(f)
-
-            current_bromaker_version = mod_json_data.get('BroMakerVersion', None)
-            if current_bromaker_version:
-                try:
-                    dep_versions = get_dependency_versions()
-                except DependencyVersionsUnavailable as e:
-                    fail_dependency_versions(e)
-                latest_bromaker_version = dep_versions.get('BroMaker', current_bromaker_version)
-
-                if current_bromaker_version != latest_bromaker_version:
-                    print(f"\n{Colors.WARNING}{WARNING_ICON}Warning: {os.path.basename(version_file_path)} declares BroMakerVersion {current_bromaker_version}, latest is {latest_bromaker_version}{Colors.ENDC}")
-                    print(f"{Colors.CYAN}Edit {os.path.basename(version_file_path)} yourself if your bro requires the newer BroMaker.{Colors.ENDC}")
-        except (json.JSONDecodeError, OSError):
-            pass
+    failures = package_failures(manifest_data, icon_path, project_type, metadata_dir, declared_bromaker,
+                                version_file, dep_versions['BroMaker'])
+    if failures:
+        for failure in failures:
+            print(f"{Colors.FAIL}Error: {failure}{Colors.ENDC}")
+        raise typer.Exit(1)
 
     zip_filename = f"{namespace}-{package_name}-{version}.zip"
     zip_path = os.path.join(releases_path, zip_filename)
+    replacing = os.path.exists(zip_path)
 
-    if os.path.exists(zip_path):
+    if replacing:
         print(f"\n{Colors.WARNING}Package {zip_filename} already exists{Colors.ENDC}")
-
-        if non_interactive:
-            if not overwrite:
-                print(f"\n{Colors.FAIL}Error: Package already exists. Use --overwrite to replace it.{Colors.ENDC}")
-                raise typer.Exit(1)
-            should_overwrite = True
+        if overwrite:
+            pass
+        elif non_interactive:
+            print(f"\n{Colors.FAIL}Error: Package already exists. Use --overwrite to replace it.{Colors.ENDC}")
+            raise typer.Exit(1)
         else:
-            overwrite_prompt = questionary.confirm(
-                "Overwrite existing package?",
-                default=True
-            ).ask()
-
-            if overwrite_prompt is None:
+            if not _ask_yes_no("Overwrite existing package?", "Pass --overwrite to replace it.", True):
+                print(f"\n{Colors.CYAN}Packaging cancelled.{Colors.ENDC}")
+                print(f"To create a new package, update the version in {changelog_name or 'manifest.json'}")
                 raise typer.Exit()
-            should_overwrite = overwrite_prompt
 
-        if not should_overwrite:
-            print(f"\n{Colors.CYAN}Packaging cancelled.{Colors.ENDC}")
-            print(f"To create a new package, update the version in {changelog_name}")
-            raise typer.Exit()
-
-        os.remove(zip_path)
-        print(f"{Colors.BLUE}Removed existing package{Colors.ENDC}")
-    else:
-        old_zips = [f for f in os.listdir(releases_path) if f.endswith('.zip')]
-        if old_zips:
-            prev_versions_dir = os.path.join(releases_path, 'Previous Versions')
-            if not os.path.exists(prev_versions_dir):
-                os.makedirs(prev_versions_dir)
-
-            for old_zip in old_zips:
-                old_zip_path = os.path.join(releases_path, old_zip)
-                new_zip_path = os.path.join(prev_versions_dir, old_zip)
-                shutil.move(old_zip_path, new_zip_path)
-                print(f"{Colors.BLUE}Archived: {old_zip}{Colors.ENDC}")
-
-    print(f"{Colors.CYAN}Creating package: {zip_filename}{Colors.ENDC}")
-
-    with tempfile.TemporaryDirectory() as temp_dir:
-        shutil.copy2(manifest_path, os.path.join(temp_dir, 'manifest.json'))
-        shutil.copy2(readme_path, os.path.join(temp_dir, 'README.md'))
-        shutil.copy2(icon_path, os.path.join(temp_dir, 'icon.png'))
-
-        with open(changelog_path, 'r', encoding='utf-8') as f:
-            changelog_content = f.read()
-
+    changelog_cleaned = None
+    if changelog_content is not None:
         changelog_cleaned = re.sub(
             r'(##\s*v?\d+\.\d+\.\d+:?)\s*\(unreleased\)',
             r'\1',
@@ -1060,27 +1164,60 @@ def do_package(
             flags=re.IGNORECASE
         )
 
-        with open(os.path.join(temp_dir, 'CHANGELOG.md'), 'w', encoding='utf-8') as f:
+    print(f"{Colors.CYAN}Creating package: {zip_filename}{Colors.ENDC}")
+    partial_zip = os.path.join(releases_path, f".{zip_filename}.partial")
+    try:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            write_json_file(os.path.join(temp_dir, 'manifest.json'), manifest_data)
+            shutil.copy2(readme_path, os.path.join(temp_dir, 'README.md'))
+            shutil.copy2(icon_path, os.path.join(temp_dir, 'icon.png'))
+            if changelog_cleaned is not None:
+                with open(os.path.join(temp_dir, 'CHANGELOG.md'), 'w', encoding='utf-8') as f:
+                    f.write(changelog_cleaned)
+
+            target_dir = os.path.join(temp_dir, 'UMM', type_info.get("install_subdir", "Mods"), _install_folder(project))
+            os.makedirs(target_dir, exist_ok=True)
+            copyanything(metadata_dir, target_dir)
+            if new_version_data is not None:
+                write_json_file(os.path.join(target_dir, os.path.relpath(version_file, metadata_dir)), new_version_data)
+
+            _zip_tree(temp_dir, partial_zip)
+
+        write_json_file(manifest_path, manifest_data)
+        if old_manifest_version != version:
+            print(f"{Colors.GREEN}Updated manifest.json version to {version}{Colors.ENDC}")
+        else:
+            print(f"{Colors.BLUE}manifest.json already at version {version}{Colors.ENDC}")
+
+        if new_version_data is not None:
+            version_file_name = os.path.basename(version_file)
+            if new_version_data != version_data:
+                write_json_file(version_file, new_version_data)
+                print(f"{Colors.GREEN}Updated {version_file_name} version to {version}{Colors.ENDC}")
+            else:
+                print(f"{Colors.BLUE}{version_file_name} already at version {version}{Colors.ENDC}")
+        elif type_info.get("version_file_label"):
+            print(f"{Colors.WARNING}Warning: Could not find {type_info['version_file_label']} to sync version{Colors.ENDC}")
+
+        if replacing:
+            print(f"{Colors.BLUE}Replacing existing package{Colors.ENDC}")
+        else:
+            old_zips = [f for f in os.listdir(releases_path) if f.endswith('.zip')]
+            if old_zips:
+                prev_versions_dir = os.path.join(releases_path, 'Previous Versions')
+                os.makedirs(prev_versions_dir, exist_ok=True)
+                for old_zip in old_zips:
+                    shutil.move(os.path.join(releases_path, old_zip), os.path.join(prev_versions_dir, old_zip))
+                    print(f"{Colors.BLUE}Archived: {old_zip}{Colors.ENDC}")
+        os.replace(partial_zip, zip_path)
+    finally:
+        if os.path.exists(partial_zip):
+            os.remove(partial_zip)
+
+    if not keep_unreleased and changelog_cleaned is not None and changelog_cleaned != changelog_content:
+        with open(changelog_path, 'w', encoding='utf-8') as f:
             f.write(changelog_cleaned)
-
-        umm_base = os.path.join(temp_dir, 'UMM')
-        target_dir = os.path.join(umm_base, type_info.get("install_subdir", "Mods"), project_name)
-
-        os.makedirs(target_dir, exist_ok=True)
-
-        copyanything(metadata_dir, target_dir)
-
-        with zipfile.ZipFile(zip_path, 'w', zipfile.ZIP_DEFLATED, strict_timestamps=False) as zipf:
-            for root, dirs, files in os.walk(temp_dir):
-                for file in files:
-                    file_path = os.path.join(root, file)
-                    arcname = os.path.relpath(file_path, temp_dir)
-                    zipf.write(file_path, arcname)
-
-        if not keep_unreleased and changelog_cleaned != changelog_content:
-            with open(changelog_path, 'w', encoding='utf-8') as f:
-                f.write(changelog_cleaned)
-            print(f"{Colors.GREEN}Removed (unreleased) tag from {changelog_name}{Colors.ENDC}")
+        print(f"{Colors.GREEN}Removed (unreleased) tag from {changelog_name}{Colors.ENDC}")
 
     zip_size = os.path.getsize(zip_path) / 1024
 

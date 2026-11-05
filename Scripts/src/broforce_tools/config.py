@@ -52,7 +52,7 @@ def _load_json_file(path: Path) -> Optional[dict]:
     if not path.exists():
         return None
     try:
-        with open(path, 'r', encoding='utf-8') as f:
+        with open(path, 'r', encoding='utf-8-sig') as f:
             return json.load(f)
     except (json.JSONDecodeError, OSError):
         return None

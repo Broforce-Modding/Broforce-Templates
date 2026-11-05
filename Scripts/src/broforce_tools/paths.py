@@ -115,12 +115,26 @@ def get_templates_dir() -> Path:
     )
 
 
+class ReposParentNotFound(TemplatesDirNotFound):
+    pass
+
+
+def _checkout_parent(templates_dir: Path) -> Optional[Path]:
+    if not (templates_dir / '.git').exists() or not (templates_dir / 'Mod Template').is_dir():
+        return None
+    parent = templates_dir.parent
+    if parent.name == '.worktrees':
+        return parent.parent.parent
+    return parent
+
+
 def get_repos_parent() -> Path:
     """Get parent directory containing all repos.
 
     Checks BROFORCE_REPOS_PARENT env var first.
     Then checks config file for 'repos_parent' setting.
-    Falls back to parent of templates directory (may raise TemplatesDirNotFound).
+    Falls back to the folder holding the templates directory when that is a Broforce-Templates
+    checkout; otherwise raises ReposParentNotFound (or TemplatesDirNotFound).
     """
     env_path = os.environ.get('BROFORCE_REPOS_PARENT')
     if env_path:
@@ -131,8 +145,14 @@ def get_repos_parent() -> Path:
     if 'repos_parent' in config:
         return Path(config['repos_parent']).expanduser()
 
-    # May raise TemplatesDirNotFound for pipx installs without config
-    return get_templates_dir().parent
+    templates_dir = get_templates_dir()
+    parent = _checkout_parent(templates_dir)
+    if parent is None:
+        raise ReposParentNotFound(
+            f"repos_parent is not set, and the templates folder {templates_dir} is not a "
+            f"Broforce-Templates checkout to take it from. Run: bt config set repos_parent <path>"
+        )
+    return parent
 
 
 def _get_bundled_templates_dir() -> Optional[Path]:

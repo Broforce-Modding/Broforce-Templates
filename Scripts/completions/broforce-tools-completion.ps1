@@ -24,7 +24,26 @@ function _bt_complete_list {
     }
 }
 
-Register-ArgumentCompleter -Native -CommandName @('broforce-tools', 'bt') -ScriptBlock {
+function _bt_complete_dirs {
+    param([string]$WordToComplete)
+    $word = $WordToComplete.Trim('"', "'")
+    $cut = $word.LastIndexOfAny([char[]]@('/', '\'))
+    $prefix = if ($cut -ge 0) { $word.Substring(0, $cut + 1) } else { '' }
+    $leaf = $word.Substring($cut + 1)
+    $searchDir = if ($prefix) { $prefix } else { '.' }
+    if ($searchDir -like '~*') { $searchDir = $HOME + $searchDir.Substring(1) }
+    $sep = if ($cut -ge 0) { $word[$cut] } else { [System.IO.Path]::DirectorySeparatorChar }
+    try {
+        $dirs = Get-ChildItem -LiteralPath $searchDir -Directory -Force:($leaf -like '.*') -ErrorAction Stop
+    } catch { return }
+    $dirs | Where-Object { $_.Name.StartsWith($leaf, [System.StringComparison]::OrdinalIgnoreCase) } | ForEach-Object {
+        $path = "$prefix$($_.Name)$sep"
+        $text = if ($path -match "[\s']") { "'" + ($path -replace "'", "''") + "'" } else { $path }
+        [System.Management.Automation.CompletionResult]::new($text, $path, 'ProviderContainer', $path)
+    }
+}
+
+function _bt_complete {
     param($wordToComplete, $commandAst, $cursorPosition)
 
     $tokens = @($commandAst.CommandElements | ForEach-Object { $_.Extent.Text })
@@ -54,6 +73,7 @@ Register-ArgumentCompleter -Native -CommandName @('broforce-tools', 'bt') -Scrip
                 _bt_complete_list @('mod', 'bro', 'wardrobe') $wordToComplete
             } elseif ($prev -eq '-o' -or $prev -eq '--output-repo') {
                 _bt_complete_list (_bt_get_projects 'repos') $wordToComplete
+                _bt_complete_dirs $wordToComplete
             } elseif ($wordToComplete -like '-*') {
                 $flags = @('-t', '--type', '-n', '--name', '-a', '--author', '-o', '--output-repo',
                            '-r', '--with-rocketlib', '-y', '--non-interactive', '--no-thunderstore', '--help', '-h')
@@ -61,7 +81,9 @@ Register-ArgumentCompleter -Native -CommandName @('broforce-tools', 'bt') -Scrip
             }
         }
         'init-thunderstore' {
-            if ($wordToComplete -like '-*') {
+            if ($prev -in @('-n', '--namespace', '-d', '--description', '-w', '--website-url', '-p', '--package-name')) {
+                return
+            } elseif ($wordToComplete -like '-*') {
                 $flags = @('-y', '--non-interactive', '-n', '--namespace', '-d', '--description',
                            '-w', '--website-url', '-p', '--package-name', '--all-repos', '--help', '-h')
                 _bt_complete_list $flags $wordToComplete 'ParameterName'
@@ -86,7 +108,9 @@ Register-ArgumentCompleter -Native -CommandName @('broforce-tools', 'bt') -Scrip
             if ($prev -eq '--package') {
                 _bt_complete_list (_bt_get_projects 'package') $wordToComplete
             } elseif ($wordToComplete -like '-*') {
-                $flags = @('-y', '--non-interactive', '--all-repos', '--package-all', '--package', '--help', '-h')
+                $flags = @('-y', '--non-interactive', '--all-repos', '--package-all', '--package',
+                           '--allow-outdated-changelog', '--overwrite', '--keep-unreleased', '--update-deps',
+                           '--no-update-deps', '--add-missing-deps', '--no-add-missing-deps', '--help', '-h')
                 _bt_complete_list $flags $wordToComplete 'ParameterName'
             }
         }
@@ -103,10 +127,12 @@ Register-ArgumentCompleter -Native -CommandName @('broforce-tools', 'bt') -Scrip
             } else {
                 $changelogSub = $tokens[2]
                 if ($changelogSub -in @('add', 'show', 'edit')) {
+                    $positional = @($tokens[3..($tokenCount - 2)] | Where-Object { $_ -and $_ -notlike '-*' }).Count
+                    if ($tokenCount -le 4) { $positional = 0 }
                     if ($wordToComplete -like '-*') {
                         $flags = @('-y', '--non-interactive', '--all-repos', '--help', '-h')
                         _bt_complete_list $flags $wordToComplete 'ParameterName'
-                    } else {
+                    } elseif ($positional -eq 0) {
                         _bt_complete_list (_bt_get_projects 'package') $wordToComplete
                     }
                 }
@@ -124,6 +150,11 @@ Register-ArgumentCompleter -Native -CommandName @('broforce-tools', 'bt') -Scrip
                             _bt_complete_list $keys $wordToComplete
                         }
                     }
+                    'add-repo' {
+                        if ($tokenCount -le 4) {
+                            _bt_complete_dirs $wordToComplete
+                        }
+                    }
                     'remove-repo' {
                         if ($tokenCount -le 4) {
                             _bt_complete_list (_bt_get_projects 'repos') $wordToComplete
@@ -138,4 +169,20 @@ Register-ArgumentCompleter -Native -CommandName @('broforce-tools', 'bt') -Scrip
             }
         }
     }
+}
+
+Register-ArgumentCompleter -Native -CommandName @('broforce-tools', 'bt') -ScriptBlock {
+    param($wordToComplete, $commandAst, $cursorPosition)
+
+    $results = @(_bt_complete $wordToComplete $commandAst $cursorPosition)
+    if ($results.Count -eq 0) {
+        # With no candidates PowerShell falls back to file names. Returning one empty string
+        # suppresses that fallback from PowerShell 7.7; earlier versions throw on it, so they keep the fallback.
+        $v = $PSVersionTable.PSVersion
+        if ($v.Major -gt 7 -or ($v.Major -eq 7 -and $v.Minor -ge 7)) {
+            return ''
+        }
+        return
+    }
+    $results
 }

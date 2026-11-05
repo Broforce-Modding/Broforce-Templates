@@ -46,6 +46,8 @@
     <_RocketLibPathUserSet Condition="'$(RocketLibPath)' != ''">true</_RocketLibPathUserSet>
     <IsWindows Condition="'$(OS)' == 'Windows_NT'">true</IsWindows>
     <IsLinux Condition="'$(OS)' != 'Windows_NT'">true</IsLinux>
+    <!-- Under mono each build starts its own Roslyn compiler server, and some never exit -->
+    <UseSharedCompilation Condition="'$(UseSharedCompilation)' == '' AND '$(MSBuildRuntimeType)' == 'Mono'">false</UseSharedCompilation>
   </PropertyGroup>
 
   <PropertyGroup>
@@ -78,11 +80,13 @@
     <_RefRoot1 Condition="'$(_RefRoot1)' == ''">$(BroforcePath)</_RefRoot1>
     <_RefRoot2 Condition="'$(_RefRoot2)' == '' AND '$(BroforceStageExists)' == 'true'">$(BroforceSessionStage)</_RefRoot2>
 
-    <BroMakerLibPath Condition="'$(BroMakerLibPath)' == '' AND Exists('$(_RefRoot1)/Mods/BroMaker/BroMakerLib.dll')">$(_RefRoot1)/Mods/BroMaker/BroMakerLib.dll</BroMakerLibPath>
+    <BroMakerLibPath Condition="'$(BroMakerLibPath)' == '' AND Exists('$(_RefRoot1)/Mods/BroMakerLib/BroMakerLib.dll')">$(_RefRoot1)/Mods/BroMakerLib/BroMakerLib.dll</BroMakerLibPath>
     <BroMakerLibPath Condition="'$(BroMakerLibPath)' == '' AND Exists('$(_RefRoot1)/Mods/BroMaker-BroMaker/BroMakerLib/BroMakerLib.dll')">$(_RefRoot1)/Mods/BroMaker-BroMaker/BroMakerLib/BroMakerLib.dll</BroMakerLibPath>
-    <BroMakerLibPath Condition="'$(BroMakerLibPath)' == '' AND '$(_RefRoot2)' != '' AND Exists('$(_RefRoot2)/Mods/BroMaker/BroMakerLib.dll')">$(_RefRoot2)/Mods/BroMaker/BroMakerLib.dll</BroMakerLibPath>
+    <BroMakerLibPath Condition="'$(BroMakerLibPath)' == '' AND Exists('$(_RefRoot1)/Mods/BroMaker/BroMakerLib.dll')">$(_RefRoot1)/Mods/BroMaker/BroMakerLib.dll</BroMakerLibPath>
+    <BroMakerLibPath Condition="'$(BroMakerLibPath)' == '' AND '$(_RefRoot2)' != '' AND Exists('$(_RefRoot2)/Mods/BroMakerLib/BroMakerLib.dll')">$(_RefRoot2)/Mods/BroMakerLib/BroMakerLib.dll</BroMakerLibPath>
     <BroMakerLibPath Condition="'$(BroMakerLibPath)' == '' AND '$(_RefRoot2)' != '' AND Exists('$(_RefRoot2)/Mods/BroMaker-BroMaker/BroMakerLib/BroMakerLib.dll')">$(_RefRoot2)/Mods/BroMaker-BroMaker/BroMakerLib/BroMakerLib.dll</BroMakerLibPath>
-    <BroMakerLibPath Condition="'$(BroMakerLibPath)' == ''">$(BroforcePath)/Mods/BroMaker/BroMakerLib.dll</BroMakerLibPath>
+    <BroMakerLibPath Condition="'$(BroMakerLibPath)' == '' AND '$(_RefRoot2)' != '' AND Exists('$(_RefRoot2)/Mods/BroMaker/BroMakerLib.dll')">$(_RefRoot2)/Mods/BroMaker/BroMakerLib.dll</BroMakerLibPath>
+    <BroMakerLibPath Condition="'$(BroMakerLibPath)' == ''">$(BroforcePath)/Mods/BroMakerLib/BroMakerLib.dll</BroMakerLibPath>
 
     <RocketLibPath Condition="'$(RocketLibPath)' == '' AND Exists('$(_RefRoot1)/Mods/RocketLib/RocketLib.dll')">$(_RefRoot1)/Mods/RocketLib/RocketLib.dll</RocketLibPath>
     <RocketLibPath Condition="'$(RocketLibPath)' == '' AND Exists('$(_RefRoot1)/Mods/RocketLib-RocketLib/RocketLib/RocketLib.dll')">$(_RefRoot1)/Mods/RocketLib-RocketLib/RocketLib/RocketLib.dll</RocketLibPath>
@@ -93,6 +97,120 @@
     <_BroMakerLibFromStage Condition="'$(BroforceSessionStage)' != '' AND $([System.String]::new('$(BroMakerLibPath)').StartsWith('$(BroforceSessionStage)'))">true</_BroMakerLibFromStage>
     <_RocketLibFromStage Condition="'$(BroforceSessionStage)' != '' AND $([System.String]::new('$(RocketLibPath)').StartsWith('$(BroforceSessionStage)'))">true</_RocketLibFromStage>
   </PropertyGroup>
+
+  <UsingTask TaskName="BroforceProjectLock" TaskFactory="RoslynCodeTaskFactory" AssemblyFile="$(MSBuildToolsPath)\Microsoft.Build.Tasks.Core.dll"
+             Condition="'$(OS)' == 'Windows_NT'">
+    <ParameterGroup>
+      <ObjDir ParameterType="System.String" Required="true" />
+      <Mode ParameterType="System.String" Required="true" />
+      <Result ParameterType="System.String" Output="true" />
+      <Owner ParameterType="System.String" Output="true" />
+    </ParameterGroup>
+    <Task>
+      <Using Namespace="System.Diagnostics" />
+      <Using Namespace="System.IO" />
+      <Using Namespace="System.Threading" />
+      <Code Type="Fragment" Language="cs"><![CDATA[
+Directory.CreateDirectory(ObjDir);
+var me = Process.GetCurrentProcess();
+FileStream lk = null;
+var deadline = DateTime.UtcNow.AddSeconds(30);
+while (lk == null) {
+  try { lk = new FileStream(Path.Combine(ObjDir, ".build.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); }
+  catch (IOException) { if (DateTime.UtcNow > deadline) { Result = "72"; return true; } Thread.Sleep(200); }
+}
+using (lk) {
+  var marker = Path.Combine(ObjDir, ".build-owner");
+  var f = File.Exists(marker) ? File.ReadAllText(marker).Trim().Split(' ') : new string[0];
+  if (Mode == "release") {
+    if (f.Length > 0 && f[0] == me.Id.ToString()) File.Delete(marker);
+    Result = "0";
+    return true;
+  }
+  long now = (long)(DateTime.UtcNow - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalSeconds;
+  if (f.Length >= 3 && f[0] != me.Id.ToString()) {
+    string st = "";
+    try { st = Process.GetProcessById(int.Parse(f[0])).StartTime.ToFileTimeUtc().ToString(); } catch (Exception) { }
+    long at;
+    if (st == f[1] && long.TryParse(f[2], out at) && now - at < 600) { Result = "73"; Owner = f[0]; return true; }
+  }
+  File.WriteAllText(marker, me.Id + " " + me.StartTime.ToFileTimeUtc() + " " + now);
+  Result = "0";
+}
+]]></Code>
+    </Task>
+  </UsingTask>
+
+  <UsingTask TaskName="BroforceTidyInstall" TaskFactory="RoslynCodeTaskFactory" AssemblyFile="$(MSBuildToolsPath)\Microsoft.Build.Tasks.Core.dll"
+             Condition="'$(OS)' == 'Windows_NT'">
+    <ParameterGroup>
+      <InstallPath ParameterType="System.String" Required="true" />
+      <Kind ParameterType="System.String" Required="true" />
+      <HadManifest ParameterType="System.Boolean" Required="true" />
+      <ProjectDir ParameterType="System.String" Required="true" />
+      <Removed ParameterType="Microsoft.Build.Framework.ITaskItem[]" Output="true" />
+      <Kept ParameterType="Microsoft.Build.Framework.ITaskItem[]" Output="true" />
+    </ParameterGroup>
+    <Task>
+      <Using Namespace="System.Collections.Generic" />
+      <Using Namespace="System.Diagnostics" />
+      <Using Namespace="System.IO" />
+      <Using Namespace="System.Text.RegularExpressions" />
+      <Code Type="Fragment" Language="cs"><![CDATA[
+var ip = Path.GetFullPath(InstallPath.TrimEnd('/', '\\'));
+Func<string, string, string> git = (cwd, args) => {
+  try {
+    var psi = new ProcessStartInfo("git", args) { UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true, CreateNoWindow = true };
+    if (cwd != null) psi.WorkingDirectory = cwd;
+    using (var p = Process.Start(psi)) { var o = p.StandardOutput.ReadToEnd(); p.StandardError.ReadToEnd(); p.WaitForExit(); return p.ExitCode == 0 ? o.Trim() : null; }
+  } catch (Exception) { return null; }
+};
+if (!HadManifest) {
+  var ours = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+  foreach (var l in File.ReadAllLines(Path.Combine(ip, ".install-manifest"))) ours.Add(l.Replace('/', '\\'));
+  foreach (var file in Directory.GetFiles(ip, "*", SearchOption.AllDirectories)) {
+    var rel = file.Substring(ip.Length + 1);
+    if (ours.Contains(rel) || rel == ".install-manifest" || rel.EndsWith(".cache", StringComparison.OrdinalIgnoreCase)) continue;
+    var ext = Path.GetExtension(file).ToLowerInvariant();
+    var stale = ext == ".dll" || ext == ".pdb" || ext == ".mdb";
+    foreach (var h in new[] { git(ProjectDir, "hash-object --path=\"" + rel.Replace('\\', '/') + "\" -- \"" + file + "\""), git(null, "hash-object --no-filters -- \"" + file + "\"") })
+      if (!stale && !string.IsNullOrEmpty(h)) stale = git(ProjectDir, "cat-file -e " + h) != null;
+    if (stale) File.Delete(file);
+  }
+}
+Func<string, string> modId = d => {
+  var i = Path.Combine(d, "Info.json");
+  if (!File.Exists(i)) { i = null; foreach (var sub in Directory.GetDirectories(d)) if (File.Exists(Path.Combine(sub, "Info.json"))) { i = Path.Combine(sub, "Info.json"); break; } }
+  if (i == null) return null;
+  var m = Regex.Match(File.ReadAllText(i), "\"Id\"\\s*:\\s*\"([^\"]*)\"");
+  return m.Success ? m.Groups[1].Value : null;
+};
+Func<string, string, bool> hasFile = (d, name) => {
+  if (File.Exists(Path.Combine(d, name))) return true;
+  foreach (var sub in Directory.GetDirectories(d)) if (File.Exists(Path.Combine(sub, name))) return true;
+  return false;
+};
+var newId = Kind == "Mods" ? modId(ip) : null;
+var jsons = new List<string>();
+if (Kind != "Mods") foreach (var j in Directory.GetFiles(ip, "*.mod.json")) jsons.Add(Path.GetFileName(j));
+var removed = new List<Microsoft.Build.Framework.ITaskItem>();
+var kept = new List<Microsoft.Build.Framework.ITaskItem>();
+foreach (var d in Directory.GetDirectories(Path.GetDirectoryName(ip))) {
+  if (string.Equals(Path.GetFullPath(d), ip, StringComparison.OrdinalIgnoreCase)) continue;
+  bool same = Kind == "Mods" ? newId != null && modId(d) == newId : jsons.Exists(j => hasFile(d, j));
+  if (!same) continue;
+  if (File.Exists(Path.Combine(d, ".install-manifest")) || File.Exists(Path.Combine(d, ".build-stamp.json"))) {
+    Directory.Delete(d, true);
+    removed.Add(new Microsoft.Build.Utilities.TaskItem(d));
+  } else {
+    kept.Add(new Microsoft.Build.Utilities.TaskItem(d));
+  }
+}
+Removed = removed.ToArray();
+Kept = kept.ToArray();
+]]></Code>
+    </Task>
+  </UsingTask>
 
   <Target Name="CollectLibReferences">
     <ItemGroup>
@@ -112,7 +230,7 @@
 
     <Warning Code="BRO0001"
              Condition="'@(_BroMakerLibReference)' != '' AND !Exists('$(BroMakerLibPath)') AND '$(_BroMakerLibPathUserSet)' != 'true'"
-             Text="BroMakerLibPath does not exist: $(BroMakerLibPath). Neither $(BroforcePath)/Mods/BroMaker/BroMakerLib.dll nor $(BroforcePath)/Mods/BroMaker-BroMaker/BroMakerLib/BroMakerLib.dll was found. Install BroMaker into that Broforce profile, or set BroMakerLibPath in BroforceGlobal.props or LocalBroforcePath.props." />
+             Text="BroMakerLibPath does not exist: $(BroMakerLibPath). None of $(BroforcePath)/Mods/BroMakerLib/BroMakerLib.dll, $(BroforcePath)/Mods/BroMaker-BroMaker/BroMakerLib/BroMakerLib.dll and $(BroforcePath)/Mods/BroMaker/BroMakerLib.dll was found. Install BroMaker into that Broforce profile, or set BroMakerLibPath in BroforceGlobal.props or LocalBroforcePath.props." />
 
     <Warning Code="BRO0002"
              Condition="'@(_RocketLibReference)' != '' AND !Exists('$(RocketLibPath)') AND '$(_RocketLibPathUserSet)' == 'true'"
@@ -124,10 +242,10 @@
 
     <Warning Code="BRO0003"
              Condition="!Exists('$(LibPath)') AND '$(_LibPathUserSet)' == 'true'"
-             Text="LibPath is set to $(LibPath) but that directory does not exist. Check the value in BroforceGlobal.props or LocalBroforcePath.props." />
+             Text="LibPath is set to $(LibPath) but that directory does not exist. Set LibPath in LocalBroforcePath.props or BroforceGlobal.props to the libs folder of a BroforceMods or Broforce-Templates clone." />
     <Warning Code="BRO0003"
              Condition="!Exists('$(LibPath)') AND '$(_LibPathUserSet)' != 'true'"
-             Text="LibPath does not exist: $(LibPath). Reference DLLs are expected at &lt;repos root&gt;/BroforceMods/libs. Set LibPath in BroforceGlobal.props or LocalBroforcePath.props." />
+             Text="LibPath does not exist: $(LibPath). Clone BroforceMods beside this repo, or set LibPath in LocalBroforcePath.props to the libs folder of a BroforceMods or Broforce-Templates clone." />
   </Target>
 
   <Target Name="ReportStageReferences" BeforeTargets="ResolveAssemblyReferences"
@@ -139,12 +257,14 @@
     </PropertyGroup>
 
     <Exec Condition="'$(IsLinux)' == 'true' AND '$(_RocketLibFromStage)' == 'true' AND '@(_RocketLibReference)' != ''"
-          Command="f='$(_RocketLibStampDir)/.build-stamp.json'; [ -f &quot;%24f&quot; ] || f='$(_RocketLibStampDir)/../.build-stamp.json'; grep -o '&quot;buildId&quot;[^,]*' &quot;%24f&quot; 2&gt;/dev/null | head -n 1 | cut -d'&quot;' -f4"
+          Command="f=&quot;%24D/.build-stamp.json&quot;; [ -f &quot;%24f&quot; ] || f=&quot;%24D/../.build-stamp.json&quot;; grep -o '&quot;buildId&quot;[^,]*' &quot;%24f&quot; 2&gt;/dev/null | head -n 1 | cut -d'&quot;' -f4"
+          EnvironmentVariables="D=$([MSBuild]::Escape($(_RocketLibStampDir)))"
           ConsoleToMSBuild="true" IgnoreExitCode="true" ContinueOnError="true" StandardOutputImportance="low">
       <Output TaskParameter="ConsoleOutput" PropertyName="_RocketLibBuildId" />
     </Exec>
     <Exec Condition="'$(IsLinux)' == 'true' AND '$(_BroMakerLibFromStage)' == 'true' AND '@(_BroMakerLibReference)' != ''"
-          Command="f='$(_BroMakerLibStampDir)/.build-stamp.json'; [ -f &quot;%24f&quot; ] || f='$(_BroMakerLibStampDir)/../.build-stamp.json'; grep -o '&quot;buildId&quot;[^,]*' &quot;%24f&quot; 2&gt;/dev/null | head -n 1 | cut -d'&quot;' -f4"
+          Command="f=&quot;%24D/.build-stamp.json&quot;; [ -f &quot;%24f&quot; ] || f=&quot;%24D/../.build-stamp.json&quot;; grep -o '&quot;buildId&quot;[^,]*' &quot;%24f&quot; 2&gt;/dev/null | head -n 1 | cut -d'&quot;' -f4"
+          EnvironmentVariables="D=$([MSBuild]::Escape($(_BroMakerLibStampDir)))"
           ConsoleToMSBuild="true" IgnoreExitCode="true" ContinueOnError="true" StandardOutputImportance="low">
       <Output TaskParameter="ConsoleOutput" PropertyName="_BroMakerLibBuildId" />
     </Exec>
@@ -174,24 +294,52 @@
   </Target>
 
   <!-- A /p: global overrides any property set here but not a target condition, hence CLAUDECODE in the kill and launch conditions -->
+  <!-- BeforeTargets="Build" runs after Build's DependsOnTargets, so a failed compile never reaches the kill -->
   <Target Name="KillGameProcess" BeforeTargets="Build"
           Condition="'$(CloseBroforceOnBuild)' == 'true' AND '$(IsWindows)' == 'true' AND '$(SkipInstall)' != 'true' AND '$(CLAUDECODE)' == ''">
     <Exec Command="taskkill /f /t /im Broforce_beta.exe &gt;nul 2&gt;&amp;1"
           IgnoreExitCode="true"
-          ContinueOnError="true" />
-    <Message Text="Closed Broforce" Importance="high" Condition="'$(MSBuildLastTaskResult)' == 'true' AND '$(VerboseBuildOutput)' == 'true'" />
+          ContinueOnError="true">
+      <Output TaskParameter="ExitCode" PropertyName="_WinKillExit" />
+    </Exec>
+    <Message Text="Closed Broforce" Importance="high" Condition="'$(_WinKillExit)' == '0' AND '$(VerboseBuildOutput)' == 'true'" />
   </Target>
+
+  <PropertyGroup>
+    <!-- The user's game without bf: a Proton game's argv[0] is its exe path, and checking only argv[0] spares a process that merely names the exe -->
+    <_GameCandidatesScript>cands() {
+  { pgrep -x 'Broforce.x86_64'; pgrep -x Broforce; pgrep -x 'Broforce-bf-[a-z]*'
+    for p in `pgrep -f 'Broforce_beta[.]exe'`; do
+      case "`head -z -n 1 /proc/%24p/cmdline | tr -d '[:cntrl:]'`" in *Broforce_beta.exe) echo %24p;; esac
+    done; } 2&gt;/dev/null | sort -u
+}
+targets() {
+  for p in `cands`; do
+    if [ -n "%24INSTANCES" ]; then
+      cwd=`readlink /proc/%24p/cwd 2&gt;/dev/null`
+      case "%24cwd" in "%24INSTANCES"|"%24INSTANCES"/*) continue;; esac
+    fi
+    echo %24p
+  done
+}</_GameCandidatesScript>
+  </PropertyGroup>
 
   <!-- MSBuild still runs the AfterTargets hooks of a skipped target, hence the SkipInstall check -->
   <!-- AfterTargets hooks run in declaration order, so this kill runs before LaunchGameLinux -->
   <Target Name="KillGameProcessLinux" AfterTargets="InstallToGame"
           Condition="'$(CloseBroforceOnBuild)' == 'true' AND '$(IsLinux)' == 'true' AND '$(SkipInstall)' != 'true' AND '$(CLAUDECODE)' == ''">
     <PropertyGroup>
-      <_InstancesRootTrimmed Condition="'$(BroforceInstancesRoot)' != ''">$(BroforceInstancesRoot.TrimEnd('/'))</_InstancesRootTrimmed>
-      <_InstanceSkip Condition="'$(_InstancesRootTrimmed)' != ''">cwd=`readlink /proc/%24p/cwd 2&gt;/dev/null`; case "%24cwd" in '$(_InstancesRootTrimmed)'|'$(_InstancesRootTrimmed)'/*) continue;; esac; </_InstanceSkip>
+      <_KillScript>if command -v bf &gt;/dev/null 2&gt;&amp;1; then bf --kill; exit 0; fi
+$(_GameCandidatesScript)
+t=`targets`; [ -n "%24t" ] || exit 0
+kill -TERM %24t 2&gt;/dev/null
+deadline=%24((`date +%s` + 5))
+while :; do t=`targets`; [ -n "%24t" ] || break; [ `date +%s` -ge %24deadline ] &amp;&amp; break; sleep 1; done
+t=`targets`; if [ -n "%24t" ]; then kill -KILL %24t 2&gt;/dev/null; fi
+true</_KillScript>
     </PropertyGroup>
-    <!-- The bracketed pattern stops pgrep -f from matching this command's own shell; %24 is MSBuild's escape for a literal $ -->
-    <Exec Command="cands() { { pgrep -x 'Broforce.x86_64'; pgrep -x Broforce; pgrep -f '[B]roforce_beta.exe'; } 2&gt;/dev/null | sort -u; }; targets() { for p in `cands`; do $(_InstanceSkip)echo %24p; done; }; t=`targets`; [ -n &quot;%24t&quot; ] || exit 0; kill -TERM %24t 2&gt;/dev/null; deadline=%24((`date +%s`+5)); while :; do t=`targets`; [ -n &quot;%24t&quot; ] || break; [ `date +%s` -ge %24deadline ] &amp;&amp; break; sleep 1; done; t=`targets`; if [ -n &quot;%24t&quot; ]; then kill -KILL %24t 2&gt;/dev/null; fi; true"
+    <Exec Command="$(_KillScript)"
+          EnvironmentVariables="INSTANCES=$([MSBuild]::Escape($(BroforceInstancesRoot.TrimEnd('/'))))"
           IgnoreExitCode="true"
           ContinueOnError="true" />
     <Message Text="Closed Broforce" Importance="high" Condition="'$(VerboseBuildOutput)' == 'true'" />
@@ -223,36 +371,69 @@
     <Message Text="========================================" Importance="high" Condition="'$(VerboseBuildOutput)' == 'true'" />
   </Target>
 
-  <!-- Fresh copies must get new inodes: an installed hard link elsewhere still points at the old ones -->
-  <Target Name="RefreshModContentOutputs" AfterTargets="Build"
-          BeforeTargets="CopyXmlDocumentation;InstallToGame"
-          Condition="'$(SkipInstall)' != 'true'">
-    <Delete Files="$(ProjectDir)$(ModContentFolder)\$(TargetFileName)" ContinueOnError="true" />
-  </Target>
-
-  <Target Name="CopyXmlDocumentation" AfterTargets="Build" BeforeTargets="InstallToGame"
-          Condition="'$(CopyXmlDocToModContent)' == 'true' AND '$(SkipInstall)' != 'true'">
+  <!-- A fresh copy gets a new inode: an installed hard link still points at the old one -->
+  <Target Name="RefreshModContent" AfterTargets="Build" BeforeTargets="InstallToGame" Condition="'$(DesignTimeBuild)' != 'true'">
     <PropertyGroup>
-      <XmlDocPath>$(TargetDir)$(AssemblyName).xml</XmlDocPath>
-      <XmlDocDestination>$(ProjectDir)$(ModContentFolder)\$(AssemblyName).xml</XmlDocDestination>
+      <_XmlDocSource Condition="'$(CopyXmlDocToModContent)' == 'true'">$(TargetDir)$(AssemblyName).xml</_XmlDocSource>
+      <_XmlDocDestination>$(ProjectDir)$(ModContentFolder)\$(AssemblyName).xml</_XmlDocDestination>
+      <_RefreshModContentScript>set -e
+mkdir -p "%24OBJ" "%24MC"
+exec 7&gt;"%24OBJ/.modcontent.lock"
+flock -E 74 -w 120 7 || exit %24?
+rm -f "%24MC/%24DLL"
+cp "%24TARGET" "%24MC/%24DLL"
+if [ -n "%24XMLSRC" ] &amp;&amp; [ -f "%24XMLSRC" ]; then rm -f "%24MC/%24XMLNAME"; cp "%24XMLSRC" "%24MC/%24XMLNAME"; fi</_RefreshModContentScript>
     </PropertyGroup>
 
-    <Delete Files="$(XmlDocDestination)" ContinueOnError="true"
-            Condition="Exists('$(XmlDocPath)')" />
+    <Delete Condition="'$(IsWindows)' == 'true'" Files="$(ProjectDir)$(ModContentFolder)\$(TargetFileName)" ContinueOnError="true" />
+    <MakeDir Condition="'$(IsWindows)' == 'true'" Directories="$(ProjectDir)$(ModContentFolder)" />
+    <Copy Condition="'$(IsWindows)' == 'true'" SourceFiles="$(TargetPath)" DestinationFolder="$(ProjectDir)$(ModContentFolder)" SkipUnchangedFiles="false" Retries="3" RetryDelayMilliseconds="500" />
+    <Delete Condition="'$(IsWindows)' == 'true' AND '$(_XmlDocSource)' != '' AND Exists('$(_XmlDocSource)')" Files="$(_XmlDocDestination)" ContinueOnError="true" />
+    <Copy Condition="'$(IsWindows)' == 'true' AND '$(_XmlDocSource)' != '' AND Exists('$(_XmlDocSource)')" SourceFiles="$(_XmlDocSource)" DestinationFiles="$(_XmlDocDestination)" SkipUnchangedFiles="false" Retries="3" RetryDelayMilliseconds="500" />
 
-    <Copy SourceFiles="$(XmlDocPath)"
-          DestinationFiles="$(XmlDocDestination)"
-          SkipUnchangedFiles="false"
-          Condition="Exists('$(XmlDocPath)')" />
-
-    <Message Text="Copied XML documentation to $(ModContentFolder)" Importance="high"
-             Condition="Exists('$(XmlDocPath)') AND '$(VerboseBuildOutput)' == 'true'" />
+    <Exec Condition="'$(IsLinux)' == 'true'" IgnoreExitCode="true"
+          Command="$(_RefreshModContentScript)"
+          EnvironmentVariables="OBJ=$([MSBuild]::Escape($(MSBuildProjectDirectory)))/obj;MC=$([MSBuild]::Escape($(ProjectDir)$(ModContentFolder)));DLL=$([MSBuild]::Escape($(TargetFileName)));TARGET=$([MSBuild]::Escape($(TargetPath)));XMLSRC=$([MSBuild]::Escape($(_XmlDocSource)));XMLNAME=$([MSBuild]::Escape($(AssemblyName))).xml">
+      <Output TaskParameter="ExitCode" PropertyName="_RefreshModContentExit" />
+    </Exec>
+    <Error Code="BRO0006" Condition="'$(_RefreshModContentExit)' == '74'"
+           Text="Timed out after 120s waiting for obj/.modcontent.lock, held by another build of this project; $(ModContentFolder) was not refreshed." />
+    <Error Code="BRO0007" Condition="'$(_RefreshModContentExit)' != '' AND '$(_RefreshModContentExit)' != '0' AND '$(_RefreshModContentExit)' != '74'"
+           Text="Copying the build into $(ModContentFolder) failed with exit code $(_RefreshModContentExit)." />
+    <OnError ExecuteTargets="_ReleaseProjectBuildLock;RestartKilledGameWindows" />
   </Target>
 
   <!-- %24 is MSBuild's escape for a literal $. Exec rewrites every backslash in the command to a forward slash -->
-  <Target Name="CheckInstanceRelaunch" BeforeTargets="InstallToGame"
+  <Target Name="CheckInstanceRelaunch" AfterTargets="CleanCacheFiles"
           Condition="'$(IsLinux)' == 'true' AND '$(SkipInstall)' != 'true' AND '$(RelaunchInstanceOnBuild)' == 'true' AND '$(DeferInstanceRelaunch)' != 'true' AND '$(InstallTarget)' != 'custom'">
-    <Exec Command="if command -v bf &gt;/dev/null 2&gt;&amp;1; then s=`bf instance &quot;$(CLAUDE_SESSION_ID)&quot; status 2&gt;/dev/null`; case &quot;%24s&quot; in running=1*) echo running;; *) echo stopped;; esac; else echo nobf; fi"
+    <PropertyGroup>
+      <!-- bf's compose drops a Default Mods folder whose Id a stage Mods folder of another name carries -->
+      <_InstanceCheckScript>command -v bf &gt;/dev/null 2&gt;&amp;1 || { echo nobf; exit 0; }
+s=`bf instance "%24SID" status 2&gt;/dev/null`
+case "%24s" in running=1*) ;; *) echo stopped; exit 0;; esac
+r="%24INSTANCES/%24SID/composed"
+[ -f "%24r" ] || { echo running; exit 0; }
+field() { echo "%241" | grep -o '"'"%242"'": *"[^"]*"' | head -n 1 | cut -d'"' -f4; }
+mid() { i=`find "%241" -maxdepth 2 -name Info.json -print -quit 2&gt;/dev/null`; [ -z "%24i" ] || sed -n '/"Id"[[:space:]]*:[[:space:]]*"[^"]*"/{s/.*"Id"[[:space:]]*:[[:space:]]*"//;p;}' "%24i" 2&gt;/dev/null | head -n 1 | cut -d'"' -f1; }
+sids=; [ -z "%24STAGE" ] || sids=%24(for d in "%24STAGE/Mods"/*/; do [ ! -d "%24d" ] || mid "%24{d%/}"; done)
+want=%24(for kind in Mods BroMaker_Storage; do
+  for d in "%24DEFAULT/%24kind"/*/ "%24STAGE/%24kind"/*/; do [ -d "%24d" ] || continue; d=%24{d%/}; echo "%24kind/%24{d##*/}"; done
+done | LC_ALL=C sort -u | while IFS= read -r kn; do
+  if [ -n "%24STAGE" ] &amp;&amp; [ -d "%24STAGE/%24kn" ]; then src=stage; p="%24STAGE/%24kn"; else src=default; p="%24DEFAULT/%24kn"; fi
+  if [ %24src = default ] &amp;&amp; [ -n "%24sids" ] &amp;&amp; [ "%24{kn%%/*}" = Mods ]; then
+    id=%24(mid "%24p"); [ -z "%24id" ] || ! echo "%24sids" | grep -qxF "%24id" || continue
+  fi
+  id=; [ ! -f "%24p/.build-stamp.json" ] || id=%24(field "%24(cat "%24p/.build-stamp.json")" buildId)
+  echo "%24kn %24src %24{id:-null}"
+done | LC_ALL=C sort)
+got=%24(grep -v '^{"composed"' "%24r" | while IFS= read -r l; do
+  k=%24(field "%24l" kind); [ "%24k" = Mods ] || [ "%24k" = BroMaker_Storage ] || continue
+  b=%24(field "%24l" buildId); echo "%24k/%24(field "%24l" name) %24(field "%24l" source) %24{b:-null}"
+done | LC_ALL=C sort)
+if [ "%24want" = "%24got" ]; then echo current; else echo running; fi</_InstanceCheckScript>
+    </PropertyGroup>
+    <Exec Command="$(_InstanceCheckScript)"
+          EnvironmentVariables="SID=$([MSBuild]::Escape($(CLAUDE_SESSION_ID)));STAGE=$([MSBuild]::Escape($(BroforceSessionStage)));DEFAULT=$([MSBuild]::Escape($(BroforcePath.TrimEnd('/'))));INSTANCES=$([MSBuild]::Escape($(BroforceInstancesRoot.TrimEnd('/'))))"
           ConsoleToMSBuild="true" IgnoreExitCode="true" StandardOutputImportance="low">
       <Output TaskParameter="ConsoleOutput" PropertyName="_InstanceStatus" />
     </Exec>
@@ -261,6 +442,8 @@
              Text="bf is not on PATH; instance $(CLAUDE_SESSION_ID) was not checked." />
     <Message Importance="low" Condition="'$(_InstanceStatus)' == 'stopped'"
              Text="Instance $(CLAUDE_SESSION_ID) is not running; nothing to relaunch." />
+    <Message Importance="high" Condition="'$(_InstanceStatus)' == 'current'"
+             Text="Instance $(CLAUDE_SESSION_ID) was composed from the builds installed now; not relaunched." />
 
     <PropertyGroup>
       <_InstanceRelaunchDue Condition="'$(_InstanceStatus)' == 'running'">true</_InstanceRelaunchDue>
@@ -269,21 +452,37 @@
 
   <Target Name="InstallToGame" AfterTargets="Build" DependsOnTargets="DetectProjectType"
           Condition="'$(SkipInstall)' != 'true'">
-    <MakeDir Directories="$(ProjectDir)$(ModContentFolder)" />
-
-    <Copy SourceFiles="$(TargetPath)"
-          DestinationFolder="$(ProjectDir)$(ModContentFolder)"
-          SkipUnchangedFiles="false" />
-
-    <ItemGroup>
+    <ItemGroup Condition="'$(IsWindows)' == 'true'">
       <ModContentFiles Include="$(ProjectDir)$(ModContentFolder)\**\*.*" />
+      <!-- Paths go through metadata: an apostrophe in a path would end a quoted transform -->
+      <_WinInstallFile Include="@(ModContentFiles)">
+        <Rel>%(RecursiveDir)%(Filename)%(Extension)</Rel>
+        <Dest>$(InstallPath)%(RecursiveDir)%(Filename)%(Extension)</Dest>
+      </_WinInstallFile>
     </ItemGroup>
 
+    <ReadLinesFromFile Condition="'$(IsWindows)' == 'true' AND Exists('$(InstallPath).install-manifest')"
+                       File="$(InstallPath).install-manifest">
+      <Output TaskParameter="Lines" ItemName="_WinOldManifest" />
+    </ReadLinesFromFile>
+    <ItemGroup Condition="'$(IsWindows)' == 'true'">
+      <_WinStaleFile Include="@(_WinOldManifest)" Exclude="@(_WinInstallFile->'%(Rel)')" />
+      <_WinStaleFile>
+        <Dest>$(InstallPath)%(Identity)</Dest>
+      </_WinStaleFile>
+    </ItemGroup>
+
+    <PropertyGroup Condition="'$(IsWindows)' == 'true'">
+      <_WinHadManifest>false</_WinHadManifest>
+      <_WinHadManifest Condition="Exists('$(InstallPath).install-manifest')">true</_WinHadManifest>
+    </PropertyGroup>
     <MakeDir Directories="$(InstallPath)" Condition="'$(IsWindows)' == 'true'" />
 
+    <Delete Condition="'$(IsWindows)' == 'true'" Files="@(_WinStaleFile->'%(Dest)')" ContinueOnError="true" />
+
     <Copy Condition="'$(IsWindows)' == 'true'"
-          SourceFiles="@(ModContentFiles)"
-          DestinationFiles="@(ModContentFiles->'$(InstallPath)%(RecursiveDir)%(Filename)%(Extension)')"
+          SourceFiles="@(_WinInstallFile)"
+          DestinationFiles="@(_WinInstallFile->'%(Dest)')"
           SkipUnchangedFiles="true"
           UseHardlinksIfPossible="$(UseHardLinksForInstall)"
           Retries="3"
@@ -291,37 +490,61 @@
       <Output TaskParameter="CopiedFiles" ItemName="CopiedContentFiles" />
     </Copy>
 
+    <WriteLinesToFile Condition="'$(IsWindows)' == 'true'"
+                      File="$(InstallPath).install-manifest"
+                      Lines="@(_WinInstallFile->'%(Rel)')"
+                      Overwrite="true" />
+
+    <BroforceTidyInstall Condition="'$(IsWindows)' == 'true'" InstallPath="$(InstallPath)" Kind="$(InstallKind)" HadManifest="$(_WinHadManifest)"
+                         ProjectDir="$(MSBuildProjectDirectory)" ContinueOnError="true">
+      <Output TaskParameter="Removed" ItemName="_SameIdRemoved" />
+      <Output TaskParameter="Kept" ItemName="_SameIdKept" />
+    </BroforceTidyInstall>
+
     <PropertyGroup Condition="'$(IsLinux)' == 'true'">
-      <!-- One staging tree per build: two checkouts installing the same mod must not share one -->
       <_InstallStagingDir>$(BroforceInstallRoot)/.install-staging/$(InstallFolderName).$([System.Guid]::NewGuid())</_InstallStagingDir>
+      <_StageContentScript>set -e
+mkdir -p "%24OBJ"
+exec 7&gt;"%24OBJ/.modcontent.lock"
+flock -E 74 -w 120 7 || exit %24?
+rm -rf "%24STG"
+mkdir -p "%24STG"
+cp -RL "%24MC/." "%24STG/"</_StageContentScript>
     </PropertyGroup>
 
-    <Exec Condition="'$(IsLinux)' == 'true'"
-          Command="rm -rf '$(_InstallStagingDir)' &amp;&amp; mkdir -p '$(_InstallStagingDir)'" />
+    <Exec Condition="'$(IsLinux)' == 'true'" IgnoreExitCode="true"
+          Command="$(_StageContentScript)"
+          EnvironmentVariables="OBJ=$([MSBuild]::Escape($(MSBuildProjectDirectory)))/obj;MC=$([MSBuild]::Escape($(ProjectDir)$(ModContentFolder)));STG=$([MSBuild]::Escape($(_InstallStagingDir)))">
+      <Output TaskParameter="ExitCode" PropertyName="_StageContentExit" />
+    </Exec>
 
-    <Copy Condition="'$(IsLinux)' == 'true'"
-          SourceFiles="@(ModContentFiles)"
-          DestinationFiles="@(ModContentFiles->'$(_InstallStagingDir)/%(RecursiveDir)%(Filename)%(Extension)')"
-          UseHardlinksIfPossible="$(UseHardLinksForInstall)"
-          Retries="3"
-          RetryDelayMilliseconds="500">
-      <Output TaskParameter="CopiedFiles" ItemName="CopiedContentFiles" />
-    </Copy>
+    <Error Code="BRO0006"
+           Condition="'$(IsLinux)' == 'true' AND '$(_StageContentExit)' == '74'"
+           Text="Timed out after 120s waiting for obj/.modcontent.lock, held by another build of this project. Nothing was installed." />
+    <Error Code="BRO0007"
+           Condition="'$(IsLinux)' == 'true' AND '$(_StageContentExit)' != '0' AND '$(_StageContentExit)' != '74'"
+           Text="Copying the build into $(_InstallStagingDir) failed with exit code $(_StageContentExit). Nothing was installed." />
+
+    <CallTarget Targets="_ReleaseProjectBuildLock" />
 
     <Exec Condition="'$(IsLinux)' == 'true'" IgnoreExitCode="true" StandardOutputImportance="low" ConsoleToMSBuild="true"
-          Command="git -C '$(MSBuildProjectDirectory)' rev-parse --path-format=absolute --git-common-dir 2&gt;/dev/null | sed 's|/[^/]*%24||; s|.*/||'">
+          EnvironmentVariables="D=$([MSBuild]::Escape($(MSBuildProjectDirectory)))"
+          Command="git -C &quot;%24D&quot; rev-parse --path-format=absolute --git-common-dir 2&gt;/dev/null | sed 's|/[^/]*%24||; s|.*/||'">
       <Output TaskParameter="ConsoleOutput" PropertyName="_StampRepo" />
     </Exec>
     <Exec Condition="'$(IsLinux)' == 'true'" IgnoreExitCode="true" StandardOutputImportance="low" ConsoleToMSBuild="true"
-          Command="git -C '$(MSBuildProjectDirectory)' rev-parse --abbrev-ref HEAD 2&gt;/dev/null">
+          EnvironmentVariables="D=$([MSBuild]::Escape($(MSBuildProjectDirectory)))"
+          Command="git -C &quot;%24D&quot; rev-parse --abbrev-ref HEAD 2&gt;/dev/null">
       <Output TaskParameter="ConsoleOutput" PropertyName="_StampBranch" />
     </Exec>
     <Exec Condition="'$(IsLinux)' == 'true'" IgnoreExitCode="true" StandardOutputImportance="low" ConsoleToMSBuild="true"
-          Command="git -C '$(MSBuildProjectDirectory)' rev-parse HEAD 2&gt;/dev/null">
+          EnvironmentVariables="D=$([MSBuild]::Escape($(MSBuildProjectDirectory)))"
+          Command="git -C &quot;%24D&quot; rev-parse HEAD 2&gt;/dev/null">
       <Output TaskParameter="ConsoleOutput" PropertyName="_StampCommit" />
     </Exec>
     <Exec Condition="'$(IsLinux)' == 'true'" IgnoreExitCode="true" StandardOutputImportance="low" ConsoleToMSBuild="true"
-          Command="if git -C '$(MSBuildProjectDirectory)' rev-parse --git-dir &gt;/dev/null 2&gt;&amp;1; then if [ -n &quot;`git -C '$(MSBuildProjectDirectory)' status --porcelain --untracked-files=no 2&gt;/dev/null`&quot; ]; then echo true; else echo false; fi; fi">
+          EnvironmentVariables="D=$([MSBuild]::Escape($(MSBuildProjectDirectory)))"
+          Command="if git -C &quot;%24D&quot; rev-parse --git-dir &gt;/dev/null 2&gt;&amp;1; then if [ -n &quot;`git -C &quot;%24D&quot; status --porcelain --untracked-files=no 2&gt;/dev/null`&quot; ]; then echo true; else echo false; fi; fi">
       <Output TaskParameter="ConsoleOutput" PropertyName="_StampDirty" />
     </Exec>
 
@@ -345,39 +568,261 @@
                       Overwrite="true" />
 
     <PropertyGroup Condition="'$(IsLinux)' == 'true'">
-      <_InstallSwapPre Condition="'$(InstallTarget)' == 'default'">rm -rf '$(BroforceInstallBackupRoot)/$(InstallFolderName)'; if [ -e '$(InstallDir)' ]; then mkdir -p '$(BroforceInstallBackupRoot)'; mv '$(InstallDir)' '$(BroforceInstallBackupRoot)/$(InstallFolderName)'; fi</_InstallSwapPre>
-      <_InstallSwapPre Condition="'$(InstallTarget)' != 'default'">rm -rf '$(InstallDir)'</_InstallSwapPre>
-      <!-- The launcher composes from the stage under the stage's own lock, so take it for the removal -->
-      <_InstallSwapPost Condition="'$(InstallTarget)' == 'default' AND '$(InstallTo)' == 'default' AND '$(BroforceStageExists)' == 'true'">; exec 8&gt;'$(BroforceSessionStage)/.install.lock'; flock -E 76 -w 120 8 || exit %24?; rm -rf '$(BroforceSessionStage)/$(InstallKind)/$(InstallFolderName)'</_InstallSwapPost>
+      <_SwapDefault Condition="'$(InstallTarget)' == 'default'">1</_SwapDefault>
+      <_SwapPost Condition="'$(InstallTarget)' == 'default' AND '$(InstallTo)' == 'default' AND '$(BroforceStageExists)' == 'true'">1</_SwapPost>
+      <_SwapOwner Condition="'$(InstallTarget)' == 'stage'">1</_SwapOwner>
+      <!-- flock exits 75 (76 for the stage's lock) on a wait expiry; 79 means the installed copy already matches the build -->
+      <_InstallSwapScript>set -e
+to_backup() {
+  b="%24BACKUP/%24{1##*/}"; o="%24BACKUP/.%24{1##*/}.old"
+  mkdir -p "%24BACKUP"; rm -rf "%24o"
+  [ -f "%24BACKUP/.root" ] || (cd "%24ROOT" &amp;&amp; pwd -P) &gt; "%24BACKUP/.root"
+  [ ! -e "%24b" ] || mv "%24b" "%24o"
+  mv "%241" "%24b" || { rm -rf "%24b"; [ ! -e "%24o" ] || mv "%24o" "%24b"; return 1; }
+}
+modid() {
+  i="%241/Info.json"; [ -f "%24i" ] || i=%24(find "%241" -maxdepth 2 -name Info.json -print -quit 2&gt;/dev/null)
+  [ -z "%24i" ] || grep -o '"Id"[^,}]*' "%24i" | head -n 1 | cut -d'"' -f4
+}
+if [ -n "%24OWNER" ] &amp;&amp; [ -n "%24STAGEROOT" ] &amp;&amp; [ "%24ROOT" = "%24STAGEROOT/%24SID/UMM" ]; then
+  for s in "%24STAGEROOT"/*/; do
+    s=%24{s%/}; id=%24{s##*/}
+    case "%24id" in ''|*[!A-Za-z0-9_-]*|"%24SID") continue;; esac
+    [ -d "%24s/UMM" ] || continue
+    [ ! -e "%24INSTANCES/%24id" ] || continue
+    [ -z "`find "%24s" -mmin -1440 -print -quit 2&gt;/dev/null`" ] || continue
+    if [ -f "%24s/.owner" ]; then
+      op=; ost=; read -r op ost &lt; "%24s/.owner" || true
+      case "%24op" in ''|*[!0-9]*) ;; *) [ "`sed 's/.*) //' /proc/%24op/stat 2&gt;/dev/null | cut -d' ' -f20`" != "%24ost" ] || continue;; esac
+    else
+      [ -z "`find "%24s" -mmin -10080 -print -quit 2&gt;/dev/null`" ] || continue
+    fi
+    ( flock -n 6 || exit 0; rm -rf "%24s" ) 6&gt;&gt;"%24s/UMM/.install.lock" || true
+  done
+fi
+mkdir -p "%24ROOT"
+exec 9&gt;"%24ROOT/.install.lock"
+flock -E 75 -w 120 9 || exit %24?
+if [ -n "%24OWNER" ] &amp;&amp; [ -n "%24OWNERPID" ]; then
+  echo "%24OWNERPID `sed 's/.*) //' /proc/%24OWNERPID/stat 2&gt;/dev/null | cut -d' ' -f20`" &gt; "%24ROOT/../.owner" || true
+fi
+find "%24ROOT/.install-staging" -mindepth 1 -maxdepth 1 -name "%24NAME.*" ! -path "%24STG" -mmin +60 -exec rm -rf {} + || true
+mkdir -p "%24ROOT/%24KIND"
+(cd "%24STG" &amp;&amp; find . -type f ! -path ./.build-stamp.json ! -path ./.install-manifest | LC_ALL=C sort) &gt; "%24STG/.install-manifest"
+same=
+if [ -f "%24DIR/.install-manifest" ] &amp;&amp; cmp -s "%24DIR/.install-manifest" "%24STG/.install-manifest"; then
+  same=1
+  while IFS= read -r f; do cmp -s "%24STG/%24f" "%24DIR/%24f" || { same=; break; }; done &lt; "%24STG/.install-manifest"
+fi
+if [ -n "%24same" ]; then
+  rm -rf "%24STG"
+else
+  if [ -d "%24DIR" ]; then
+    (cd "%24DIR" &amp;&amp; find . -type f ! -name '*.cache' ! -path ./.build-stamp.json ! -path ./.install-manifest) | while IFS= read -r f; do
+      [ ! -e "%24STG/%24f" ] || continue
+      if [ -f "%24DIR/.install-manifest" ]; then
+        ! grep -qxF "%24f" "%24DIR/.install-manifest" || continue
+      elif [ -f "%24DIR/.build-stamp.json" ]; then
+        [ "%24DIR/%24f" -nt "%24DIR/.build-stamp.json" ] || continue
+      else
+        case "%24f" in *.dll|*.pdb|*.mdb) continue;; esac
+        for h in %24(git -C "%24PROJ" hash-object --path="%24{f#./}" -- "%24DIR/%24f" 2&gt;/dev/null) %24(git hash-object --no-filters -- "%24DIR/%24f" 2&gt;/dev/null); do
+          ! git -C "%24PROJ" cat-file -e "%24h" 2&gt;/dev/null || continue 2
+        done
+      fi
+      mkdir -p "%24STG/%24{f%/*}"
+      ln "%24DIR/%24f" "%24STG/%24f" 2&gt;/dev/null || cp -p "%24DIR/%24f" "%24STG/%24f"
+    done
+  fi
+  if [ -n "%24DEFAULT" ] &amp;&amp; [ -e "%24DIR" ]; then
+    to_backup "%24DIR" || exit 1
+    mv "%24STG" "%24DIR" || { mv "%24b" "%24DIR"; [ ! -e "%24o" ] || mv "%24o" "%24b"; exit 1; }
+    rm -rf "%24o"
+  else
+    rm -rf "%24DIR"
+    mv "%24STG" "%24DIR"
+  fi
+fi
+newid=; [ "%24KIND" != Mods ] || newid=%24(modid "%24DIR")
+same_id() {
+  for x in "%241"/*/; do
+    x=%24{x%/}; [ -d "%24x" ] &amp;&amp; [ "%24{x##*/}" != "%24NAME" ] || continue
+    if [ "%24KIND" = Mods ]; then
+      [ -n "%24newid" ] &amp;&amp; [ "%24(modid "%24x")" = "%24newid" ] || continue
+    else
+      [ -n "%24(cd "%24DIR" &amp;&amp; for j in *.mod.json; do [ ! -e "%24j" ] || find "%24x" -maxdepth 2 -name "%24j" -print -quit; done)" ] || continue
+    fi
+    if { [ -f "%24x/.build-stamp.json" ] || [ -f "%24x/.install-manifest" ]; } &amp;&amp; if [ -n "%242" ]; then to_backup "%24x" &amp;&amp; rm -rf "%24o"; else rm -rf "%24x"; fi; then
+      echo "%24x" &gt;&gt; "%24NOTES.%243"
+    else
+      echo "%24x" &gt;&gt; "%24NOTES.%244"
+    fi
+  done
+}
+same_id "%24ROOT/%24KIND" "%24DEFAULT" removed kept
+if [ -n "%24POST" ]; then
+  exec 8&gt;"%24STAGE/.install.lock"
+  flock -E 76 -w 120 8 || exit %24?
+  rm -rf "%24STAGE/%24KIND/%24NAME"
+  same_id "%24STAGE/%24KIND" "" stage-removed stage-kept
+fi
+[ -z "%24same" ] || exit 79</_InstallSwapScript>
     </PropertyGroup>
 
-    <!-- %24 is MSBuild's escape for a literal $; flock exits 75 (76 for the stage's lock) on a wait expiry -->
+    <Exec Condition="'$(IsLinux)' == 'true'" IgnoreExitCode="true" StandardOutputImportance="low" ConsoleToMSBuild="true"
+          Command="mkdir -p &quot;%24ROOT&quot; &amp;&amp; cd &quot;%24ROOT&quot; &amp;&amp; pwd -P | sha256sum | cut -c1-16"
+          EnvironmentVariables="ROOT=$([MSBuild]::Escape($(BroforceInstallRoot)))">
+      <Output TaskParameter="ConsoleOutput" PropertyName="_InstallBackupKey" />
+    </Exec>
+    <PropertyGroup Condition="'$(IsLinux)' == 'true'">
+      <_InstallBackupDir>$(BroforceInstallBackupRoot)/$(_InstallBackupKey)</_InstallBackupDir>
+      <_InstallNotes>$(_InstallStagingDir).notes</_InstallNotes>
+    </PropertyGroup>
+
     <Exec Condition="'$(IsLinux)' == 'true'" IgnoreExitCode="true"
-          Command="set -e; mkdir -p '$(BroforceInstallRoot)'; exec 9&gt;'$(BroforceInstallRoot)/.install.lock'; flock -E 75 -w 120 9 || exit %24?; find '$(BroforceInstallRoot)/.install-staging' -mindepth 1 -maxdepth 1 -name '$(InstallFolderName).*' ! -path '$(_InstallStagingDir)' -mmin +60 -exec rm -rf {} + || true; mkdir -p '$(BroforceInstallRoot)/$(InstallKind)'; $(_InstallSwapPre); mv '$(_InstallStagingDir)' '$(InstallDir)'$(_InstallSwapPost)">
+          Command="$(_InstallSwapScript)"
+          EnvironmentVariables="ROOT=$([MSBuild]::Escape($(BroforceInstallRoot)));KIND=$(InstallKind);NAME=$([MSBuild]::Escape($(InstallFolderName)));DIR=$([MSBuild]::Escape($(InstallDir)));STG=$([MSBuild]::Escape($(_InstallStagingDir)));NOTES=$([MSBuild]::Escape($(_InstallNotes)));BACKUP=$([MSBuild]::Escape($(_InstallBackupDir)));DEFAULT=$(_SwapDefault);POST=$(_SwapPost);STAGE=$([MSBuild]::Escape($(BroforceSessionStage)));OWNER=$(_SwapOwner);OWNERPID=$([MSBuild]::Escape($(CLAUDE_PID)));SID=$([MSBuild]::Escape($(CLAUDE_SESSION_ID)));STAGEROOT=$([MSBuild]::Escape($(BroforceStageRoot)));INSTANCES=$([MSBuild]::Escape($(BroforceInstancesRoot)));PROJ=$([MSBuild]::Escape($(MSBuildProjectDirectory)))">
       <Output TaskParameter="ExitCode" PropertyName="_InstallSwapExit" />
     </Exec>
+
+    <ReadLinesFromFile Condition="'$(_InstallNotes)' != '' AND Exists('$(_InstallNotes).kept')" File="$(_InstallNotes).kept">
+      <Output TaskParameter="Lines" ItemName="_SameIdKept" />
+    </ReadLinesFromFile>
+    <ReadLinesFromFile Condition="'$(_InstallNotes)' != '' AND Exists('$(_InstallNotes).removed')" File="$(_InstallNotes).removed">
+      <Output TaskParameter="Lines" ItemName="_SameIdRemoved" />
+    </ReadLinesFromFile>
+    <ReadLinesFromFile Condition="'$(_InstallNotes)' != '' AND Exists('$(_InstallNotes).stage-removed')" File="$(_InstallNotes).stage-removed">
+      <Output TaskParameter="Lines" ItemName="_SameIdStageRemoved" />
+    </ReadLinesFromFile>
+    <ReadLinesFromFile Condition="'$(_InstallNotes)' != '' AND Exists('$(_InstallNotes).stage-kept')" File="$(_InstallNotes).stage-kept">
+      <Output TaskParameter="Lines" ItemName="_SameIdStageKept" />
+    </ReadLinesFromFile>
+    <Delete Condition="'$(_InstallNotes)' != ''" Files="$(_InstallNotes).kept;$(_InstallNotes).removed;$(_InstallNotes).stage-removed;$(_InstallNotes).stage-kept" ContinueOnError="true" />
+    <PropertyGroup>
+      <_SameIdBackupNote Condition="'$(IsLinux)' == 'true' AND '$(InstallTarget)' == 'default'">; it was moved to $(_InstallBackupDir)</_SameIdBackupNote>
+    </PropertyGroup>
 
     <Error Code="BRO0006"
            Condition="'$(IsLinux)' == 'true' AND '$(_InstallSwapExit)' == '75'"
            Text="Timed out after 120s waiting for .install.lock in $(BroforceInstallRoot). Nothing was installed." />
-    <Error Code="BRO0006"
-           Condition="'$(IsLinux)' == 'true' AND '$(_InstallSwapExit)' == '76'"
-           Text="Installed into $(InstallDir), then timed out after 120s waiting for .install.lock in $(BroforceSessionStage). This session's stage still holds its own $(InstallFolderName)." />
+    <Warning Code="BRO0012"
+             Condition="'$(IsLinux)' == 'true' AND '$(_InstallSwapExit)' == '76'"
+             Text="Promoted into $(InstallDir), then timed out after 120s waiting for .install.lock in $(BroforceSessionStage), so this session's stage still holds its own $(InstallFolderName) and the session's instance keeps loading that copy over the promoted one. The next promotion of it, or make unisolate, removes it." />
     <Error Code="BRO0007"
-           Condition="'$(IsLinux)' == 'true' AND '$(_InstallSwapExit)' != '0' AND '$(_InstallSwapExit)' != '75' AND '$(_InstallSwapExit)' != '76'"
-           Text="Installing into $(InstallDir) failed with exit code $(_InstallSwapExit)." />
+           Condition="'$(IsLinux)' == 'true' AND '$(_InstallSwapExit)' != '0' AND '$(_InstallSwapExit)' != '75' AND '$(_InstallSwapExit)' != '76' AND '$(_InstallSwapExit)' != '79'"
+           Text="Installing into $(InstallDir) failed with exit code $(_InstallSwapExit). The previous copy and its backup are left as they were." />
 
     <Message Importance="high"
-             Condition="'$(IsLinux)' == 'true' AND '$(_InstallSwapExit)' == '0' AND '$(_PromotesIntoDefault)' == 'true'"
-             Text="Promoted $(InstallFolderName) into the Default profile ($(InstallDir)); any previous copy is in $(BroforceInstallBackupRoot)/$(InstallFolderName). Other builds in this session install into $(BroforceSessionStage)." />
+             Condition="'$(IsLinux)' == 'true' AND ('$(_InstallSwapExit)' == '0' OR '$(_InstallSwapExit)' == '76') AND '$(_PromotesIntoDefault)' == 'true'"
+             Text="Promoted $(InstallFolderName) into the Default profile ($(InstallDir)); any previous copy is in $(_InstallBackupDir)/$(InstallFolderName). Other builds in this session install into $(BroforceSessionStage)." />
+    <Message Importance="high" Condition="'@(_SameIdRemoved)' != ''"
+             Text="Removed %(_SameIdRemoved.Identity), an earlier install of this mod under another folder name$(_SameIdBackupNote)." />
+    <Message Importance="high" Condition="'@(_SameIdStageRemoved)' != ''"
+             Text="Removed %(_SameIdStageRemoved.Identity) from this session's stage, an earlier install of this mod under another folder name." />
+    <Warning Code="BRO0014" Condition="'@(_SameIdKept)' != ''"
+             Text="%(_SameIdKept.Identity) holds the same mod as $(InstallDir) but was not installed by this build system, so it was left in place and the game loads both. Remove one of them." />
+    <Warning Code="BRO0014" Condition="'@(_SameIdStageKept)' != ''"
+             Text="%(_SameIdStageKept.Identity) in this session's stage holds the same mod as $(InstallDir) but was not installed by this build system, so it was left in place and this session's instance loads it instead of the Default copy. Remove it." />
+    <Message Importance="high"
+             Condition="'$(IsLinux)' == 'true' AND '$(_InstallSwapExit)' == '79' AND '$(_PromotesIntoDefault)' == 'true'"
+             Text="$(InstallFolderName) in the Default profile ($(InstallDir)) already matches this build, so nothing was reinstalled and its backup is unchanged." />
+    <Message Importance="normal"
+             Condition="'$(IsLinux)' == 'true' AND '$(_InstallSwapExit)' == '79' AND '$(_PromotesIntoDefault)' != 'true'"
+             Text="$(InstallDir) already matches this build; nothing was reinstalled." />
     <Message Text="✓ Installed successfully" Importance="high" Condition="'$(VerboseBuildOutput)' == 'true'" />
-    <Message Text="  Files: @(CopiedContentFiles->Count()) files" Importance="high" Condition="'$(VerboseBuildOutput)' == 'true'" />
+    <Message Text="  Files: @(CopiedContentFiles->Count()) files" Importance="high" Condition="'$(VerboseBuildOutput)' == 'true' AND '$(IsWindows)' == 'true'" />
 
-    <OnError ExecuteTargets="RemoveInstallStaging" />
+    <OnError ExecuteTargets="RemoveInstallStaging;_ReleaseProjectBuildLock;RestartKilledGameWindows" />
+  </Target>
+
+  <PropertyGroup Condition="'$(DesignTimeBuild)' != 'true'">
+    <BuildDependsOn>_AcquireProjectBuildLock;$(BuildDependsOn)</BuildDependsOn>
+    <CleanDependsOn>_AcquireProjectCleanLock;$(CleanDependsOn)</CleanDependsOn>
+    <_BuildLockOwnerFile>$([System.IO.Path]::Combine($(MSBuildProjectDirectory), 'obj', '.build-owner'))</_BuildLockOwnerFile>
+    <_BuildLockBusyText>Another build of $(MSBuildProjectName) is running (MSBuild process {owner}); two builds of one project at once overwrite each other's obj and bin. Build again once it finishes. If no build is running, delete $(_BuildLockOwnerFile).</_BuildLockBusyText>
+    <_BuildLockFailText>Could not check $(_BuildLockOwnerFile) for another build of $(MSBuildProjectName) (exit code {exit}).</_BuildLockFailText>
+    <!-- The owner is the MSBuild node running the build, the Exec shell's parent; a dead owner, or one older than 10 minutes, is stale -->
+    <_BuildLockAcquireScript>mkdir -p "%24OBJ"
+exec 6&gt;"%24OBJ/.build.lock"
+flock -w 30 6 || exit 72
+st() { sed 's/.*) //' /proc/%241/stat 2&gt;/dev/null | cut -d' ' -f20; }
+now=%24(date +%s)
+if [ -f "%24OBJ/.build-owner" ]; then
+  op=; ost=; oat=; read -r op ost oat &lt; "%24OBJ/.build-owner" || true
+  if [ -n "%24op" ] &amp;&amp; [ "%24op" != "%24PPID" ] &amp;&amp; [ -n "%24ost" ] &amp;&amp; [ "%24(st "%24op")" = "%24ost" ] &amp;&amp; [ %24((now - %24{oat:-0})) -lt 600 ]; then echo "%24op"; exit 73; fi
+fi
+echo "%24PPID %24(st %24PPID) %24now" &gt; "%24OBJ/.build-owner"</_BuildLockAcquireScript>
+    <_BuildLockReleaseScript>[ -f "%24OBJ/.build-owner" ] || exit 0
+exec 6&gt;"%24OBJ/.build.lock"
+flock -w 30 6 || exit 0
+op=; read -r op rest &lt; "%24OBJ/.build-owner" || true
+[ "%24op" != "%24PPID" ] || rm -f "%24OBJ/.build-owner"</_BuildLockReleaseScript>
+  </PropertyGroup>
+
+  <Target Name="_AcquireProjectBuildLock">
+    <Exec Condition="'$(IsLinux)' == 'true'" Command="$(_BuildLockAcquireScript)" EnvironmentVariables="OBJ=$([MSBuild]::Escape($(MSBuildProjectDirectory)))/obj"
+          ConsoleToMSBuild="true" IgnoreExitCode="true" StandardOutputImportance="low">
+      <Output TaskParameter="ExitCode" PropertyName="_BuildLockExit" />
+      <Output TaskParameter="ConsoleOutput" PropertyName="_BuildLockOwner" />
+    </Exec>
+    <BroforceProjectLock Condition="'$(IsWindows)' == 'true'" ObjDir="$(MSBuildProjectDirectory)/obj" Mode="acquire">
+      <Output TaskParameter="Result" PropertyName="_BuildLockExit" />
+      <Output TaskParameter="Owner" PropertyName="_BuildLockOwner" />
+    </BroforceProjectLock>
+    <Error Code="BRO0013" Condition="'$(_BuildLockExit)' == '73'"
+           Text="$(_BuildLockBusyText.Replace('{owner}', '$(_BuildLockOwner)'))" />
+    <Error Code="BRO0013" Condition="'$(_BuildLockExit)' != '0' AND '$(_BuildLockExit)' != '73'"
+           Text="$(_BuildLockFailText.Replace('{exit}', '$(_BuildLockExit)'))" />
+  </Target>
+
+  <Target Name="_AcquireProjectCleanLock">
+    <Exec Condition="'$(IsLinux)' == 'true'" Command="$(_BuildLockAcquireScript)" EnvironmentVariables="OBJ=$([MSBuild]::Escape($(MSBuildProjectDirectory)))/obj"
+          ConsoleToMSBuild="true" IgnoreExitCode="true" StandardOutputImportance="low">
+      <Output TaskParameter="ExitCode" PropertyName="_BuildLockExit" />
+      <Output TaskParameter="ConsoleOutput" PropertyName="_BuildLockOwner" />
+    </Exec>
+    <BroforceProjectLock Condition="'$(IsWindows)' == 'true'" ObjDir="$(MSBuildProjectDirectory)/obj" Mode="acquire">
+      <Output TaskParameter="Result" PropertyName="_BuildLockExit" />
+      <Output TaskParameter="Owner" PropertyName="_BuildLockOwner" />
+    </BroforceProjectLock>
+    <Error Code="BRO0013" Condition="'$(_BuildLockExit)' == '73'"
+           Text="$(_BuildLockBusyText.Replace('{owner}', '$(_BuildLockOwner)'))" />
+    <Error Code="BRO0013" Condition="'$(_BuildLockExit)' != '0' AND '$(_BuildLockExit)' != '73'"
+           Text="$(_BuildLockFailText.Replace('{exit}', '$(_BuildLockExit)'))" />
+  </Target>
+
+  <Target Name="_ReleaseProjectBuildLock" AfterTargets="Build"
+          Condition="'$(DesignTimeBuild)' != 'true'">
+    <Exec Condition="'$(IsLinux)' == 'true'" Command="$(_BuildLockReleaseScript)" EnvironmentVariables="OBJ=$([MSBuild]::Escape($(MSBuildProjectDirectory)))/obj"
+          IgnoreExitCode="true" ContinueOnError="true" />
+    <BroforceProjectLock Condition="'$(IsWindows)' == 'true'" ObjDir="$(MSBuildProjectDirectory)/obj" Mode="release" ContinueOnError="true" />
+  </Target>
+
+  <!-- A failed compile skips Build's AfterTargets, but CoreBuild's OnError runs _CleanRecordFileWrites, whose hook releases -->
+  <Target Name="_ReleaseProjectBuildLockOnError" AfterTargets="_CleanRecordFileWrites"
+          Condition="'$(DesignTimeBuild)' != 'true'">
+    <Exec Condition="'$(IsLinux)' == 'true'" Command="$(_BuildLockReleaseScript)" EnvironmentVariables="OBJ=$([MSBuild]::Escape($(MSBuildProjectDirectory)))/obj"
+          IgnoreExitCode="true" ContinueOnError="true" />
+    <BroforceProjectLock Condition="'$(IsWindows)' == 'true'" ObjDir="$(MSBuildProjectDirectory)/obj" Mode="release" ContinueOnError="true" />
+  </Target>
+
+  <Target Name="_ReleaseProjectCleanLock" AfterTargets="Clean"
+          Condition="'$(DesignTimeBuild)' != 'true'">
+    <Exec Condition="'$(IsLinux)' == 'true'" Command="$(_BuildLockReleaseScript)" EnvironmentVariables="OBJ=$([MSBuild]::Escape($(MSBuildProjectDirectory)))/obj"
+          IgnoreExitCode="true" ContinueOnError="true" />
+    <BroforceProjectLock Condition="'$(IsWindows)' == 'true'" ObjDir="$(MSBuildProjectDirectory)/obj" Mode="release" ContinueOnError="true" />
   </Target>
 
   <Target Name="RemoveInstallStaging" Condition="'$(IsLinux)' == 'true' AND '$(_InstallStagingDir)' != ''">
-    <Exec Command="rm -rf '$(_InstallStagingDir)'" IgnoreExitCode="true" ContinueOnError="true" />
+    <Exec Command="rm -rf &quot;%24STG&quot;" EnvironmentVariables="STG=$([MSBuild]::Escape($(_InstallStagingDir)))"
+          IgnoreExitCode="true" ContinueOnError="true" />
+  </Target>
+
+  <!-- A failed install runs no AfterTargets, so without this a game the build closed would stay closed -->
+  <Target Name="RestartKilledGameWindows"
+          Condition="'$(IsWindows)' == 'true' AND '$(_WinKillExit)' == '0' AND '$(LaunchBroforceOnBuild)' == 'true' AND '$(CLAUDECODE)' == ''">
+    <CallTarget Targets="LaunchGame" />
+    <Message Importance="high" Text="The install failed after the build closed Broforce, so Broforce was launched again on the previous build." />
   </Target>
 
   <Target Name="CleanCacheFiles" AfterTargets="InstallToGame"
@@ -391,32 +836,59 @@
 
   <Target Name="RelaunchInstance" AfterTargets="CleanCacheFiles"
           Condition="'$(_InstanceRelaunchDue)' == 'true' AND '$(DeferInstanceRelaunch)' != 'true'">
-    <Exec Command="bf instance &quot;$(CLAUDE_SESSION_ID)&quot; relaunch" IgnoreExitCode="true">
+    <Exec Command="bf instance &quot;%24SID&quot; relaunch" EnvironmentVariables="SID=$([MSBuild]::Escape($(CLAUDE_SESSION_ID)))" IgnoreExitCode="true">
       <Output TaskParameter="ExitCode" PropertyName="_InstanceRelaunchExit" />
     </Exec>
-
-    <Error Code="BRO0009"
-           Condition="'$(_InstanceRelaunchExit)' != '0'"
-           Text="Relaunching instance $(CLAUDE_SESSION_ID) failed with exit code $(_InstanceRelaunchExit); the launcher's message is above. The build is installed; the instance keeps running the previous build unless the launcher stopped it." />
 
     <Message Importance="high"
              Condition="'$(_InstanceRelaunchExit)' == '0'"
              Text="Relaunched instance $(CLAUDE_SESSION_ID) on the new build. Call wait_for_game before the next inspector call." />
   </Target>
 
-  <Target Name="RestartUserGame" BeforeTargets="RelaunchInstance"
-          Condition="'$(RestartUserGameOnPromotion)' == 'true' AND '$(IsLinux)' == 'true' AND '$(_PromotesIntoDefault)' == 'true' AND '$(SkipInstall)' != 'true' AND '$(DeferInstanceRelaunch)' != 'true' AND ('$(_InstallSwapExit)' == '0' OR '$(_InstallSwapExit)' == '')">
-    <Exec Command="bf --kill; sleep 1; bf --visible $(LaunchArgs)" IgnoreExitCode="true">
+  <Target Name="RestartUserGame" AfterTargets="RelaunchInstance"
+          Condition="'$(RestartUserGameOnPromotion)' == 'true' AND '$(IsLinux)' == 'true' AND '$(_PromotesIntoDefault)' == 'true' AND '$(SkipInstall)' != 'true' AND '$(DeferInstanceRelaunch)' != 'true' AND ('$(_InstallSwapExit)' == '0' OR '$(_InstallSwapExit)' == '' OR '$(_InstallSwapExit)' == '76' OR '$(_InstallSwapExit)' == '79')">
+    <PropertyGroup>
+      <_UserGameCheckScript>command -v bf &gt;/dev/null 2&gt;&amp;1 || { echo nobf; exit 0; }
+pids=`bf --status 2&gt;/dev/null | sed -n 's/^Game: running (pid //p' | tr -d ')'`
+[ -n "%24pids" ] || { echo due; exit 0; }
+n=`stat -c %Y "%24DEFAULT/Mods" "%24DEFAULT/BroMaker_Storage" 2&gt;/dev/null | sort -n | tail -n 1`
+now=`date +%s`
+for p in %24pids; do
+  e=`ps -o etimes= -p "%24p" 2&gt;/dev/null | tr -d ' '`
+  if [ -z "%24e" ] || [ -z "%24n" ] || [ "%24n" -ge %24((now - e)) ]; then echo due; exit 0; fi
+done
+echo current</_UserGameCheckScript>
+    </PropertyGroup>
+    <Exec Command="$(_UserGameCheckScript)" EnvironmentVariables="DEFAULT=$([MSBuild]::Escape($(BroforcePath)))"
+          ConsoleToMSBuild="true" IgnoreExitCode="true" StandardOutputImportance="low">
+      <Output TaskParameter="ConsoleOutput" PropertyName="_UserGameState" />
+    </Exec>
+
+    <Exec Condition="'$(_UserGameState)' == 'due'"
+          Command="set -f; bf --restart --visible --no-unlock %24LA" EnvironmentVariables="LA=$([MSBuild]::Escape($(LaunchArgs)))"
+          IgnoreExitCode="true">
       <Output TaskParameter="ExitCode" PropertyName="_UserGameLaunchExit" />
     </Exec>
 
     <Warning Code="BRO0010"
-             Condition="'$(_UserGameLaunchExit)' != '0'"
-             Text="The mod is promoted into the Default profile, but bf --visible exited with code $(_UserGameLaunchExit), so the user's game may not have started." />
+             Condition="'$(_UserGameState)' == 'nobf'"
+             Text="The mod is promoted into the Default profile, but bf is not on PATH, so the user's game was not restarted." />
+    <Warning Code="BRO0010"
+             Condition="'$(_UserGameState)' == 'due' AND '$(_UserGameLaunchExit)' != '0'"
+             Text="The mod is promoted into the Default profile, but bf --restart --visible --no-unlock exited with code $(_UserGameLaunchExit); its message is above. A refusal before the launch, such as a locked screen, leaves the user's game running the previous build; a failure after it can leave the game stopped." />
 
     <Message Importance="high"
-             Condition="'$(_UserGameLaunchExit)' == '0'"
+             Condition="'$(_UserGameState)' == 'current'"
+             Text="The user's game started after the Default profile last changed, so it already runs this build; not restarted." />
+    <Message Importance="high"
+             Condition="'$(_UserGameState)' == 'due' AND '$(_UserGameLaunchExit)' == '0'"
              Text="Restarted the user's game on the Default profile." />
+  </Target>
+
+  <Target Name="ReportInstanceRelaunch" AfterTargets="RestartUserGame"
+          Condition="'$(_InstanceRelaunchExit)' != '' AND '$(_InstanceRelaunchExit)' != '0'">
+    <Error Code="BRO0009"
+           Text="Relaunching instance $(CLAUDE_SESSION_ID) failed with exit code $(_InstanceRelaunchExit); the launcher's message is above. The build is installed; the instance keeps running the previous build unless the launcher stopped it." />
   </Target>
 
   <Target Name="LaunchGame" AfterTargets="InstallToGame"
@@ -430,14 +902,50 @@
 
   <Target Name="LaunchGameLinux" AfterTargets="InstallToGame"
           Condition="'$(LaunchBroforceOnBuild)' == 'true' AND '$(IsLinux)' == 'true' AND '$(SkipInstall)' != 'true' AND '$(CLAUDECODE)' == ''">
-    <Exec Command="if command -v bf &gt;/dev/null 2&gt;&amp;1; then bf; else xdg-open steam://rungameid/274190; fi"
-          Condition="'$(LaunchArgs)' == ''" />
-    <Exec Command="if command -v bf &gt;/dev/null 2&gt;&amp;1; then bf $(LaunchArgs); else xdg-open 'steam://run/274190//$(LaunchArgs)/'; fi"
-          Condition="'$(LaunchArgs)' != ''" />
+    <PropertyGroup>
+      <!-- xdg-open can run the Steam handler in the foreground, so it is detached from the build's output -->
+      <_LaunchScript>set -f
+if command -v bf &gt;/dev/null 2&gt;&amp;1; then exec bf %24LA; fi
+u=steam://rungameid/274190
+[ -z "%24LA" ] || u="steam://run/274190//%24LA/"
+setsid -f xdg-open "%24u" &lt;/dev/null &gt;/dev/null 2&gt;&amp;1</_LaunchScript>
+    </PropertyGroup>
+    <Exec Command="$(_LaunchScript)" EnvironmentVariables="LA=$([MSBuild]::Escape($(LaunchArgs)))" IgnoreExitCode="true">
+      <Output TaskParameter="ExitCode" PropertyName="_LaunchExit" />
+    </Exec>
+    <Warning Code="BRO0011" Condition="'$(_LaunchExit)' != '0'"
+             Text="The build is installed, but launching Broforce exited with code $(_LaunchExit); the launcher's message is above." />
     <Message Text="Launching Broforce" Importance="high" Condition="'$(VerboseBuildOutput)' == 'true'" />
   </Target>
 
-  <Target Name="LaunchOnly" DependsOnTargets="CheckInstanceRelaunch;LaunchGame;LaunchGameLinux;RestartUserGame;RelaunchInstance">
+  <Target Name="ReportRunningGame" AfterTargets="InstallToGame"
+          Condition="'$(SkipInstall)' != 'true' AND '$(InstallTarget)' == 'default' AND !('$(CloseBroforceOnBuild)' == 'true' AND '$(CLAUDECODE)' == '') AND !('$(IsLinux)' == 'true' AND '$(RestartUserGameOnPromotion)' == 'true' AND '$(_PromotesIntoDefault)' == 'true') AND (('$(IsLinux)' == 'true' AND ('$(_InstallSwapExit)' == '0' OR '$(_InstallSwapExit)' == '76')) OR ('$(IsWindows)' == 'true' AND '@(CopiedContentFiles)' != ''))">
+    <PropertyGroup>
+      <_RunningGameScript>if command -v bf &gt;/dev/null 2&gt;&amp;1; then
+  [ -z "%24(bf --status 2&gt;/dev/null | sed -n 's/^Game: running (pid //p')" ] || echo running
+  exit 0
+fi
+$(_GameCandidatesScript)
+[ -z "%24(targets)" ] || echo running</_RunningGameScript>
+      <_RunningGameHint Condition="'$(CLAUDECODE)' == ''">, or build with LAUNCH=yes</_RunningGameHint>
+      <_RunningGameHint Condition="'$(CLAUDECODE)' != '' AND '$(CLAUDE_SESSION_ID)' != ''">, or promote again without LAUNCH=no, which restarts it</_RunningGameHint>
+    </PropertyGroup>
+    <Exec Condition="'$(IsLinux)' == 'true'" Command="$(_RunningGameScript)"
+          EnvironmentVariables="INSTANCES=$([MSBuild]::Escape($(BroforceInstancesRoot.TrimEnd('/'))))"
+          ConsoleToMSBuild="true" IgnoreExitCode="true" StandardOutputImportance="low">
+      <Output TaskParameter="ConsoleOutput" PropertyName="_RunningGame" />
+    </Exec>
+    <!-- Git Bash puts GNU find ahead of Windows' on PATH -->
+    <Exec Condition="'$(IsWindows)' == 'true'"
+          Command="(tasklist /NH /FI &quot;IMAGENAME eq Broforce_beta.exe&quot; | &quot;$(SystemRoot)\System32\find.exe&quot; /I &quot;Broforce_beta.exe&quot; &gt;nul || tasklist /NH /FI &quot;IMAGENAME eq Broforce.exe&quot; | &quot;$(SystemRoot)\System32\find.exe&quot; /I &quot;Broforce.exe&quot; &gt;nul) &amp;&amp; echo running"
+          ConsoleToMSBuild="true" IgnoreExitCode="true" StandardOutputImportance="low">
+      <Output TaskParameter="ConsoleOutput" PropertyName="_RunningGame" />
+    </Exec>
+    <Message Importance="high" Condition="'$(_RunningGame)' == 'running'"
+             Text="Broforce is running and keeps the previous build of $(MSBuildProjectName) until it restarts: close Broforce and launch it again, or use stop_game and launch_game in the Unity Inspector MCP$(_RunningGameHint)." />
+  </Target>
+
+  <Target Name="LaunchOnly" DependsOnTargets="CheckInstanceRelaunch;LaunchGame;LaunchGameLinux;RelaunchInstance;RestartUserGame;ReportInstanceRelaunch">
     <Warning Code="BRO0004"
              Condition="('$(LaunchBroforceOnBuild)' != 'true' OR '$(CLAUDECODE)' != '') AND '$(RelaunchInstanceOnBuild)' != 'true' AND ('$(RestartUserGameOnPromotion)' != 'true' OR '$(_PromotesIntoDefault)' != 'true')"
              Text="LaunchOnly has nothing to do unless LaunchBroforceOnBuild=true is passed outside a Claude Code session, a running instance of this session is due a relaunch, or InstallTo=default is passed under a session with RestartUserGameOnPromotion on" />

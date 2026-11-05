@@ -2,16 +2,17 @@
 import filecmp
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
+import sys
 import time
-from typing import NoReturn, Optional
+from typing import Optional
 
-import questionary
 import typer
 
-from . import __version__
+from . import __version__, prompts
 from .colors import Colors, init_colors
 from .paths import TemplatesDirNotFound
 from .config import (
@@ -28,32 +29,44 @@ from .paths import get_repos_parent, get_templates_dir, get_config_dir, is_windo
 from .project_types import PROJECT_TYPES, get_type_names, get_display_names
 from .project import (
     Project,
+    count_projects_in_repo,
     detect_current_repo,
     find_project_by_name,
     find_projects,
     get_repos_to_search,
+    is_repo_path,
+    repo_entry,
+    repo_name_of,
+    repos_for_named_lookup,
 )
 from .templates import (
+    LOCAL_PROPS_NAME,
+    copy_file,
     copyanything,
+    ensure_local_props_ignored,
+    find_props_file,
     find_replace,
+    regenerate_guids,
     rename_files,
+    write_default_gitignore,
 )
 from .thunderstore import (
     CACHE_DURATION,
     FETCH_RETRY_INTERVAL,
     DependencyVersionsUnavailable,
+    PromptCancelled,
     add_changelog_entry,
     check_missing_required,
     clear_cache,
     fail_dependency_versions,
     do_init_thunderstore,
     do_package,
-    find_changelog,
     get_cache_file,
     get_dependency_versions,
     get_latest_version_entries,
     get_unreleased_entries,
     has_unreleased_version,
+    next_unreleased_header,
 )
 
 app = typer.Typer(
@@ -65,11 +78,7 @@ app = typer.Typer(
 
 def _get_repos_for_completion(repos_parent: str) -> list[str]:
     """Get repos to use for completion."""
-    current_repo = detect_current_repo(repos_parent)
-    if current_repo:
-        return [current_repo]
-    config = load_config()
-    return config.get('repos', [])
+    return get_repos_to_search(repos_parent)[0] or []
 
 
 def _escape_for_completion(name: str) -> str:
@@ -131,21 +140,62 @@ def _split_editor(editor: str, fallback: str = '') -> list[str]:
     return tokens or [fallback]
 
 
-def _run_batch(projects: list[Project], action, **kwargs) -> None:
+def _error_text(e: BaseException) -> str:
+    return str(e) or type(e).__name__
+
+
+def _repos_parent() -> str:
+    try:
+        return str(get_repos_parent())
+    except TemplatesDirNotFound as e:
+        print(f"{Colors.FAIL}Error: {e}{Colors.ENDC}")
+        raise typer.Exit(1)
+
+
+def _fail_no_repos() -> None:
+    print(f"{Colors.FAIL}Error: No repos configured. Use 'bt config add-repo <path>' to add repos.{Colors.ENDC}")
+    raise typer.Exit(1)
+
+
+def _searched_repos_hold_one_project(repos_parent: str, repos: list[str]) -> bool:
+    return sum(count_projects_in_repo(repos_parent, r) for r in repos) == 1
+
+
+def _find_named_project(repos_parent: str, project_name: str) -> Project:
+    repos = repos_for_named_lookup(repos_parent)
+    project = find_project_by_name(repos_parent, project_name, repos=repos)
+    if project:
+        return project
+    print(f"{Colors.FAIL}Error: Could not find project '{project_name}'{Colors.ENDC}")
+    print(f"Searched: {', '.join(repos) if repos else f'no repos (none configured, none in {repos_parent})'}")
+    print(f"If it is in another repo, register that repo: {Colors.CYAN}bt config add-repo <path>{Colors.ENDC}")
+    raise typer.Exit(1)
+
+
+def _run_batch(projects: list[Project], action, failures: Optional[list[str]] = None, **kwargs) -> None:
     """Run an action on multiple projects, continuing on failure."""
-    failures = []
-    for project in projects:
+    failures = list(failures or [])
+    skipped = []
+    for index, project in enumerate(projects):
         if len(projects) > 1:
             print(f"\n{Colors.HEADER}{'='*50}{Colors.ENDC}")
         try:
             action(project, **kwargs)
-        except (SystemExit, typer.Exit):
-            failures.append(project.name)
+        except PromptCancelled:
+            print(f"\n{Colors.WARNING}Cancelled; {len(projects) - index - 1} project(s) not attempted{Colors.ENDC}")
+            break
+        except typer.Exit as e:
+            (failures if e.exit_code else skipped).append(project.name)
+        except SystemExit as e:
+            (failures if e.code else skipped).append(project.name)
         except Exception as e:
-            print(f"{Colors.FAIL}Error: {e}{Colors.ENDC}")
+            print(f"{Colors.FAIL}Error: {_error_text(e)}{Colors.ENDC}")
             failures.append(project.name)
+    if skipped:
+        print(f"\n{Colors.CYAN}{len(skipped)} project(s) skipped: {', '.join(skipped)}{Colors.ENDC}")
     if failures:
         print(f"\n{Colors.WARNING}{len(failures)} project(s) failed: {', '.join(failures)}{Colors.ENDC}")
+        raise typer.Exit(1)
 
 
 def select_projects_interactive(
@@ -154,29 +204,30 @@ def select_projects_interactive(
     use_all_repos: bool = False,
     allow_batch: bool = True
 ) -> list[Project]:
-    """Interactive project selection for commands."""
+    """Interactive project selection for commands; exits 1 when there is nothing to select."""
     repos, is_single_repo = get_repos_to_search(repos_parent, use_all_repos)
     if not repos:
-        print(f"{Colors.FAIL}Error: No repos configured. Use 'bt config add-repo' to add repos.{Colors.ENDC}")
-        return []
+        _fail_no_repos()
 
     if mode == 'package':
         projects = find_projects(repos_parent, repos, require_metadata=True)
         no_projects_msg = "No projects with Thunderstore metadata found"
-        no_projects_hint = "Run: broforce-tools init-thunderstore"
+        no_projects_hint = "Run: bt init-thunderstore"
         batch_label = "Package all"
+        command = "bt package"
     else:
         projects = find_projects(repos_parent, repos, exclude_with_metadata=True)
         no_projects_msg = "No projects needing Thunderstore initialization found"
         no_projects_hint = "All projects already have metadata"
         batch_label = "Initialize all"
+        command = "bt init-thunderstore"
 
     if not projects:
         print(f"{Colors.FAIL}Error: {no_projects_msg}{Colors.ENDC}")
         print(no_projects_hint)
-        return []
+        raise typer.Exit(1)
 
-    if len(projects) == 1:
+    if len(projects) == 1 and _searched_repos_hold_one_project(repos_parent, repos):
         print(f"{Colors.CYAN}Using project: {projects[0].name}{Colors.ENDC}")
         return [projects[0]]
 
@@ -191,7 +242,8 @@ def select_projects_interactive(
         choices.extend([f"{project.name} ({project.repo})" for project in projects])
 
     prompt = f"Select project:" if not is_single_repo else f"Select project from {repos[0]}:"
-    selection = questionary.select(prompt, choices=choices).ask()
+    names = ', '.join(p.name for p in projects)
+    selection = prompts.select(prompt, choices, f'Pass the project name: {command} "<name>" ({names}).')
 
     if not selection:
         return []
@@ -212,6 +264,110 @@ def select_projects_interactive(
         return []
 
 
+_PROJECT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._-]*$")
+
+_MAKEFILE_COMMON_TARGETS = frozenset({
+    'build', 'build-no-launch', 'clean', 'rebuild', 'cleanup', 'cleanup-changed', 'unisolate', 'help',
+})
+
+SHARED_BUILD_FILES = (
+    ('Scripts/BroforceModBuild.targets', 'Scripts/BroforceModBuild.targets'),
+    ('Scripts/Makefile.common', 'Scripts/Makefile.common'),
+    ('Scripts/BroforceMods.DotSettings', 'Scripts/BroforceMods.DotSettings'),
+    ('LocalBroforcePath.example.props', 'Scripts/LocalBroforcePath.example.props'),
+    ('.editorconfig', '.editorconfig'),
+)
+
+
+def _make_target_name(name: str) -> str:
+    return name.lower().replace(' ', '-')
+
+
+def _csharp_identifier(name: str, separator: str) -> str:
+    ident = re.sub(r'[^A-Za-z0-9_]', separator, name)
+    return f"_{ident}" if ident[:1].isdigit() else ident
+
+
+def _makefile_uses_projects_list(repo_path: str) -> bool:
+    try:
+        with open(os.path.join(repo_path, 'Makefile'), encoding='utf-8', errors='replace') as f:
+            return re.search(r'^\s*PROJECTS\s*[:?+]?=\s*\S', f.read(), re.MULTILINE) is not None
+    except OSError:
+        return False
+
+
+def _shared_build_file_source(canonical_rel: str, template_dir: str, repos_parent: str) -> Optional[str]:
+    for root in (os.path.join(repos_parent, 'Broforce-Templates'), template_dir):
+        path = os.path.join(root, *canonical_rel.split('/'))
+        if os.path.isfile(path):
+            return path
+    return None
+
+
+def _seed_build_system(repo_path: str, repo_name: str, template_dir: str, repos_parent: str) -> None:
+    scripts_dir = os.path.join(repo_path, 'Scripts')
+    if not os.path.exists(scripts_dir):
+        os.makedirs(scripts_dir)
+        print(f"{Colors.GREEN}Created Scripts directory: {scripts_dir}{Colors.ENDC}")
+
+    for dest_rel, canonical_rel in SHARED_BUILD_FILES:
+        dest = os.path.join(repo_path, *dest_rel.split('/'))
+        if os.path.exists(dest):
+            continue
+        source = _shared_build_file_source(canonical_rel, template_dir, repos_parent)
+        if source is None:
+            print(f"{Colors.WARNING}Warning: {canonical_rel} not found in template repo{Colors.ENDC}")
+            continue
+        copy_file(source, dest)
+        print(f"{Colors.GREEN}Copied {dest_rel} to output repository{Colors.ENDC}")
+
+    makefile = os.path.join(repo_path, 'Makefile')
+    if not os.path.exists(makefile):
+        with open(makefile, 'w', encoding='utf-8') as f:
+            f.write(f"PROJECT_NAME := {repo_name}\nAUTO_DISCOVER := 1\n\ninclude Scripts/Makefile.common\n")
+        print(f"{Colors.GREEN}Created Makefile (auto-discover mode){Colors.ENDC}")
+
+    if write_default_gitignore(repo_path):
+        print(f"{Colors.GREEN}Created .gitignore{Colors.ENDC}")
+
+    print(f"{Colors.CYAN}Add {repo_name} to SYNCED_REPOS in Broforce-Templates/Scripts/sync-targets.sh "
+          f"so sync-targets.sh keeps these files current.{Colors.ENDC}")
+
+
+def _print_next_steps(output_repo_path: str, name: str, template_type: str, type_info: dict,
+                      thunderstore_done: bool) -> None:
+    steps = []
+    if type_info["has_code"]:
+        scripts_dir = os.path.join(output_repo_path, 'Scripts')
+        if not (find_props_file(scripts_dir, LOCAL_PROPS_NAME) or find_props_file(scripts_dir, 'BroforceGlobal.props')):
+            if os.path.isfile(os.path.join(output_repo_path, 'LocalBroforcePath.example.props')):
+                steps.append(f"Copy LocalBroforcePath.example.props to {LOCAL_PROPS_NAME} in {output_repo_path} "
+                             f"and set BroforcePath in it to your game's UMM folder")
+            else:
+                steps.append(f"Create {LOCAL_PROPS_NAME} in {output_repo_path} setting BroforcePath to your game's "
+                             f"UMM folder (Broforce-Templates/Scripts/LocalBroforcePath.example.props shows the format)")
+        if template_type == "bro":
+            steps.append("Install BroMaker through r2modman (BroMakerLibPath finds it under BroforcePath's Mods folder), "
+                         "or set BroMakerLibPath in " + LOCAL_PROPS_NAME)
+        csproj = '/'.join([name, name, f"{name}.csproj"])
+        if is_windows():
+            steps.append(f'Build it: open {name}/{name}.sln in Visual Studio, or run msbuild "{csproj}" in {output_repo_path}')
+        elif os.path.isfile(os.path.join(output_repo_path, 'Makefile')):
+            steps.append(f"Build it: make {_make_target_name(name)} in {output_repo_path}")
+        else:
+            steps.append(f'Build it: msbuild "{csproj}" in {output_repo_path}')
+        steps.append(f"The build installs it into BroforcePath; launch Broforce to test your {template_type}")
+    else:
+        steps.append("Edit the .fa.json file to set the Wearer and sprite")
+        steps.append("Replace placeholder.png with your sprite")
+    if not thunderstore_done:
+        steps.append(f'Run bt init-thunderstore "{name}" when ready to publish')
+
+    print(f"\n{Colors.CYAN}Next steps:{Colors.ENDC}")
+    for number, step in enumerate(steps, 1):
+        print(f"  {number}. {step}")
+
+
 def do_create_project(
     template_type: Optional[str],
     name: Optional[str],
@@ -223,14 +379,13 @@ def do_create_project(
 ) -> None:
     """Create a new project from templates."""
     template_dir = get_templates_dir()
-    repos_parent = str(get_repos_parent())
-    scripts_dir = os.path.join(template_dir, 'Scripts')
+    repos_parent = _repos_parent()
 
     # Collect missing required values for non-interactive mode
     missing: list[tuple[str, str]] = []
 
     if output_repo:
-        output_repo_name = output_repo
+        output_repo_name = repo_entry(repos_parent, output_repo)
         print(f"{Colors.BLUE}Using output repository: {output_repo_name}{Colors.ENDC}")
     else:
         current_repo = detect_current_repo(repos_parent)
@@ -256,23 +411,20 @@ def do_create_project(
 
             choices.append("Enter another repository name...")
 
-            selection = questionary.select(
-                "Select output repository:",
-                choices=choices
-            ).ask()
+            repo_hint = "Pass -o/--output-repo with a repo name or path."
+            selection = prompts.select("Select output repository:", choices, repo_hint)
 
             if not selection:
                 raise typer.Exit()
 
             if selection == "Enter another repository name...":
-                output_repo_name = questionary.text(
-                    "Enter repository name:"
-                ).ask()
+                output_repo_name = prompts.text("Enter repository name or path:", repo_hint)
                 if output_repo_name is None:
                     raise typer.Exit()
                 if not output_repo_name:
                     print(f"{Colors.FAIL}Error: Repository name cannot be empty.{Colors.ENDC}")
                     raise typer.Exit(1)
+                output_repo_name = repo_entry(repos_parent, output_repo_name)
             elif selection.endswith(" (current directory)"):
                 output_repo_name = current_repo
             else:
@@ -286,18 +438,15 @@ def do_create_project(
         missing.append(("--type / -t", f"Project type ({', '.join(get_type_names())})"))
     else:
         type_choices = [
-            questionary.Choice(
+            prompts.Choice(
                 title=display,
                 value=display.lower(),
                 shortcut_key=display[0].lower(),
             )
             for display in get_display_names()
         ]
-        choice = questionary.select(
-            "What would you like to create?",
-            choices=type_choices,
-            use_shortcuts=True,
-        ).ask()
+        choice = prompts.select("What would you like to create?", type_choices,
+                                f"Pass -t/--type ({', '.join(get_type_names())}).", use_shortcuts=True)
 
         if not choice:
             raise typer.Exit()
@@ -322,31 +471,41 @@ def do_create_project(
         print(f"{Colors.WARNING}Please ensure the repository '{output_repo_name}' exists in: {repos_parent}{Colors.ENDC}")
         raise typer.Exit(1)
 
-    releases_dir = os.path.join(output_repo_path, 'Releases')
-    release_dir = os.path.join(output_repo_path, 'Release')
-    if os.path.isdir(release_dir) and not os.path.isdir(releases_dir):
-        base_release = release_dir
-    else:
-        base_release = releases_dir
+    def release_folder_for(candidate: str) -> str:
+        return Project(candidate, output_repo_name, candidate, repos_parent).get_releases_path(create=True)
 
     if not os.path.exists(templatePath):
         print(f"{Colors.FAIL}Error: Template directory not found: {templatePath}{Colors.ENDC}")
         print(f"Please ensure the '{source_template_name}' directory exists in your repository.")
         raise typer.Exit(1)
 
+    projects_list_mode = _makefile_uses_projects_list(output_repo_path)
+
     def _name_conflicts(candidate: str) -> list[str]:
-        """Return human-readable paths that already exist for this name, or []."""
+        """Return why this name can't be used, or []."""
+        if not _PROJECT_NAME_RE.match(candidate) or candidate.endswith('.'):
+            return ["names may contain only letters, digits, spaces and . _ -, "
+                    "must start with a letter or digit, and must not end with '.'"]
         conflicts = []
         project_path = os.path.join(output_repo_path, candidate)
-        release_path = os.path.join(base_release, candidate)
+        release_path = release_folder_for(candidate)
         if os.path.exists(project_path):
-            conflicts.append(f"project directory: {project_path}")
+            conflicts.append(f"project directory already exists: {project_path}")
         if os.path.exists(release_path):
-            conflicts.append(f"release directory: {release_path}")
+            conflicts.append(f"release directory already exists: {release_path}")
+        target = _make_target_name(candidate)
+        for existing in sorted(os.listdir(output_repo_path)):
+            if (existing != candidate and _make_target_name(existing) == target
+                    and os.path.isdir(os.path.join(output_repo_path, existing))):
+                conflicts.append(f"'{existing}' already has the make target '{target}'")
+        if target in _MAKEFILE_COMMON_TARGETS:
+            conflicts.append(f"'{target}' is a Makefile.common target")
+        if projects_list_mode and ' ' in candidate:
+            conflicts.append("this repo's Makefile lists projects in PROJECTS, which can't hold paths with spaces")
         return conflicts
 
     def _print_name_error(candidate: str, conflicts: list[str]) -> None:
-        print(f"{Colors.FAIL}Error: '{candidate}' already exists:{Colors.ENDC}")
+        print(f"{Colors.FAIL}Error: can't create '{candidate}':{Colors.ENDC}")
         for c in conflicts:
             print(f"{Colors.FAIL}  - {c}{Colors.ENDC}")
 
@@ -364,7 +523,7 @@ def do_create_project(
         newName = ""
     else:
         while True:
-            answer = questionary.text(f"Enter {template_type} name:").ask()
+            answer = prompts.text(f"Enter {template_type} name:", "Pass -n/--name.")
             if answer is None:
                 raise typer.Exit()
             candidate = answer.strip()
@@ -378,8 +537,8 @@ def do_create_project(
             newName = candidate
             break
 
-    newNameWithUnderscore = newName.replace(' ', '_')
-    newNameNoSpaces = newName.replace(' ', '')
+    newNameWithUnderscore = _csharp_identifier(newName, '_')
+    newNameNoSpaces = _csharp_identifier(newName, '')
 
     if author:
         authorName = author
@@ -392,13 +551,8 @@ def do_create_project(
                 missing.append(("--author / -a", "Author name"))
                 authorName = ""
         else:
-            if default_author:
-                authorName = questionary.text(
-                    "Enter author name:",
-                    default=default_author,
-                ).ask()
-            else:
-                authorName = questionary.text("Enter author name:").ask()
+            author_hint = "Pass -a/--author" + (", or -y to use the configured default." if default_author else ".")
+            authorName = prompts.text("Enter author name:", author_hint, default=default_author)
             if authorName is None:
                 raise typer.Exit()
             if not authorName:
@@ -417,44 +571,44 @@ def do_create_project(
 
     # Optional: add RocketLib dependency for mods
     if not with_rocketlib and not non_interactive and template_type == "mod":
-        with_rocketlib = questionary.confirm(
-            "Add RocketLib dependency?", default=False
-        ).ask()
+        with_rocketlib = prompts.confirm("Add RocketLib dependency?",
+                                         "Pass -r/--with-rocketlib to add it, or -y to leave it out.", default=False)
         if with_rocketlib is None:
             raise typer.Exit()
 
-    newReleaseFolder = os.path.join(base_release, newName)
+    setup_thunderstore = False
+    if not no_thunderstore and not non_interactive:
+        setup_thunderstore = prompts.confirm("Set up Thunderstore metadata now?",
+                                             "Pass --no-thunderstore or -y to skip it.", default=True)
+        if setup_thunderstore is None:
+            raise typer.Exit()
+
+    newReleaseFolder = release_folder_for(newName)
     newRepoPath = os.path.join(output_repo_path, newName)
 
-    if type_info and type_info["has_code"] and output_repo_path != template_dir:
-        output_scripts_dir = os.path.join(output_repo_path, 'Scripts')
-        if not os.path.exists(output_scripts_dir):
-            os.makedirs(output_scripts_dir)
-            print(f"{Colors.GREEN}Created Scripts directory: {output_scripts_dir}{Colors.ENDC}")
+    if type_info and type_info["has_code"] and os.path.realpath(output_repo_path) != os.path.realpath(template_dir):
+        targets_dest = os.path.join(output_repo_path, 'Scripts', 'BroforceModBuild.targets')
+        targets_source = _shared_build_file_source('Scripts/BroforceModBuild.targets', str(template_dir), repos_parent)
 
-        targets_source = os.path.join(scripts_dir, 'BroforceModBuild.targets')
-        targets_dest = os.path.join(output_scripts_dir, 'BroforceModBuild.targets')
-
-        if os.path.exists(targets_source):
-            if not os.path.exists(targets_dest):
-                try:
-                    shutil.copy2(targets_source, targets_dest)
-                    print(f"{Colors.GREEN}Copied BroforceModBuild.targets to output repository{Colors.ENDC}")
-                except PermissionError:
-                    print(f"{Colors.WARNING}Warning: Could not copy BroforceModBuild.targets (file in use){Colors.ENDC}")
-            elif filecmp.cmp(targets_source, targets_dest, shallow=False):
-                print(f"{Colors.BLUE}BroforceModBuild.targets already up-to-date{Colors.ENDC}")
-            else:
-                print(f"{Colors.WARNING}Warning: {targets_dest} differs from the bundled BroforceModBuild.targets and was left unchanged{Colors.ENDC}")
-                print(f"{Colors.CYAN}Run Broforce-Templates/Scripts/sync-targets.sh to update it.{Colors.ENDC}")
-        else:
+        if not os.path.exists(targets_dest):
+            _seed_build_system(output_repo_path, os.path.basename(repo_name_of(output_repo_name)),
+                               str(template_dir), repos_parent)
+        elif targets_source is None:
             print(f"{Colors.WARNING}Warning: BroforceModBuild.targets not found in template repo{Colors.ENDC}")
+        elif filecmp.cmp(targets_source, targets_dest, shallow=False):
+            print(f"{Colors.BLUE}BroforceModBuild.targets already up-to-date{Colors.ENDC}")
+        else:
+            print(f"{Colors.WARNING}Warning: {targets_dest} differs from {targets_source} and was left unchanged{Colors.ENDC}")
+            print(f"{Colors.CYAN}Broforce-Templates/Scripts/sync-targets.sh --dry-run compares it with the canonical copy.{Colors.ENDC}")
+
+        if ensure_local_props_ignored(output_repo_path):
+            print(f"{Colors.GREEN}Added {LOCAL_PROPS_NAME} to {os.path.join(output_repo_path, '.gitignore')}{Colors.ENDC}")
 
     try:
         os.makedirs(newReleaseFolder, exist_ok=True)
-        copyanything(templatePath, newRepoPath)
+        copyanything(templatePath, newRepoPath, exclude_built=True)
     except Exception as e:
-        print(f"{Colors.FAIL}Error: Failed to copy template files: {e}{Colors.ENDC}")
+        print(f"{Colors.FAIL}Error: Failed to copy template files: {_error_text(e)}{Colors.ENDC}")
         if os.path.exists(newReleaseFolder):
             shutil.rmtree(newReleaseFolder)
         if os.path.exists(newRepoPath):
@@ -472,12 +626,15 @@ def do_create_project(
             find_replace(newRepoPath, source_template_name.replace(' ', '_'), newNameWithUnderscore, fileType)
             find_replace(newRepoPath, type_info["class_prefix"], newNameNoSpaces, fileType)
 
-            find_replace(newRepoPath, "AUTHOR_NAME", authorName, fileType)
-            find_replace(newRepoPath, "REPO_NAME", output_repo_name, fileType)
+            find_replace(newRepoPath, "AUTHOR_NAME", json.dumps(authorName, ensure_ascii=False)[1:-1], fileType)
+            find_replace(newRepoPath, "REPO_NAME", os.path.basename(repo_name_of(output_repo_name)), fileType)
 
         if template_type == "bro":
             find_replace(newRepoPath, "BroTemplate.cs", f"{newNameNoSpaces}.cs", "*.csproj")
             find_replace(newRepoPath, "BROMAKER_VERSION", bromaker_version, "*.json")
+
+        if type_info["has_code"]:
+            regenerate_guids(newRepoPath)
 
         if with_rocketlib and type_info["has_code"]:
             csproj_path = None
@@ -518,54 +675,31 @@ def do_create_project(
             print(f"{Colors.CYAN}Output repository:{Colors.ENDC} {output_repo_name}")
         print(f"{Colors.CYAN}Source files:{Colors.ENDC} {newRepoPath}")
         print(f"{Colors.CYAN}Releases folder:{Colors.ENDC} {newReleaseFolder}")
+        if projects_list_mode and type_info["has_code"]:
+            csproj_rel = '/'.join([newName, newName, f"{newName}.csproj"])
+            print(f"\n{Colors.WARNING}This repo's Makefile builds only the projects in PROJECTS. Add:{Colors.ENDC}")
+            print(f"  {_make_target_name(newName)}={csproj_rel}")
+        if repo_name_of(output_repo_name) not in get_configured_repos():
+            print(f"\n{Colors.CYAN}{repo_name_of(output_repo_name)} is not in bt's configured repos. To find its "
+                  f"projects from any folder: bt config add-repo {os.path.abspath(os.path.join(repos_parent, repo_name_of(output_repo_name)))}{Colors.ENDC}")
 
-        if no_thunderstore:
-            print(f"\n{Colors.CYAN}Next steps:{Colors.ENDC}")
-            if type_info["has_code"]:
-                print(f"  1. Open the project in Visual Studio")
-                print(f"  2. Build the project (builds to game automatically)")
-                print(f"  3. Launch Broforce to test your {template_type}")
-                print(f"  4. Run 'bt init-thunderstore' when ready to publish")
-            else:
-                print(f"  1. Edit the .fa.json file to set the Wearer and sprite")
-                print(f"  2. Replace placeholder.png with your sprite")
-                print(f"  3. Run 'bt init-thunderstore' when ready to publish")
-        elif non_interactive:
-            print(f"\n{Colors.CYAN}Note: Run 'bt init-thunderstore' to set up Thunderstore metadata.{Colors.ENDC}")
-        else:
-            setup_thunderstore = questionary.confirm(
-                "Set up Thunderstore metadata now?",
-                default=True
-            ).ask()
+        if setup_thunderstore:
+            print()
+            new_project = Project(
+                name=newName,
+                repo=output_repo_name,
+                subdir=newName,
+                repos_parent=repos_parent,
+                project_type=template_type,
+            )
+            do_init_thunderstore(new_project)
 
-            if setup_thunderstore is None:
-                raise typer.Exit()
-            elif setup_thunderstore:
-                print()
-                new_project = Project(
-                    name=newName,
-                    repo=output_repo_name,
-                    subdir=newName,
-                    repos_parent=repos_parent,
-                    project_type=template_type,
-                )
-                do_init_thunderstore(new_project)
-            else:
-                print(f"\n{Colors.CYAN}Next steps:{Colors.ENDC}")
-                if type_info["has_code"]:
-                    print(f"  1. Open the project in Visual Studio")
-                    print(f"  2. Build the project (builds to game automatically)")
-                    print(f"  3. Launch Broforce to test your {template_type}")
-                    print(f"  4. Run 'bt init-thunderstore' when ready to publish")
-                else:
-                    print(f"  1. Edit the .fa.json file to set the Wearer and sprite")
-                    print(f"  2. Replace placeholder.png with your sprite")
-                    print(f"  3. Run 'bt init-thunderstore' when ready to publish")
+        _print_next_steps(output_repo_path, newName, template_type, type_info, setup_thunderstore)
 
     except (SystemExit, typer.Exit):
         raise
     except Exception as e:
-        print(f"{Colors.FAIL}Error: Failed during file processing: {e}{Colors.ENDC}")
+        print(f"{Colors.FAIL}Error: Failed during file processing: {_error_text(e)}{Colors.ENDC}")
         import traceback
         traceback.print_exc()
         if os.path.exists(newReleaseFolder):
@@ -575,114 +709,71 @@ def do_create_project(
         raise typer.Exit(1)
 
 
-def _select_project_for_changelog(repos_parent: str) -> Optional[tuple[Project, str, str]]:
-    """Interactive project selection for changelog commands.
-
-    Returns (project, releases_path, changelog_path) or None if cancelled.
-    """
-    repos, _ = get_repos_to_search(repos_parent, use_all_repos=False)
+def _select_changelog_project(repos_parent: str, all_repos: bool, non_interactive: bool,
+                              usage: str) -> tuple[Project, str]:
+    repos, is_single_repo = get_repos_to_search(repos_parent, all_repos)
     if not repos:
-        print(f"{Colors.FAIL}Error: No repos configured. Use 'bt config add-repo' to add repos.{Colors.ENDC}")
-        return None
+        _fail_no_repos()
 
-    projects = find_projects(repos_parent, repos, require_metadata=True)
-    if not projects:
-        print(f"{Colors.FAIL}Error: No projects with Thunderstore metadata found.{Colors.ENDC}")
-        return None
-
-    if len(projects) == 1:
-        project = projects[0]
-        print(f"{Colors.CYAN}Using project: {project.name}{Colors.ENDC}")
-    else:
-        choices = [f"{project.name} ({project.repo})" for project in projects]
-        selection = questionary.select("Select project:", choices=choices).ask()
-        if not selection:
-            return None
-        selected_name = selection.rsplit(' (', 1)[0]
-        project = None
-        for p in projects:
-            if p.name == selected_name:
-                project = p
-                break
-        if not project:
-            return None
-
-    releases_path = project.get_releases_path(create=False)
-    if not releases_path:
-        print(f"{Colors.FAIL}Error: Could not find releases path for '{project.name}'{Colors.ENDC}")
-        return None
-
-    changelog_path = find_changelog(releases_path)
-    if not changelog_path:
-        print(f"{Colors.FAIL}Error: No changelog found for '{project.name}'{Colors.ENDC}")
-        return None
-
-    return project, releases_path, changelog_path
-
-
-def _interactive_changelog_show(repos_parent: str) -> None:
-    """Show changelog entries via interactive project selection."""
-    result = _select_project_for_changelog(repos_parent)
-    if not result:
-        raise typer.Exit()
-
-    project, _, changelog_path = result
-    version, is_unreleased, entries = get_latest_version_entries(changelog_path)
-    if not version:
-        print(f"{Colors.CYAN}{project.name}: No versions found in changelog{Colors.ENDC}")
-        raise typer.Exit()
-
-    status = "(unreleased)" if is_unreleased else "(released)"
-    print(f"{Colors.HEADER}{project.name} - v{version} {status}:{Colors.ENDC}")
-    if entries:
-        for entry in entries:
-            print(f"  {entry}")
-    else:
-        print(f"  {Colors.CYAN}(no entries){Colors.ENDC}")
-
-
-def _interactive_changelog_add(repos_parent: str) -> None:
-    """Add a changelog entry via interactive prompts."""
-    message = questionary.text("Enter changelog entry:").ask()
-    if not message:
-        raise typer.Exit()
-
-    result = _select_project_for_changelog(repos_parent)
-    if not result:
-        raise typer.Exit()
-
-    project, _, changelog_path = result
-
-    is_unreleased, version = has_unreleased_version(changelog_path)
-    if not is_unreleased:
-        print(f"{Colors.FAIL}Error: No unreleased version found in changelog{Colors.ENDC}")
-        print(f"Add a version header like: ## v1.0.0 (unreleased)")
+    candidates = []
+    for p in find_projects(repos_parent, repos):
+        changelog_path = p.get_changelog_path()
+        if changelog_path:
+            candidates.append((p, changelog_path))
+    if not candidates:
+        print(f"{Colors.FAIL}Error: No projects with a changelog found.{Colors.ENDC}")
         raise typer.Exit(1)
 
-    if add_changelog_entry(changelog_path, message):
-        print(f"{Colors.GREEN}Added to {project.name} v{version}:{Colors.ENDC}")
-        print(f"  - {message}")
-    else:
-        print(f"{Colors.FAIL}Error: Failed to add changelog entry{Colors.ENDC}")
+    if len(candidates) == 1 and _searched_repos_hold_one_project(repos_parent, repos):
+        print(f"{Colors.CYAN}Using project: {candidates[0][0].name}{Colors.ENDC}")
+        return candidates[0]
+
+    if non_interactive:
+        print(f"{Colors.FAIL}Error: Non-interactive mode requires a project name argument.{Colors.ENDC}")
+        print(f"Usage: {usage}")
+        print(f"\nAvailable projects:")
+        for p, _ in candidates:
+            print(f"  - {p.name}")
         raise typer.Exit(1)
 
+    choices = []
+    by_display: dict[str, tuple[Project, str]] = {}
+    unreleased_set = set()
+    for p, changelog_path in candidates:
+        display = p.name if is_single_repo else f"{p.name} ({p.repo})"
+        if has_unreleased_version(changelog_path)[0]:
+            display += " *"
+            unreleased_set.add(display)
+        choices.append(display)
+        by_display[display] = (p, changelog_path)
+    choices.sort(key=lambda x: (x not in unreleased_set, x))
 
-def _interactive_changelog_edit(repos_parent: str) -> None:
-    """Open a changelog in an editor via interactive project selection."""
-
-    result = _select_project_for_changelog(repos_parent)
-    if not result:
+    names = ', '.join(p.name for p, _ in candidates)
+    selection = prompts.select("Select project (* = unreleased):", choices,
+                               f"Pass the project name: {usage} ({names}).")
+    if not selection:
         raise typer.Exit()
+    return by_display[selection]
 
-    _, _, changelog_path = result
 
+def _changelog_of(project: Project) -> str:
+    changelog_path = project.get_changelog_path()
+    if changelog_path:
+        return changelog_path
+    print(f"{Colors.FAIL}Error: No changelog found for '{project.name}'{Colors.ENDC}")
+    if project.has_thunderstore_metadata:
+        print(f"Create Changelog.md in {project.get_releases_path()} with a header like: ## v1.0.0 (unreleased)")
+    else:
+        print(f'Run: bt init-thunderstore "{project.name}" (it creates Changelog.md)')
+    raise typer.Exit(1)
+
+
+def _open_in_editor(path: str) -> None:
     fallback = 'notepad' if is_windows() else 'nano'
     editor = os.environ.get('EDITOR', os.environ.get('VISUAL', fallback))
-    print(f"{Colors.CYAN}Opening {changelog_path} in {editor}...{Colors.ENDC}")
-
+    print(f"{Colors.CYAN}Opening {path} in {editor}...{Colors.ENDC}")
     try:
-        editor_cmd = _split_editor(editor, fallback) + [changelog_path]
-        subprocess.run(editor_cmd, check=True)
+        subprocess.run(_split_editor(editor, fallback) + [path], check=True)
     except FileNotFoundError:
         print(f"{Colors.FAIL}Error: Editor '{editor.split()[0]}' not found{Colors.ENDC}")
         print(f"Set the EDITOR environment variable to your preferred editor")
@@ -692,20 +783,16 @@ def _interactive_changelog_edit(repos_parent: str) -> None:
         raise typer.Exit(1)
 
 
+def _require_menu_terminal(ctx: typer.Context, command: str) -> None:
+    names = [n for n in ctx.command.list_commands(ctx) if not ctx.command.get_command(ctx, n).hidden]
+    prompts.require_terminal(f"{command} with no command opens a menu that",
+                             f"Run one of its commands: {', '.join(names)} ('{command} --help' describes them).")
+
+
 def _version_callback(value: bool):
     if value:
         print(f"broforce-tools {__version__}")
         raise typer.Exit()
-
-
-def _handle_templates_not_found() -> NoReturn:
-    """Print helpful error when Broforce-Templates directory cannot be found."""
-    print(f"{Colors.FAIL}Error: Could not find Broforce-Templates directory.{Colors.ENDC}")
-    print(f"\n{Colors.CYAN}To configure:{Colors.ENDC}")
-    print(f"  bt config init                         Interactive setup")
-    print(f"  bt config set repos_parent <path>      Set repos directory")
-    print(f"  BROFORCE_TEMPLATES_DIR=<path> bt ...    Environment variable")
-    raise typer.Exit(1)
 
 
 @app.callback(invoke_without_command=True)
@@ -722,6 +809,8 @@ def main_callback(
         if cache_file.exists():
             if clear_cache():
                 print(f"{Colors.GREEN}Dependency cache cleared: {cache_file}{Colors.ENDC}")
+                print(f"{Colors.WARNING}It was also the offline copy: until 'bt deps --refresh' reaches "
+                      f"Thunderstore, commands that need dependency versions fail.{Colors.ENDC}")
             else:
                 print(f"{Colors.FAIL}Error clearing cache{Colors.ENDC}")
                 raise typer.Exit(1)
@@ -732,29 +821,28 @@ def main_callback(
     if ctx.invoked_subcommand is not None:
         return
 
-    # Interactive menu - needs repos_parent
-    try:
-        repos_parent = str(get_repos_parent())
-    except TemplatesDirNotFound:
-        _handle_templates_not_found()
+    _require_menu_terminal(ctx, "bt")
+    repos_parent = _repos_parent()
 
     print(f"{Colors.HEADER}Broforce Mod Tools{Colors.ENDC}\n")
 
     types_label = ' / '.join(get_type_names())
-    choice = questionary.select(
+    menu_hint = "Run a bt command instead (bt --help lists them)."
+    choice = prompts.select(
         "What would you like to do?",
-        choices=[
-            questionary.Choice(title=f"Create      new {types_label} project", value="create", shortcut_key="c"),
-            questionary.Choice(title="Init        set up Thunderstore metadata", value="init", shortcut_key="i"),
-            questionary.Choice(title="Package     build Thunderstore ZIP", value="package", shortcut_key="p"),
-            questionary.Choice(title="Unreleased  list/package unreleased projects", value="unreleased", shortcut_key="u"),
-            questionary.Choice(title="Changelog   add/show/edit changelog entries", value="changelog", shortcut_key="l"),
-            questionary.Choice(title="Config      view or edit configuration", value="config", shortcut_key="g"),
-            questionary.Choice(title="Deps        show dependency versions", value="deps", shortcut_key="d"),
-            questionary.Choice(title="Help", value="help", shortcut_key="h"),
+        [
+            prompts.Choice(title=f"Create      new {types_label} project", value="create", shortcut_key="c"),
+            prompts.Choice(title="Init        set up Thunderstore metadata", value="init", shortcut_key="i"),
+            prompts.Choice(title="Package     build Thunderstore ZIP", value="package", shortcut_key="p"),
+            prompts.Choice(title="Unreleased  list/package unreleased projects", value="unreleased", shortcut_key="u"),
+            prompts.Choice(title="Changelog   add/show/edit changelog entries", value="changelog", shortcut_key="l"),
+            prompts.Choice(title="Config      view or edit configuration", value="config", shortcut_key="g"),
+            prompts.Choice(title="Deps        show dependency versions", value="deps", shortcut_key="d"),
+            prompts.Choice(title="Help", value="help", shortcut_key="h"),
         ],
+        menu_hint,
         use_shortcuts=True,
-    ).ask()
+    )
 
     if not choice:
         raise typer.Exit()
@@ -775,25 +863,31 @@ def main_callback(
             raise typer.Exit()
         _run_batch(selected, do_package)
     elif choice == "unreleased":
-        unreleased(all_repos=False, non_interactive=False, package_all=False, package=None)
+        unreleased(all_repos=False, non_interactive=False, package_all=False, package=None,
+                   allow_outdated_changelog=False, overwrite=False, update_deps=None,
+                   add_missing_deps=None, keep_unreleased=False)
     elif choice == "changelog":
-        sub = questionary.select(
+        sub = prompts.select(
             "Changelog action:",
-            choices=[
-                questionary.Choice(title="Add     new entry to unreleased version", value="add", shortcut_key="a"),
-                questionary.Choice(title="Show    current entries", value="show", shortcut_key="s"),
-                questionary.Choice(title="Edit    open in editor", value="edit", shortcut_key="e"),
+            [
+                prompts.Choice(title="Add     new entry to unreleased version", value="add", shortcut_key="a"),
+                prompts.Choice(title="Show    current entries", value="show", shortcut_key="s"),
+                prompts.Choice(title="Edit    open in editor", value="edit", shortcut_key="e"),
             ],
+            "Run bt changelog add, show or edit instead.",
             use_shortcuts=True,
-        ).ask()
+        )
         if not sub:
             raise typer.Exit()
         if sub == "add":
-            _interactive_changelog_add(repos_parent)
+            message = prompts.text("Enter changelog entry:", 'Run: bt changelog add "<project>" "<message>".')
+            if not message:
+                raise typer.Exit()
+            changelog_add(arg1=message, arg2=None, all_repos=False, non_interactive=False)
         elif sub == "show":
-            _interactive_changelog_show(repos_parent)
+            changelog_show(project_name=None, all_repos=False, non_interactive=False)
         elif sub == "edit":
-            _interactive_changelog_edit(repos_parent)
+            changelog_edit(project_name=None, all_repos=False, non_interactive=False)
     elif choice == "config":
         _interactive_config(repos_parent)
     elif choice == "deps":
@@ -836,7 +930,7 @@ def init_thunderstore_cmd(
 ):
     """Initialize Thunderstore metadata for an existing project."""
     init_colors()
-    repos_parent = str(get_repos_parent())
+    repos_parent = _repos_parent()
 
     # In non-interactive mode, project_name is required
     if non_interactive and not project_name:
@@ -844,10 +938,7 @@ def init_thunderstore_cmd(
         raise typer.Exit(1)
 
     if project_name:
-        project = find_project_by_name(repos_parent, project_name)
-        if not project:
-            print(f"{Colors.FAIL}Error: Could not find project '{project_name}'{Colors.ENDC}")
-            raise typer.Exit(1)
+        project = _find_named_project(repos_parent, project_name)
         do_init_thunderstore(
             project,
             namespace=namespace,
@@ -884,7 +975,7 @@ def package(
 ):
     """Create a Thunderstore-ready ZIP package."""
     init_colors()
-    repos_parent = str(get_repos_parent())
+    repos_parent = _repos_parent()
 
     # In non-interactive mode, project_name is required
     if non_interactive and not project_name:
@@ -892,10 +983,7 @@ def package(
         raise typer.Exit(1)
 
     if project_name:
-        project = find_project_by_name(repos_parent, project_name, require_metadata=True)
-        if not project:
-            print(f"{Colors.FAIL}Error: Could not find project '{project_name}'{Colors.ENDC}")
-            raise typer.Exit(1)
+        project = _find_named_project(repos_parent, project_name)
         do_package(
             project, version,
             non_interactive=non_interactive,
@@ -927,15 +1015,26 @@ def unreleased(
     non_interactive: bool = typer.Option(False, "-y", "--non-interactive", help="Fail instead of prompting for input"),
     package_all: bool = typer.Option(False, "--package-all", help="Package all unreleased projects"),
     package: Optional[list[str]] = typer.Option(None, "--package", help="Package specific project(s)"),
+    allow_outdated_changelog: bool = typer.Option(False, "--allow-outdated-changelog", help="Package even if changelog version is behind"),
+    overwrite: bool = typer.Option(False, "--overwrite", help="Overwrite existing package ZIP"),
+    update_deps: Optional[bool] = typer.Option(None, "--update-deps/--no-update-deps", help="Update outdated dependencies (default: yes in non-interactive)"),
+    add_missing_deps: Optional[bool] = typer.Option(None, "--add-missing-deps/--no-add-missing-deps", help="Add missing dependencies (default: yes in non-interactive)"),
+    keep_unreleased: bool = typer.Option(False, "--keep-unreleased", help="Don't strip '(unreleased)' tag from source changelog (for test packaging)"),
 ):
     """List projects with unreleased changes and optionally package them."""
     init_colors()
-    repos_parent = str(get_repos_parent())
+    package_options = dict(
+        allow_outdated_changelog=allow_outdated_changelog,
+        overwrite=overwrite,
+        update_deps=update_deps,
+        add_missing_deps=add_missing_deps,
+        keep_unreleased=keep_unreleased,
+    )
+    repos_parent = _repos_parent()
 
     repos, is_single_repo = get_repos_to_search(repos_parent, all_repos)
     if not repos:
-        print(f"{Colors.FAIL}Error: No repos configured. Use 'bt config add-repo' to add repos.{Colors.ENDC}")
-        raise typer.Exit(1)
+        _fail_no_repos()
 
     projects = find_projects(repos_parent, repos, require_metadata=True)
     if not projects:
@@ -945,11 +1044,7 @@ def unreleased(
     unreleased_by_repo: dict[str, list[tuple[Project, str, list[str]]]] = {}
 
     for project in projects:
-        releases_path = project.get_releases_path(create=False)
-        if not releases_path:
-            continue
-
-        changelog_path = find_changelog(releases_path)
+        changelog_path = project.get_changelog_path()
         if not changelog_path:
             continue
 
@@ -988,23 +1083,25 @@ def unreleased(
         print_unreleased_list(False)
 
         if package_all:
-            _run_batch(all_unreleased, do_package, non_interactive=True)
+            _run_batch(all_unreleased, do_package, non_interactive=True, **package_options)
         elif package:
             project_names = {p.name for p in all_unreleased}
             to_package: list[Project] = []
+            not_found = []
             for proj in package:
                 if proj not in project_names:
-                    print(f"{Colors.WARNING}Warning: '{proj}' not found in unreleased projects, skipping{Colors.ENDC}")
+                    print(f"{Colors.FAIL}Error: '{proj}' is not among the unreleased projects{Colors.ENDC}")
+                    not_found.append(proj)
                     continue
                 for p in all_unreleased:
                     if p.name == proj:
                         to_package.append(p)
                         break
-            if to_package:
-                _run_batch(to_package, do_package, non_interactive=True)
+            _run_batch(to_package, do_package, failures=not_found, non_interactive=True, **package_options)
         return
 
     # Interactive mode
+    menu_hint = "Pass --package NAME or --package-all to package, or -y to list only."
     show_details = False
     all_unreleased = print_unreleased_list(show_details)
     total_count = len(all_unreleased)
@@ -1013,13 +1110,13 @@ def unreleased(
         toggle_title = ("Toggle      hide changelog entries" if show_details
                         else "Toggle      show changelog entries")
         choices = [
-            questionary.Choice(title="Package     selected projects only", value="select", shortcut_key="p"),
-            questionary.Choice(title=f"All         package every unreleased project ({total_count})", value="all", shortcut_key="a"),
-            questionary.Choice(title=toggle_title, value="toggle", shortcut_key="t"),
-            questionary.Choice(title="Exit", value="exit", shortcut_key="x"),
+            prompts.Choice(title="Package     selected projects only", value="select", shortcut_key="p"),
+            prompts.Choice(title=f"All         package every unreleased project ({total_count})", value="all", shortcut_key="a"),
+            prompts.Choice(title=toggle_title, value="toggle", shortcut_key="t"),
+            prompts.Choice(title="Exit", value="exit", shortcut_key="x"),
         ]
 
-        selection = questionary.select("What would you like to do?", choices=choices, use_shortcuts=True).ask()
+        selection = prompts.select("What would you like to do?", choices, menu_hint, use_shortcuts=True)
 
         if not selection or selection == "exit":
             raise typer.Exit()
@@ -1033,17 +1130,14 @@ def unreleased(
         break
 
     if selection == "all":
-        _run_batch(all_unreleased, do_package)
+        _run_batch(all_unreleased, do_package, **package_options)
     else:
         if is_single_repo:
             project_choices = [p.name for p in all_unreleased]
         else:
             project_choices = [f"{p.name} ({p.repo})" for p in all_unreleased]
 
-        selected = questionary.checkbox(
-            "Select projects to package:",
-            choices=project_choices
-        ).ask()
+        selected = prompts.checkbox("Select projects to package:", project_choices, menu_hint)
 
         if not selected:
             print(f"{Colors.CYAN}No projects selected.{Colors.ENDC}")
@@ -1063,7 +1157,15 @@ def unreleased(
                         to_package.append(p)
                         break
 
-        _run_batch(to_package, do_package)
+        _run_batch(to_package, do_package, **package_options)
+
+
+def _format_age(seconds: float) -> str:
+    if seconds < 60:
+        return f"{int(seconds)}s"
+    if seconds < 3600:
+        return f"{int(seconds / 60)}m"
+    return f"{seconds / 3600:.1f}h"
 
 
 @app.command()
@@ -1080,37 +1182,39 @@ def deps(
         versions = get_dependency_versions(force_refresh=refresh)
     except DependencyVersionsUnavailable as e:
         fail_dependency_versions(e)
-    if refresh:
-        print(f"{Colors.GREEN}Cache refreshed.{Colors.ENDC}\n")
 
-    fallbacks = set()
+    cache_data = {}
     if cache_file.exists():
         try:
             with open(cache_file, 'r', encoding='utf-8') as f:
                 cache_data = json.load(f)
-            fallbacks = set(cache_data.get('fallbacks', []))
         except (json.JSONDecodeError, OSError):
             pass
+    fallbacks = set(cache_data.get('fallbacks') or [])
+    fetched_at = cache_data.get('fetched_at') or {}
+
+    if refresh:
+        if fallbacks >= set(versions):
+            print(f"{Colors.WARNING}Refresh failed: Thunderstore unreachable; showing cached values.{Colors.ENDC}\n")
+        elif fallbacks:
+            print(f"{Colors.WARNING}Refreshed, except {', '.join(sorted(fallbacks))} (Thunderstore unreachable).{Colors.ENDC}\n")
+        else:
+            print(f"{Colors.GREEN}Cache refreshed.{Colors.ENDC}\n")
 
     print(f"{Colors.HEADER}Dependency versions:{Colors.ENDC}")
     for name, version in sorted(versions.items()):
         if name in fallbacks:
-            print(f"  {name}: {version} {Colors.WARNING}(not fetched - API unreachable){Colors.ENDC}")
+            fetched = fetched_at.get(name)
+            when = f", fetched {_format_age(time.time() - fetched)} ago" if fetched else ""
+            print(f"  {name}: {version} {Colors.WARNING}(not fetched - API unreachable{when}){Colors.ENDC}")
         else:
             print(f"  {name}: {version}")
 
-    if cache_file.exists():
+    if cache_data:
         try:
-            with open(cache_file, 'r', encoding='utf-8') as f:
-                cache_data = json.load(f)
             cache_time = cache_data.get('timestamp', 0)
             age_seconds = time.time() - cache_time
-            if age_seconds < 60:
-                age_str = f"{int(age_seconds)}s"
-            elif age_seconds < 3600:
-                age_str = f"{int(age_seconds / 60)}m"
-            else:
-                age_str = f"{age_seconds / 3600:.1f}h"
+            age_str = _format_age(age_seconds)
             ttl = FETCH_RETRY_INTERVAL if cache_data.get('fallbacks') else CACHE_DURATION
             expires_in = ttl - age_seconds
             if expires_in > 0:
@@ -1118,10 +1222,10 @@ def deps(
                     exp_str = f"{int(expires_in / 60)}m"
                 else:
                     exp_str = f"{expires_in / 3600:.1f}h"
-                print(f"\n{Colors.CYAN}Cache age: {age_str} (expires in {exp_str}){Colors.ENDC}")
+                print(f"\n{Colors.CYAN}Last fetch attempt: {age_str} ago (next in {exp_str}){Colors.ENDC}")
             else:
-                print(f"\n{Colors.WARNING}Cache expired (age: {age_str}){Colors.ENDC}")
-        except (json.JSONDecodeError, OSError):
+                print(f"\n{Colors.WARNING}Cache expired (last fetch attempt {age_str} ago){Colors.ENDC}")
+        except (TypeError, ValueError):
             pass
     print(f"{Colors.CYAN}Use --refresh to force re-fetch from Thunderstore API{Colors.ENDC}")
 
@@ -1143,12 +1247,14 @@ def changelog_add(
 ):
     """Add an entry to a project's unreleased changelog section."""
     init_colors()
-    repos_parent = str(get_repos_parent())
+    repos_parent = _repos_parent()
 
     if not isinstance(arg1, str):
         arg1 = None
     if not isinstance(arg2, str):
         arg2 = None
+    if not isinstance(all_repos, bool):
+        all_repos = False
     if not isinstance(non_interactive, bool):
         non_interactive = False
 
@@ -1166,62 +1272,17 @@ def changelog_add(
 
     if arg2 is None:
         message = arg1
-        repos, _ = get_repos_to_search(repos_parent, all_repos)
-        if not repos:
-            print(f"{Colors.FAIL}Error: No repos configured. Use 'bt config add-repo' to add repos.{Colors.ENDC}")
-            raise typer.Exit(1)
-
-        projects = find_projects(repos_parent, repos, require_metadata=True)
-        if not projects:
-            print(f"{Colors.FAIL}Error: No projects with Thunderstore metadata found.{Colors.ENDC}")
-            raise typer.Exit(1)
-
-        if len(projects) == 1:
-            project = projects[0]
-            print(f"{Colors.CYAN}Using project: {project.name}{Colors.ENDC}")
-        elif non_interactive:
-            print(f"{Colors.FAIL}Error: Non-interactive mode requires specifying project name.{Colors.ENDC}")
-            print(f"Usage: bt changelog add \"ProjectName\" \"Message\"")
-            print(f"\nAvailable projects:")
-            for p in projects:
-                print(f"  - {p.name}")
-            raise typer.Exit(1)
-        else:
-            choices = [f"{p.name} ({p.repo})" for p in projects]
-            selection = questionary.select("Select project:", choices=choices).ask()
-            if not selection:
-                raise typer.Exit()
-            selected_name = selection.rsplit(' (', 1)[0]
-            project = None
-            for p in projects:
-                if p.name == selected_name:
-                    project = p
-                    break
-            if not project:
-                print(f"{Colors.FAIL}Error: Could not find project '{selected_name}'{Colors.ENDC}")
-                raise typer.Exit(1)
+        project, changelog_path = _select_changelog_project(
+            repos_parent, all_repos, non_interactive, 'bt changelog add "<project>" "<message>"')
     else:
-        project_name = arg1
         message = arg2
-        project = find_project_by_name(repos_parent, project_name)
-        if not project:
-            print(f"{Colors.FAIL}Error: Could not find project '{project_name}'{Colors.ENDC}")
-            raise typer.Exit(1)
-
-    releases_path = project.get_releases_path(create=False)
-    if not releases_path:
-        print(f"{Colors.FAIL}Error: Could not find releases path for '{project.name}'{Colors.ENDC}")
-        raise typer.Exit(1)
-
-    changelog_path = find_changelog(releases_path)
-    if not changelog_path:
-        print(f"{Colors.FAIL}Error: No changelog found for '{project.name}'{Colors.ENDC}")
-        raise typer.Exit(1)
+        project = _find_named_project(repos_parent, arg1)
+        changelog_path = _changelog_of(project)
 
     is_unreleased, version = has_unreleased_version(changelog_path)
     if not is_unreleased:
-        print(f"{Colors.FAIL}Error: No unreleased version found in changelog{Colors.ENDC}")
-        print(f"Add a version header like: ## v1.0.0 (unreleased)")
+        print(f"{Colors.FAIL}Error: No unreleased version found in {changelog_path}{Colors.ENDC}")
+        print(f"Add a version header at its top: {next_unreleased_header(changelog_path)}")
         raise typer.Exit(1)
 
     if add_changelog_entry(changelog_path, message):
@@ -1230,6 +1291,20 @@ def changelog_add(
     else:
         print(f"{Colors.FAIL}Error: Failed to add changelog entry{Colors.ENDC}")
         raise typer.Exit(1)
+
+
+def _changelog_for_command(project_name, all_repos, non_interactive, usage: str) -> tuple[Project, str]:
+    repos_parent = _repos_parent()
+    if not isinstance(project_name, str):
+        project_name = None
+    if not isinstance(all_repos, bool):
+        all_repos = False
+    if not isinstance(non_interactive, bool):
+        non_interactive = False
+    if project_name:
+        project = _find_named_project(repos_parent, project_name)
+        return project, _changelog_of(project)
+    return _select_changelog_project(repos_parent, all_repos, non_interactive, usage)
 
 
 @changelog_app.command("edit")
@@ -1244,75 +1319,11 @@ def changelog_edit(
 ):
     """Open a project's changelog in an editor."""
     init_colors()
-    repos_parent = str(get_repos_parent())
-
-    if not isinstance(project_name, str):
-        project_name = None
-
-    if project_name:
-        project = find_project_by_name(repos_parent, project_name)
-        if not project:
-            print(f"{Colors.FAIL}Error: Could not find project '{project_name}'{Colors.ENDC}")
-            raise typer.Exit(1)
-    else:
-        repos, _ = get_repos_to_search(repos_parent, all_repos)
-        if not repos:
-            print(f"{Colors.FAIL}Error: No repos configured. Use 'bt config add-repo' to add repos.{Colors.ENDC}")
-            raise typer.Exit(1)
-
-        projects = find_projects(repos_parent, repos, require_metadata=True)
-        if not projects:
-            print(f"{Colors.FAIL}Error: No projects with Thunderstore metadata found.{Colors.ENDC}")
-            raise typer.Exit(1)
-
-        if len(projects) == 1:
-            project = projects[0]
-            print(f"{Colors.CYAN}Using project: {project.name}{Colors.ENDC}")
-        elif non_interactive:
-            print(f"{Colors.FAIL}Error: Non-interactive mode requires a project name argument.{Colors.ENDC}")
-            print(f"\nAvailable projects:")
-            for p in projects:
-                print(f"  - {p.name}")
-            raise typer.Exit(1)
-        else:
-            choices = [f"{p.name} ({p.repo})" for p in projects]
-            selection = questionary.select("Select project:", choices=choices).ask()
-            if not selection:
-                raise typer.Exit()
-            selected_name = selection.rsplit(' (', 1)[0]
-            project = None
-            for p in projects:
-                if p.name == selected_name:
-                    project = p
-                    break
-            if not project:
-                print(f"{Colors.FAIL}Error: Could not find project '{selected_name}'{Colors.ENDC}")
-                raise typer.Exit(1)
-
-    releases_path = project.get_releases_path(create=False)
-    if not releases_path:
-        print(f"{Colors.FAIL}Error: Could not find releases path for '{project.name}'{Colors.ENDC}")
-        raise typer.Exit(1)
-
-    changelog_path = find_changelog(releases_path)
-    if not changelog_path:
-        print(f"{Colors.FAIL}Error: No changelog found for '{project.name}'{Colors.ENDC}")
-        raise typer.Exit(1)
-
-    fallback = 'notepad' if is_windows() else 'nano'
-    editor = os.environ.get('EDITOR', os.environ.get('VISUAL', fallback))
-    print(f"{Colors.CYAN}Opening {changelog_path} in {editor}...{Colors.ENDC}")
-
-    try:
-        editor_cmd = _split_editor(editor, fallback) + [changelog_path]
-        subprocess.run(editor_cmd, check=True)
-    except FileNotFoundError:
-        print(f"{Colors.FAIL}Error: Editor '{editor.split()[0]}' not found{Colors.ENDC}")
-        print(f"Set the EDITOR environment variable to your preferred editor")
-        raise typer.Exit(1)
-    except subprocess.CalledProcessError as e:
-        print(f"{Colors.FAIL}Error: Editor exited with code {e.returncode}{Colors.ENDC}")
-        raise typer.Exit(1)
+    prompts.require_terminal("bt changelog edit opens an editor, which",
+                             'Add an entry with: bt changelog add "<project>" "<message>".')
+    _, changelog_path = _changelog_for_command(project_name, all_repos, non_interactive,
+                                               'bt changelog edit "<project>"')
+    _open_in_editor(changelog_path)
 
 
 @changelog_app.command("show")
@@ -1327,71 +1338,8 @@ def changelog_show(
 ):
     """Show the latest changelog entries for a project."""
     init_colors()
-    repos_parent = str(get_repos_parent())
-
-    if not isinstance(project_name, str):
-        project_name = None
-
-    if project_name:
-        project = find_project_by_name(repos_parent, project_name)
-        if not project:
-            print(f"{Colors.FAIL}Error: Could not find project '{project_name}'{Colors.ENDC}")
-            raise typer.Exit(1)
-    else:
-        repos, _ = get_repos_to_search(repos_parent, all_repos)
-        if not repos:
-            print(f"{Colors.FAIL}Error: No repos configured. Use 'bt config add-repo' to add repos.{Colors.ENDC}")
-            raise typer.Exit(1)
-
-        projects = find_projects(repos_parent, repos, require_metadata=True)
-        if not projects:
-            print(f"{Colors.FAIL}Error: No projects with Thunderstore metadata found.{Colors.ENDC}")
-            raise typer.Exit(1)
-
-        if len(projects) == 1:
-            project = projects[0]
-            print(f"{Colors.CYAN}Using project: {project.name}{Colors.ENDC}")
-        elif non_interactive:
-            print(f"{Colors.FAIL}Error: Non-interactive mode requires a project name argument.{Colors.ENDC}")
-            print(f"\nAvailable projects:")
-            for p in projects:
-                print(f"  - {p.name}")
-            raise typer.Exit(1)
-        else:
-            choices = []
-            project_map: dict[str, Project] = {}
-            unreleased_set = set()
-            for p in projects:
-                rel_path = p.get_releases_path(create=False)
-                is_unreleased = False
-                if rel_path:
-                    cl_path = find_changelog(rel_path)
-                    if cl_path:
-                        is_unreleased, _ = has_unreleased_version(cl_path)
-                if is_unreleased:
-                    display = f"{p.name} ({p.repo}) *"
-                    unreleased_set.add(display)
-                else:
-                    display = f"{p.name} ({p.repo})"
-                choices.append(display)
-                project_map[display] = p
-
-            choices.sort(key=lambda x: (x not in unreleased_set, x))
-
-            selection = questionary.select("Select project (* = unreleased):", choices=choices).ask()
-            if not selection:
-                raise typer.Exit()
-            project = project_map[selection]
-
-    releases_path = project.get_releases_path(create=False)
-    if not releases_path:
-        print(f"{Colors.FAIL}Error: Could not find releases path for '{project.name}'{Colors.ENDC}")
-        raise typer.Exit(1)
-
-    changelog_path = find_changelog(releases_path)
-    if not changelog_path:
-        print(f"{Colors.FAIL}Error: No changelog found for '{project.name}'{Colors.ENDC}")
-        raise typer.Exit(1)
+    project, changelog_path = _changelog_for_command(project_name, all_repos, non_interactive,
+                                                     'bt changelog show "<project>"')
 
     version, is_unreleased, entries = get_latest_version_entries(changelog_path)
     if not version:
@@ -1421,6 +1369,7 @@ def config_callback(ctx: typer.Context):
     if ctx.invoked_subcommand is not None:
         return
     init_colors()
+    _require_menu_terminal(ctx, "bt config")
     try:
         repos_parent = str(get_repos_parent())
     except TemplatesDirNotFound:
@@ -1462,7 +1411,8 @@ def config_show():
     elif not has_nix:
         print(f"{Colors.CYAN}Config file:{Colors.ENDC} {user_file}")
         print(f"{Colors.WARNING}Config file does not exist yet.{Colors.ENDC}")
-        print(f"Run {Colors.CYAN}bt config init{Colors.ENDC} to get started.")
+        print(f"Run {Colors.CYAN}bt config init{Colors.ENDC} to get started, or set values one at a time with "
+              f"{Colors.CYAN}bt config set <key> <value>{Colors.ENDC}.")
         return
 
     if has_nix and has_user:
@@ -1484,6 +1434,7 @@ def config_path():
 def config_edit():
     """Open config file in $EDITOR."""
     init_colors()
+    prompts.require_terminal("bt config edit opens an editor, which", "Set a value with: bt config set <key> <value>.")
     config_file = get_config_file()
     if not config_file.exists():
         from .paths import ensure_dir
@@ -1491,19 +1442,7 @@ def config_edit():
         config_file.write_text('{\n  "repos": []\n}\n')
         print(f"{Colors.GREEN}Created config file: {config_file}{Colors.ENDC}")
 
-    fallback = 'notepad' if is_windows() else 'nano'
-    editor = os.environ.get('EDITOR', os.environ.get('VISUAL', fallback))
-    print(f"{Colors.CYAN}Opening {config_file} in {editor}...{Colors.ENDC}")
-    try:
-        editor_cmd = _split_editor(editor, fallback) + [str(config_file)]
-        subprocess.run(editor_cmd, check=True)
-    except FileNotFoundError:
-        print(f"{Colors.FAIL}Error: Editor '{editor.split()[0]}' not found{Colors.ENDC}")
-        print(f"Set the EDITOR environment variable to your preferred editor")
-        raise typer.Exit(1)
-    except subprocess.CalledProcessError as e:
-        print(f"{Colors.FAIL}Error: Editor exited with code {e.returncode}{Colors.ENDC}")
-        raise typer.Exit(1)
+    _open_in_editor(str(config_file))
 
 
 @config_app.command("set")
@@ -1549,9 +1488,10 @@ def config_set(
 
 @config_app.command("add-repo")
 def config_add_repo(
-    name: Optional[str] = typer.Argument(None, help="Repo name (auto-detects from cwd if omitted)"),
+    name: Optional[str] = typer.Argument(
+        None, help="Repo name under repos_parent, or a repo path (auto-detects from cwd if omitted)"),
 ):
-    """Add a repo to the configured repos list."""
+    """Add a repo to the configured repos list: by name under repos_parent, by absolute path elsewhere."""
     init_colors()
     _refuse_if_nix_managed('repos')
     if name is None or (isinstance(name, str) and name == ''):
@@ -1559,15 +1499,26 @@ def config_add_repo(
             repos_parent = str(get_repos_parent())
         except TemplatesDirNotFound:
             print(f"{Colors.FAIL}Error: Cannot auto-detect repo without repos_parent configured{Colors.ENDC}")
-            print(f"Either specify a repo name or run {Colors.CYAN}bt config set repos_parent <path>{Colors.ENDC} first")
+            print(f"Either specify a repo path or run {Colors.CYAN}bt config set repos_parent <path>{Colors.ENDC} first")
             raise typer.Exit(1)
-        repo_name = detect_current_repo(repos_parent)
+        current = detect_current_repo(repos_parent)
+        repo_name = repo_name_of(current) if current else None
         if not repo_name:
             print(f"{Colors.FAIL}Error: Could not detect current repo from working directory{Colors.ENDC}")
-            print(f"Run from within a repo directory, or specify: bt config add-repo <name>")
+            print(f"Run from within a repo directory, or specify: bt config add-repo <path>")
             raise typer.Exit(1)
+    elif is_repo_path(name):
+        path = os.path.abspath(os.path.expanduser(name))
+        if not os.path.isdir(path):
+            print(f"{Colors.FAIL}Error: {path} is not a directory{Colors.ENDC}")
+            raise typer.Exit(1)
+        try:
+            repos_parent = str(get_repos_parent())
+        except TemplatesDirNotFound:
+            repos_parent = ''
+        repo_name = repo_entry(repos_parent, path) if repos_parent else path.replace('\\', '/')
     else:
-        repo_name = os.path.basename(os.path.normpath(name))
+        repo_name = name
 
     config = load_user_config()
     repos = config.get('repos', [])
@@ -1590,11 +1541,16 @@ def config_add_repo(
 
 @config_app.command("remove-repo")
 def config_remove_repo(
-    name: str = typer.Argument(..., help="Repo name to remove"),
+    name: str = typer.Argument(..., help="Repo name or path to remove"),
 ):
     """Remove a repo from the configured repos list."""
     init_colors()
     _refuse_if_nix_managed('repos')
+    if is_repo_path(name):
+        try:
+            name = repo_entry(str(get_repos_parent()), name)
+        except TemplatesDirNotFound:
+            name = os.path.abspath(os.path.expanduser(name)).replace('\\', '/')
     config = load_user_config()
     repos = config.get('repos', [])
 
@@ -1622,13 +1578,14 @@ def config_init(
     init_colors()
     config_file = get_config_file()
 
+    init_hint = "Set values one at a time with: bt config set <key> <value>."
     if config_file.exists():
         print(f"{Colors.BLUE}Config already exists: {config_file}{Colors.ENDC}")
         config = load_config()
         print(json.dumps(config, indent=2))
         if non_interactive:
             raise typer.Exit()
-        overwrite = questionary.confirm("Overwrite existing config?", default=False).ask()
+        overwrite = prompts.confirm("Overwrite existing config?", init_hint, default=False)
         if not overwrite:
             raise typer.Exit()
 
@@ -1655,10 +1612,8 @@ def config_init(
         repos_parent_str = load_config().get('repos_parent', '')
     else:
         default_parent = '~/repos' if not is_windows() else ''
-        repos_parent_str = questionary.text(
-            "Parent directory containing your mod repos:",
-            default=default_parent,
-        ).ask()
+        repos_parent_str = prompts.text("Parent directory containing your mod repos:", init_hint,
+                                        default=default_parent)
         if repos_parent_str is None:
             raise typer.Exit()
         if repos_parent_str:
@@ -1674,37 +1629,25 @@ def config_init(
             ])
             if dirs:
                 print(f"\n{Colors.CYAN}Found directories:{Colors.ENDC}")
-                selected = questionary.checkbox(
-                    "Select repos to add:",
-                    choices=dirs,
-                ).ask()
+                selected = prompts.checkbox("Select repos to add:", dirs, "Add repos with: bt config add-repo <path>.")
                 if selected:
                     config['repos'] = selected
 
     # Namespace
     if not skip_managed('defaults.namespace'):
-        namespace = questionary.text(
-            "Default Thunderstore namespace (author name):",
-            default='',
-        ).ask()
+        namespace = prompts.text("Default Thunderstore namespace (author name):", init_hint, default='')
         if namespace:
             config.setdefault('defaults', {})['namespace'] = namespace
 
     # Website URL
     if not skip_managed('defaults.website_url'):
-        website = questionary.text(
-            "Default website URL (e.g., GitHub repo URL):",
-            default='',
-        ).ask()
+        website = prompts.text("Default website URL (e.g., GitHub repo URL):", init_hint, default='')
         if website:
             config.setdefault('defaults', {})['website_url'] = website
 
     # Release directory
     if not skip_managed('release_dir'):
-        release_dir = questionary.text(
-            "Central release directory (leave empty to skip):",
-            default='',
-        ).ask()
+        release_dir = prompts.text("Central release directory (leave empty to skip):", init_hint, default='')
         if release_dir:
             config['release_dir'] = release_dir
 
@@ -1718,17 +1661,19 @@ def config_init(
 
 def _interactive_config(repos_parent: Optional[str]):
     """Handle config management from the interactive menu."""
-    sub = questionary.select(
+    hint = "Run a bt config command instead (bt config --help lists them)."
+    sub = prompts.select(
         "Configuration action:",
-        choices=[
-            questionary.Choice(title="Show    current config", value="show", shortcut_key="s"),
-            questionary.Choice(title="Init    run setup wizard", value="init", shortcut_key="i"),
-            questionary.Choice(title="Add     a repo", value="add", shortcut_key="a"),
-            questionary.Choice(title="Remove  a repo", value="remove", shortcut_key="r"),
-            questionary.Choice(title="Edit    config file", value="edit", shortcut_key="e"),
+        [
+            prompts.Choice(title="Show    current config", value="show", shortcut_key="s"),
+            prompts.Choice(title="Init    run setup wizard", value="init", shortcut_key="i"),
+            prompts.Choice(title="Add     a repo", value="add", shortcut_key="a"),
+            prompts.Choice(title="Remove  a repo", value="remove", shortcut_key="r"),
+            prompts.Choice(title="Edit    config file", value="edit", shortcut_key="e"),
         ],
+        hint,
         use_shortcuts=True,
-    ).ask()
+    )
     if not sub:
         raise typer.Exit()
 
@@ -1737,15 +1682,14 @@ def _interactive_config(repos_parent: Optional[str]):
     elif sub == "init":
         config_init(non_interactive=False)
     elif sub == "add":
-        repo_name = detect_current_repo(repos_parent) if repos_parent else None
+        current = detect_current_repo(repos_parent) if repos_parent else None
+        repo_name = repo_name_of(current) if current else None
         if repo_name:
-            use_current = questionary.confirm(
-                f"Add current repo '{repo_name}'?", default=True
-            ).ask()
+            use_current = prompts.confirm(f"Add current repo '{repo_name}'?", hint, default=True)
             if use_current:
                 config_add_repo(name=repo_name)
                 return
-        name = questionary.text("Repo name:").ask()
+        name = prompts.text("Repo name or path:", hint)
         if name:
             config_add_repo(name=name)
     elif sub == "remove":
@@ -1753,7 +1697,7 @@ def _interactive_config(repos_parent: Optional[str]):
         if not repos:
             print(f"{Colors.WARNING}No repos configured{Colors.ENDC}")
             return
-        selection = questionary.select("Select repo to remove:", choices=repos).ask()
+        selection = prompts.select("Select repo to remove:", repos, hint)
         if selection:
             config_remove_repo(name=selection)
     elif sub == "edit":
@@ -1762,4 +1706,7 @@ def _interactive_config(repos_parent: Optional[str]):
 
 def run():
     """Entry point for the CLI."""
+    if not sys.stdout.isatty():
+        # Rich help truncates long option names to fit its table; plain help prints them whole.
+        app.rich_markup_mode = None
     app(prog_name="bt")

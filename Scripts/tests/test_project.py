@@ -1,6 +1,7 @@
 """Tests for project module - Project dataclass, discovery, and group detection."""
 import json
 import os
+import subprocess
 
 import pytest
 
@@ -17,6 +18,7 @@ from broforce_tools.project import (
     get_releases_path,
     get_repos_to_search,
     get_source_directory,
+    repo_name_of,
 )
 
 
@@ -354,12 +356,6 @@ class TestFindProjectByName:
         project = find_project_by_name(str(fixtures_repos), "TestMod", repos=["TestRepo"])
         assert project is not None
 
-    def test_require_metadata(self, fixtures_repos):
-        project = find_project_by_name(
-            str(fixtures_repos), "NewMod", repos=["TestRepo"], require_metadata=True
-        )
-        assert project is None
-
 
 # ---------------------------------------------------------------------------
 # Release paths (ported from test_templates.py)
@@ -494,3 +490,133 @@ class TestGetReposToSearch:
         repos, is_single = get_repos_to_search(str(fixtures_repos))
         assert repos == ["TestRepo"]
         assert is_single
+
+
+def _mod_project(path, name, metadata_dir="_ModContent"):
+    path.mkdir(parents=True, exist_ok=True)
+    (path / f"{name}.csproj").write_text("<Project/>")
+    meta = path / metadata_dir
+    meta.mkdir()
+    (meta / "Info.json").write_text(json.dumps({"Id": name, "Version": "1.0.0"}))
+
+
+def _manifest(releases_dir):
+    releases_dir.mkdir(parents=True)
+    (releases_dir / "manifest.json").write_text("{}")
+
+
+class TestSrcLayout:
+    @pytest.fixture
+    def src_repo(self, tmp_path):
+        repo = tmp_path / "SrcRepo"
+        _mod_project(repo / "SkipIntro" / "src", "SkipIntroMod", "_Mod")
+        _mod_project(repo / "DresserMod" / "src" / "DresserMod", "DresserMod", "_Mod")
+        for name in ("SkipIntro", "DresserMod"):
+            _manifest(repo / "Releases" / name)
+        return tmp_path
+
+    def test_project_is_named_after_its_top_level_directory(self, src_repo):
+        by_name = {p.name: p for p in find_projects(str(src_repo), ["SrcRepo"])}
+        assert set(by_name) == {"SkipIntro", "DresserMod"}
+        assert by_name["SkipIntro"].subdir == "SkipIntro"
+
+    def test_metadata_under_src_is_found(self, src_repo):
+        by_name = {p.name: p for p in find_projects(str(src_repo), ["SrcRepo"])}
+        assert by_name["SkipIntro"].metadata_dir.endswith(os.path.join("SkipIntro", "src", "_Mod"))
+        assert by_name["DresserMod"].metadata_dir.endswith(os.path.join("src", "DresserMod", "_Mod"))
+        assert by_name["DresserMod"].project_type == "mod"
+
+    def test_thunderstore_metadata_is_matched_by_top_level_name(self, src_repo):
+        projects = find_projects(str(src_repo), ["SrcRepo"], require_metadata=True)
+        assert [p.name for p in projects] == ["DresserMod", "SkipIntro"]
+
+    def test_count_matches_discovery(self, src_repo):
+        assert count_projects_in_repo(str(src_repo), "SrcRepo") == 2
+
+
+class TestGitIgnoredDirectories:
+    def test_gitignored_top_level_directory_is_not_a_project(self, tmp_path):
+        repo = tmp_path / "Repo"
+        _mod_project(repo / "RealMod" / "RealMod", "RealMod")
+        copies = repo / "ModContents" / "RealMod"
+        copies.mkdir(parents=True)
+        (copies / "RealMod.mod.json").write_text("{}")
+        (repo / ".gitignore").write_text("ModContents/\n")
+        subprocess.run(["git", "init", "-q", str(repo)], check=True)
+        names = [p.name for p in find_projects(str(tmp_path), ["Repo"])]
+        assert names == ["RealMod"]
+        assert count_projects_in_repo(str(tmp_path), "Repo") == 1
+
+    def test_without_git_every_directory_is_examined(self, tmp_path):
+        repo = tmp_path / "Repo"
+        copies = repo / "ModContents" / "RealMod"
+        copies.mkdir(parents=True)
+        (copies / "RealMod.mod.json").write_text("{}")
+        assert [p.name for p in find_projects(str(tmp_path), ["Repo"])] == ["ModContents"]
+
+
+class TestWorktreeCheckout:
+    @pytest.fixture
+    def wt_layout(self, tmp_path):
+        repo = tmp_path / "Repo"
+        _mod_project(repo / "MyMod" / "MyMod", "MyMod")
+        _mod_project(repo / "Other" / "Other", "Other")
+        worktree = repo / ".worktrees" / "feature"
+        _mod_project(worktree / "MyMod" / "MyMod", "MyMod")
+        _mod_project(worktree / "Other" / "Other", "Other")
+        return tmp_path, repo, worktree
+
+    def test_detects_the_worktree_holding_cwd(self, wt_layout, monkeypatch):
+        parent, _, worktree = wt_layout
+        monkeypatch.chdir(worktree / "MyMod")
+        assert detect_current_repo(str(parent)) == "Repo/.worktrees/feature"
+
+    def test_main_checkout_still_detects_the_repo(self, wt_layout, monkeypatch):
+        parent, repo, _ = wt_layout
+        monkeypatch.chdir(repo / "MyMod")
+        assert detect_current_repo(str(parent)) == "Repo"
+
+    def test_worktree_projects_resolve_inside_the_worktree(self, wt_layout, monkeypatch):
+        parent, _, worktree = wt_layout
+        monkeypatch.chdir(worktree)
+        repos, _ = get_repos_to_search(str(parent))
+        project = next(p for p in find_projects(str(parent), repos) if p.name == "MyMod")
+        assert project.project_dir == os.path.join(str(worktree), "MyMod")
+        assert project.get_releases_path(create=True) == os.path.join(str(worktree), "Releases", "MyMod")
+
+    def test_ignore_list_uses_the_repo_name(self, wt_layout, isolated_config):
+        parent, _, _ = wt_layout
+        (isolated_config / "config.json").write_text(json.dumps({"ignore": {"Repo": ["Other"]}}))
+        names = [p.name for p in find_projects(str(parent), ["Repo/.worktrees/feature"])]
+        assert names == ["MyMod"]
+
+    def test_named_lookup_prefers_the_worktree(self, wt_layout, monkeypatch, isolated_config):
+        parent, _, worktree = wt_layout
+        (isolated_config / "config.json").write_text(json.dumps({"repos": ["Repo"]}))
+        monkeypatch.chdir(worktree)
+        project = find_project_by_name(str(parent), "MyMod")
+        assert project.repo == "Repo/.worktrees/feature"
+
+    def test_repo_name_of(self):
+        assert repo_name_of("Repo/.worktrees/feature") == "Repo"
+        assert repo_name_of("Repo") == "Repo"
+
+
+class TestNamedLookupInUnconfiguredRepo:
+    def test_finds_a_project_in_the_cwd_repo(self, fixtures_repos, monkeypatch, isolated_config):
+        (isolated_config / "config.json").write_text(json.dumps({"repos": ["TestRepo"]}))
+        monkeypatch.chdir(fixtures_repos / "AnotherRepo")
+        project = find_project_by_name(str(fixtures_repos), "OtherMod")
+        assert project is not None
+        assert project.repo == "AnotherRepo"
+
+    def test_completion_offers_the_cwd_repo_projects(self, fixtures_repos, monkeypatch, isolated_config, capsys):
+        from broforce_tools.completion_helper import emit_completions
+        (isolated_config / "config.json").write_text(json.dumps({"repos": ["TestRepo"]}))
+        monkeypatch.setenv("BROFORCE_REPOS_PARENT", str(fixtures_repos))
+        monkeypatch.chdir(fixtures_repos / "AnotherRepo")
+        emit_completions("init")
+        emit_completions("package")
+        offered = set(capsys.readouterr().out.split())
+        expected = {p.name for p in find_projects(str(fixtures_repos), ["AnotherRepo"])}
+        assert offered == expected

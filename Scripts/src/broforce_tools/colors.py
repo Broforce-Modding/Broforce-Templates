@@ -8,9 +8,10 @@ Color scheme:
   FAIL (red) - Errors
 """
 import locale
+import os
 import sys
 
-_colors_initialized = False
+_windows_console_initialized = False
 
 
 def _supports_unicode() -> bool:
@@ -23,14 +24,42 @@ def _supports_unicode() -> bool:
         return False
 
 
-def init_colors() -> None:
-    """Initialize console for ANSI color support on Windows."""
-    global _colors_initialized
-    if _colors_initialized:
-        return
-    _colors_initialized = True
+_CODES = {
+    'HEADER': '\033[95m',
+    'BLUE': '\033[94m',
+    'CYAN': '\033[96m',
+    'GREEN': '\033[92m',
+    'WARNING': '\033[93m',
+    'FAIL': '\033[91m',
+    'ENDC': '\033[0m',
+    'BOLD': '\033[1m',
+    'UNDERLINE': '\033[4m',
+}
 
-    if sys.platform == 'win32':
+
+class Colors:
+    """ANSI color codes, empty strings when stdout is not a terminal or NO_COLOR is set."""
+    HEADER = BLUE = CYAN = GREEN = WARNING = FAIL = ENDC = BOLD = UNDERLINE = ''
+
+
+def colors_enabled() -> bool:
+    if os.environ.get('NO_COLOR'):
+        return False
+    try:
+        return sys.stdout.isatty()
+    except (AttributeError, ValueError):
+        return False
+
+
+def init_colors() -> None:
+    """Set Colors for the current stdout, and enable ANSI support on a Windows console."""
+    global _windows_console_initialized
+    enabled = colors_enabled()
+    for name, code in _CODES.items():
+        setattr(Colors, name, code if enabled else '')
+
+    if enabled and sys.platform == 'win32' and not _windows_console_initialized:
+        _windows_console_initialized = True
         try:
             import ctypes
             kernel32 = ctypes.windll.kernel32
@@ -39,21 +68,10 @@ def init_colors() -> None:
             pass
 
 
+init_colors()
+
 _unicode = _supports_unicode()
 
-CHECK = "\u2713" if _unicode else "[OK]"
-WARNING_ICON = "\u26a0\ufe0f " if _unicode else "[!] "
-ARROW = "\u2192" if _unicode else "->"
-
-
-class Colors:
-    """ANSI color codes."""
-    HEADER = '\033[95m'
-    BLUE = '\033[94m'
-    CYAN = '\033[96m'
-    GREEN = '\033[92m'
-    WARNING = '\033[93m'
-    FAIL = '\033[91m'
-    ENDC = '\033[0m'
-    BOLD = '\033[1m'
-    UNDERLINE = '\033[4m'
+CHECK = "✓" if _unicode else "[OK]"
+WARNING_ICON = "⚠️ " if _unicode else "[!] "
+ARROW = "→" if _unicode else "->"

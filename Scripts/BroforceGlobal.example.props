@@ -21,8 +21,11 @@
     <!-- Broforce installation directory -->
     <BroforcePath>C:/Program Files (x86)/Steam/steamapps/common/Broforce</BroforcePath>
 
-    <!-- For Thunderstore/r2modman: -->
+    <!-- For Thunderstore/r2modman on Windows: -->
     <!-- <BroforcePath>C:/Users/YourName/AppData/Roaming/r2modmanPlus-local/Broforce/profiles/Default/UMM</BroforcePath> -->
+
+    <!-- For Thunderstore/r2modman on Linux: -->
+    <!-- <BroforcePath>$(HOME)/.config/r2modmanPlus-local/Broforce/profiles/Default/UMM</BroforcePath> -->
 
     <!-- Close game when a build installs (default: true) -->
     <CloseBroforceOnBuild>true</CloseBroforceOnBuild>
@@ -30,8 +33,8 @@
     <!-- Launch game after installing (default: false) -->
     <LaunchBroforceOnBuild>false</LaunchBroforceOnBuild>
 
-    <!-- Use hard links for ModContent files - faster but DLL always copied (default: false) -->
-    <UseHardLinksForInstall>true</UseHardLinksForInstall>
+    <!-- Windows only: hard-link ModContent files into the game - faster but DLL always copied (default: false) -->
+    <!-- <UseHardLinksForInstall>true</UseHardLinksForInstall> -->
 
     <!-- Show detailed build messages (default: false) -->
     <VerboseBuildOutput>false</VerboseBuildOutput>
@@ -39,12 +42,13 @@
     <!-- Game processes whose working directory is under it are not closed by the build -->
     <!-- <BroforceInstancesRoot>/path/to/instances</BroforceInstancesRoot> -->
 
-    <!-- Library path for DLL references (adjust to your libs location) -->
-    <LibPath>$(MSBuildThisFileDirectory)YourRepo/libs</LibPath>
+    <!-- Library path for DLL references (uncomment to override - default points to BroforceMods/libs) -->
+    <!-- <LibPath>$(MSBuildThisFileDirectory)BroforceMods/libs</LibPath> -->
 
-    <!-- Point these to your installed mods (Thunderstore structure) -->
-    <BroMakerLibPath>$(BroforcePath)/Mods/BroMaker-BroMaker/BroMakerLib/BroMakerLib.dll</BroMakerLibPath>
-    <RocketLibPath>$(BroforcePath)/Mods/RocketLib-RocketLib/RocketLib/RocketLib.dll</RocketLibPath>
+    <!-- BroMakerLibPath and RocketLibPath (uncomment only to override - by default the build looks
+         under BroforcePath/Mods for both the source-built and the Thunderstore layout) -->
+    <!-- <BroMakerLibPath>$(BroforcePath)/Mods/BroMaker-BroMaker/BroMakerLib/BroMakerLib.dll</BroMakerLibPath> -->
+    <!-- <RocketLibPath>$(BroforcePath)/Mods/RocketLib-RocketLib/RocketLib/RocketLib.dll</RocketLibPath> -->
     <!-- If building from source repos: -->
     <!-- <BroMakerLibPath>$(MSBuildThisFileDirectory)Bro-Maker/BroMakerLib/_ModContent/BroMakerLib.dll</BroMakerLibPath> -->
     <!-- <RocketLibPath>$(MSBuildThisFileDirectory)RocketLib/RocketLib/_ModContent/RocketLib.dll</RocketLibPath> -->

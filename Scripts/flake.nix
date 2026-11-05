@@ -195,7 +195,7 @@ EOF
             };
           };
 
-          config = mkIf cfg.enable {
+          config = mkMerge [ (mkIf cfg.enable {
             environment.systemPackages = [ cfg.package ]
               ++ lib.optional cfg.developer.enable (pkgs.writeShellScriptBin "bt-dev" ''
                 # Enter a dev shell where `bt` runs the live broforce-tools source.
@@ -212,9 +212,10 @@ EOF
                   exec ${pkgs.nix}/bin/nix develop "$BROFORCE_SCRIPTS_DIR" --command bt "$@"
                 fi
               '');
-
+          }) {
+            # Present whenever the module is imported, so disabling it or unsetting every option removes the file.
             system.activationScripts.broforce-tools = let
-              configJson = builtins.toJSON ({
+              settings = optionalAttrs (cfg.repos != []) {
                 repos = cfg.repos;
               } // optionalAttrs (cfg.reposParent != null) {
                 repos_parent = cfg.reposParent;
@@ -227,23 +228,24 @@ EOF
                   namespace = cfg.defaults.namespace;
                   website_url = cfg.defaults.websiteUrl;
                 };
-              });
-            in mkIf (cfg.repos != [] || cfg.reposParent != null || cfg.releaseDir != null
-                     || cfg.ignore != {} || cfg.defaults.namespace != null
-                     || cfg.defaults.websiteUrl != null) ''
+              };
+              configFile = pkgs.writeText "broforce-tools-config.nix.json" (builtins.toJSON settings);
+              userStep = if cfg.enable && settings != {}
+                then ''mkdir -p "$1" && install -m 644 ${configFile} "$1/config.nix.json"''
+                else ''rm -f "$1/config.nix.json"'';
+            in ''
               for user_home in /home/*; do
                 # Skip users without an existing ~/.config so we never create it as root.
-                if [ -d "$user_home/.config" ]; then
-                  home_owner=$(stat -c %u:%g "$user_home")
-                  config_dir="$user_home/.config/broforce-tools"
-
-                  mkdir -p "$config_dir"
-                  echo '${configJson}' > "$config_dir/config.nix.json"
-                  chown "$home_owner" "$config_dir" "$config_dir/config.nix.json"
-                fi
+                [ -d "$user_home/.config" ] || continue
+                home_uid=$(stat -c %u "$user_home")
+                home_gid=$(stat -c %g "$user_home")
+                [ "$home_uid" -ne 0 ] || continue
+                # Runs as the home's owner, so a symlink the user planted only reaches what the user can write.
+                ${pkgs.util-linux}/bin/setpriv --reuid="$home_uid" --regid="$home_gid" --clear-groups -- \
+                  ${pkgs.bash}/bin/sh -c ${escapeShellArg userStep} sh "$user_home/.config/broforce-tools"
               done
             '';
-          };
+          } ];
         };
     };
 }

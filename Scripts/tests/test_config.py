@@ -43,6 +43,10 @@ class TestLoadConfig:
         result = load_config()
         assert result == {"repos": []}
 
+    def test_file_with_bom(self, isolated_config):
+        (isolated_config / "config.json").write_bytes(b"\xef\xbb\xbf" + json.dumps({"repos": ["Repo1"]}).encode())
+        assert load_config()["repos"] == ["Repo1"]
+
 
 class TestSaveConfig:
     def test_round_trip(self, isolated_config):

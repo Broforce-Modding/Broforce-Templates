@@ -6,6 +6,7 @@ lives. It provides the Project dataclass and all discovery/detection functions.
 import fnmatch
 import os
 import re
+import subprocess
 from dataclasses import dataclass, field
 from typing import Optional
 
@@ -14,6 +15,10 @@ from .project_types import PROJECT_TYPES, get_all_metadata_patterns
 
 
 SKIP_DIRS = frozenset({'bin', 'obj', 'packages', 'Releases', 'Release', 'libs', '.vs', '.git'})
+
+RELEASE_FOLDER_NAMES = ('Releases', 'Release')
+
+CHANGELOG_NAMES = ('Changelog.md', 'CHANGELOG.md')
 
 
 @dataclass
@@ -61,6 +66,16 @@ class Project:
         Delegates to the module-level get_releases_path() function.
         """
         return get_releases_path(self.repos_parent, self.repo, self.name, create=create)
+
+    def get_changelog_path(self) -> Optional[str]:
+        release_dir = find_release_dir(self.repos_parent, self.repo, self.name, CHANGELOG_NAMES)
+        if not release_dir:
+            return None
+        for name in CHANGELOG_NAMES:
+            path = os.path.join(release_dir, name)
+            if os.path.isfile(path):
+                return path
+        return None
 
 
 # ---------------------------------------------------------------------------
@@ -195,6 +210,51 @@ def _is_direct_project(path: str) -> bool:
     return False
 
 
+def _has_src_project(path: str) -> bool:
+    src = os.path.join(path, 'src')
+    if not os.path.isdir(src):
+        return False
+    if find_mod_metadata_dir(src):
+        return True
+    for root, dirs, files in os.walk(src):
+        if root[len(src):].count(os.sep) >= 2:
+            dirs.clear()
+        dirs[:] = [d for d in dirs if d not in ('bin', 'obj')]
+        if any(f.endswith('.csproj') for f in files):
+            return True
+    return False
+
+
+def repo_name_of(checkout: str) -> str:
+    return checkout.replace('\\', '/').split('/.worktrees/')[0]
+
+
+def _git_ignored_entries(repo_path: str, names: list[str]) -> set[str]:
+    if not names:
+        return set()
+    try:
+        result = subprocess.run(
+            ['git', '-C', repo_path, 'check-ignore', '--stdin'],
+            input='\n'.join(names) + '\n', capture_output=True, text=True, timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return set()
+    return {line.rstrip('/') for line in result.stdout.splitlines() if line}
+
+
+def _top_level_candidates(repo_path: str) -> list[str]:
+    try:
+        items = [
+            item for item in os.listdir(repo_path)
+            if not (item.startswith('.') or item.startswith('_') or item in SKIP_DIRS)
+            and os.path.isdir(os.path.join(repo_path, item))
+        ]
+    except (OSError, FileNotFoundError):
+        return []
+    ignored = _git_ignored_entries(repo_path, items)
+    return [item for item in items if item not in ignored]
+
+
 def _discover_in_directory(
     item: str,
     item_path: str,
@@ -204,11 +264,12 @@ def _discover_in_directory(
 ) -> list[Project]:
     """Discover projects in a single top-level directory.
 
-    If the directory is a direct project, returns it as a single Project.
+    If the directory is a direct project, or keeps its project under src/,
+    returns it as a single Project.
     If it's a group folder (not a project itself, but contains project subdirs),
     returns each child project with subdir set to "group/child".
     """
-    if _is_direct_project(item_path):
+    if _is_direct_project(item_path) or _has_src_project(item_path):
         if item in ignored_projects:
             return []
         project_type = detect_project_type(item_path)
@@ -274,165 +335,133 @@ def find_projects(
     seen_dirs: set[str] = set()
 
     for repo in repos:
-        ignored_projects = get_ignored_projects(repo)
+        ignored_projects = get_ignored_projects(repo_name_of(repo))
         repo_path = os.path.join(repos_parent, repo)
         if not os.path.exists(repo_path):
             continue
 
-        project_count = count_projects_in_repo(repos_parent, repo)
+        in_repo = _discover_repo(repos_parent, repo, [])
+        names = [p.name for p in in_repo]
 
-        try:
-            for item in os.listdir(repo_path):
-                if item.startswith('.') or item.startswith('_') or item in SKIP_DIRS:
-                    continue
+        for project in in_repo:
+            if project.name in ignored_projects:
+                continue
+            real_dir = os.path.realpath(project.project_dir)
+            if real_dir in seen_dirs:
+                continue
+            seen_dirs.add(real_dir)
 
-                item_path = os.path.join(repo_path, item)
-                if not os.path.isdir(item_path):
-                    continue
-
-                discovered = _discover_in_directory(
-                    item, item_path, repo, repos_parent, ignored_projects,
-                )
-
-                for project in discovered:
-                    real_dir = os.path.realpath(project.project_dir)
-                    if real_dir in seen_dirs:
-                        continue
-                    seen_dirs.add(real_dir)
-
-                    project.has_thunderstore_metadata = _project_has_metadata(
-                        repos_parent, repo, project.name,
-                        _project_count=project_count,
-                    )
-                    if require_metadata and not project.has_thunderstore_metadata:
-                        continue
-                    if exclude_with_metadata and project.has_thunderstore_metadata:
-                        continue
-                    projects.append(project)
-        except (OSError, FileNotFoundError):
-            continue
+            project.has_thunderstore_metadata = get_releases_path(
+                repos_parent, repo, project.name, _repo_project_names=names,
+            ) is not None
+            if require_metadata and not project.has_thunderstore_metadata:
+                continue
+            if exclude_with_metadata and project.has_thunderstore_metadata:
+                continue
+            projects.append(project)
 
     return sorted(projects, key=lambda p: p.name)
+
+
+def _discover_repo(repos_parent: str, repo: str, ignored_projects: list[str]) -> list[Project]:
+    repo_path = os.path.join(repos_parent, repo)
+    discovered: list[Project] = []
+    for item in _top_level_candidates(repo_path):
+        discovered.extend(_discover_in_directory(
+            item, os.path.join(repo_path, item), repo, repos_parent, ignored_projects,
+        ))
+    return discovered
+
+
+def repos_for_named_lookup(repos_parent: str) -> list[str]:
+    repos = get_configured_repos()
+    if not repos:
+        try:
+            repos = [d for d in os.listdir(repos_parent) if os.path.isdir(os.path.join(repos_parent, d))]
+        except OSError:
+            repos = []
+    current = detect_current_repo(repos_parent)
+    if current:
+        repos = [current] + [r for r in repos if r != repo_name_of(current)]
+    return repos
 
 
 def find_project_by_name(
     repos_parent: str,
     project_name: str,
     repos: Optional[list[str]] = None,
-    require_metadata: bool = False,
 ) -> Optional['Project']:
-    """Find a single project by name across configured repos.
-
-    Replaces the duplicate search loops that existed in do_package,
-    do_init_thunderstore, and the changelog commands.
-    """
+    """Find a single project by name in repos, by default repos_for_named_lookup()'s."""
     if repos is None:
-        repos = get_configured_repos()
-        if not repos:
-            repos = [
-                d for d in os.listdir(repos_parent)
-                if os.path.isdir(os.path.join(repos_parent, d))
-            ]
+        repos = repos_for_named_lookup(repos_parent)
 
     all_projects = find_projects(repos_parent, repos)
     for project in all_projects:
         if project.name == project_name:
-            if require_metadata and not project.has_thunderstore_metadata:
-                continue
             return project
 
     return None
 
 
 def count_projects_in_repo(repos_parent: str, repo: str) -> int:
-    """Count the number of projects in a single repo (including grouped)."""
-    count = 0
-    repo_path = os.path.join(repos_parent, repo)
-
-    if not os.path.exists(repo_path):
+    """Count the number of projects in a single repo (including grouped and ignored ones)."""
+    if not os.path.exists(os.path.join(repos_parent, repo)):
         return 0
-
-    try:
-        for item in os.listdir(repo_path):
-            if item.startswith('.') or item.startswith('_') or item in SKIP_DIRS:
-                continue
-
-            item_path = os.path.join(repo_path, item)
-            if not os.path.isdir(item_path):
-                continue
-
-            if _is_direct_project(item_path):
-                count += 1
-            else:
-                # Check for group children
-                try:
-                    for child in os.listdir(item_path):
-                        if child.startswith('.') or child.startswith('_') or child in SKIP_DIRS:
-                            continue
-                        child_path = os.path.join(item_path, child)
-                        if os.path.isdir(child_path) and _is_direct_project(child_path):
-                            count += 1
-                except (OSError, FileNotFoundError):
-                    pass
-    except (OSError, FileNotFoundError):
-        pass
-
-    return count
+    return len(_discover_repo(repos_parent, repo, []))
 
 
 # ---------------------------------------------------------------------------
 # Release path resolution
 # ---------------------------------------------------------------------------
 
+def find_release_dir(
+    repos_parent: str, repo: str, project_name: str, filenames: tuple[str, ...],
+    _repo_project_names: Optional[list[str]] = None,
+) -> Optional[str]:
+    repo_path = os.path.join(repos_parent, repo)
+    folders = [os.path.join(repo_path, name) for name in RELEASE_FOLDER_NAMES]
+
+    def holds(path: str) -> bool:
+        return any(os.path.isfile(os.path.join(path, f)) for f in filenames)
+
+    for folder in folders:
+        own = os.path.join(folder, project_name)
+        if holds(own):
+            return own
+
+    names = _repo_project_names
+    for folder in folders:
+        if not holds(folder):
+            continue
+        if names is None:
+            names = [p.name for p in _discover_repo(repos_parent, repo, [])]
+        without_own = {n for n in names if not os.path.isdir(os.path.join(folder, n))}
+        if without_own == {project_name}:
+            return folder
+    return None
+
+
 def get_releases_path(
     repos_parent: str, repo: str, project_name: str, create: bool = False,
-    _project_count: Optional[int] = None,
+    _repo_project_names: Optional[list[str]] = None,
 ) -> Optional[str]:
-    """Get the releases path for a project.
+    """The folder holding a project's manifest.json, or with create where new metadata goes.
 
-    Single vs multi-project is determined by project count, not folder name.
-    - Multi-project: <folder>/<project>/manifest.json
-    - Single-project: <folder>/manifest.json
-
-    The folder can be named Release or Releases - we use whichever exists.
-    _project_count can be passed to avoid redundant directory scans.
+    New metadata always goes in <folder>/<project>/: the project's existing one, else one in
+    the first of Releases and Release that exists, else in Releases.
     """
-    repo_path = os.path.join(repos_parent, repo)
-    releases_dir = os.path.join(repo_path, 'Releases')
-    release_dir = os.path.join(repo_path, 'Release')
-
-    project_count = _project_count if _project_count is not None else count_projects_in_repo(repos_parent, repo)
-    is_multi = project_count > 1
-
     if not create:
-        for folder in [releases_dir, release_dir]:
-            if is_multi:
-                path = os.path.join(folder, project_name)
-            else:
-                path = folder
-            if os.path.exists(os.path.join(path, 'manifest.json')):
-                return path
-        return None
+        return find_release_dir(repos_parent, repo, project_name, ('manifest.json',), _repo_project_names)
 
-    if os.path.exists(releases_dir) and os.path.isdir(releases_dir):
-        base_folder = releases_dir
-    elif os.path.exists(release_dir) and os.path.isdir(release_dir):
-        base_folder = release_dir
-    else:
-        base_folder = releases_dir if is_multi else release_dir
-
-    if is_multi:
-        return os.path.join(base_folder, project_name)
-    else:
-        return base_folder
-
-
-def _project_has_metadata(
-    repos_parent: str, repo: str, project_name: str,
-    _project_count: Optional[int] = None,
-) -> bool:
-    """Check if a project has Thunderstore metadata (manifest.json)."""
-    return get_releases_path(repos_parent, repo, project_name, create=False, _project_count=_project_count) is not None
+    repo_path = os.path.join(repos_parent, repo)
+    folders = [os.path.join(repo_path, name) for name in RELEASE_FOLDER_NAMES]
+    for folder in folders:
+        if os.path.isdir(os.path.join(folder, project_name)):
+            return os.path.join(folder, project_name)
+    for folder in folders:
+        if os.path.isdir(folder):
+            return os.path.join(folder, project_name)
+    return os.path.join(folders[0], project_name)
 
 
 # ---------------------------------------------------------------------------
@@ -456,9 +485,52 @@ def _normalize_wsl_path(path: str) -> tuple[str, Optional[str]]:
     return path, alt
 
 
+def _worktree_checkout(repo_path: str, repo: str, rest: list[str]) -> str:
+    if len(rest) >= 2 and rest[0].lower() == '.worktrees':
+        wt_root = os.path.join(repo_path, '.worktrees')
+        for name in os.listdir(wt_root):
+            if name.lower() == rest[1].lower() and os.path.isdir(os.path.join(wt_root, name)):
+                return f"{repo}/.worktrees/{name}"
+    return repo
+
+
+def _parts_inside(path: str, root: str) -> Optional[list[str]]:
+    path = os.path.abspath(path)
+    root = os.path.abspath(root)
+    if os.path.normcase(path) == os.path.normcase(root):
+        return []
+    prefix = root.rstrip(os.sep) + os.sep
+    if not os.path.normcase(path).startswith(os.path.normcase(prefix)):
+        return None
+    return path[len(prefix):].split(os.sep)
+
+
+def is_repo_path(value: str) -> bool:
+    return (os.path.isabs(value) or '/' in value or '\\' in value
+            or value in ('.', '..') or value.startswith('~'))
+
+
+def repo_entry(repos_parent: str, value: str) -> str:
+    if not is_repo_path(value):
+        return value
+    path = os.path.abspath(os.path.expanduser(value))
+    if _parts_inside(path, repos_parent) == [os.path.basename(path)]:
+        return os.path.basename(path)
+    return path.replace('\\', '/')
+
+
 def detect_current_repo(repos_parent: str) -> Optional[str]:
-    """Detect which repo we're currently in based on cwd."""
+    """Detect the checkout holding cwd: "<repo>", or "<repo>/.worktrees/<name>" inside a worktree.
+
+    A configured repo given as an absolute path is returned as that path.
+    """
     cwd = os.getcwd()
+
+    for entry in get_configured_repos():
+        if os.path.isabs(entry):
+            rest = _parts_inside(cwd, entry)
+            if rest is not None:
+                return _worktree_checkout(entry, entry, rest)
 
     cwd_original = os.path.abspath(cwd).replace('\\', '/')
     repos_original = os.path.abspath(repos_parent).replace('\\', '/')
@@ -486,10 +558,8 @@ def detect_current_repo(repos_parent: str) -> Optional[str]:
         if not is_inside or not rel_path_lower:
             return None
 
-        if rel_path_original:
-            repo_name = rel_path_original.split('/')[0]
-        else:
-            repo_name = rel_path_lower.split('/')[0]
+        rel_parts = (rel_path_original or rel_path_lower).split('/')
+        repo_name = rel_parts[0]
 
         if not repo_name:
             return None
@@ -500,7 +570,7 @@ def detect_current_repo(repos_parent: str) -> Optional[str]:
                 if dir_name.lower() == repo_name.lower():
                     repo_path = os.path.join(repos_parent, dir_name)
                     if os.path.isdir(repo_path):
-                        return dir_name
+                        return _worktree_checkout(repo_path, dir_name, rel_parts[1:])
         except (OSError, FileNotFoundError):
             pass
 

@@ -14,8 +14,11 @@
   <PropertyGroup>
 
     <!-- REQUIRED: Broforce installation directory - UPDATE THIS PATH -->
-    <!-- For Thunderstore/r2modman installs, replace YourName with your Windows username: -->
+    <!-- For Thunderstore/r2modman installs on Windows, replace YourName with your Windows username: -->
     <BroforcePath>C:/Users/YourName/AppData/Roaming/r2modmanPlus-local/Broforce/profiles/Default/UMM</BroforcePath>
+
+    <!-- For Thunderstore/r2modman installs on Linux: -->
+    <!-- <BroforcePath>$(HOME)/.config/r2modmanPlus-local/Broforce/profiles/Default/UMM</BroforcePath> -->
 
     <!-- For UMM installs without r2modman: -->
     <!-- <BroforcePath>C:/Program Files (x86)/Steam/steamapps/common/Broforce</BroforcePath> -->
@@ -23,9 +26,10 @@
     <!-- LibPath (uncomment to override - default points to BroforceMods/libs) -->
     <!-- <LibPath>$(MSBuildThisFileDirectory)../BroforceMods/libs</LibPath> -->
 
-    <!-- Point these to your installed mods (Thunderstore structure) -->
-    <BroMakerLibPath>$(BroforcePath)/Mods/BroMaker-BroMaker/BroMakerLib/BroMakerLib.dll</BroMakerLibPath>
-    <RocketLibPath>$(BroforcePath)/Mods/RocketLib-RocketLib/RocketLib/RocketLib.dll</RocketLibPath>
+    <!-- BroMakerLibPath and RocketLibPath (uncomment only to override - by default the build looks
+         under BroforcePath/Mods for both the source-built and the Thunderstore layout) -->
+    <!-- <BroMakerLibPath>$(BroforcePath)/Mods/BroMaker-BroMaker/BroMakerLib/BroMakerLib.dll</BroMakerLibPath> -->
+    <!-- <RocketLibPath>$(BroforcePath)/Mods/RocketLib-RocketLib/RocketLib/RocketLib.dll</RocketLibPath> -->
     <!-- If building from source repos: -->
     <!-- <BroMakerLibPath>$(MSBuildThisFileDirectory)../Bro-Maker/BroMakerLib/_ModContent/BroMakerLib.dll</BroMakerLibPath> -->
     <!-- <RocketLibPath>$(MSBuildThisFileDirectory)../RocketLib/RocketLib/_ModContent/RocketLib.dll</RocketLibPath> -->
@@ -33,7 +37,7 @@
     <!-- Build Options (uncomment to override - values shown are defaults) -->
     <!-- <CloseBroforceOnBuild>true</CloseBroforceOnBuild> -->
     <!-- <LaunchBroforceOnBuild>false</LaunchBroforceOnBuild> -->
-    <!-- <UseHardLinksForInstall>false</UseHardLinksForInstall> -->
+    <!-- <UseHardLinksForInstall>false</UseHardLinksForInstall> (Windows only) -->
     <!-- <VerboseBuildOutput>false</VerboseBuildOutput> -->
 
     <!-- Game processes whose working directory is under it are not closed by the build -->

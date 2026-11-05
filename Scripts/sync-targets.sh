@@ -3,13 +3,14 @@
 # sync-targets.sh - propagate canonical build files from Broforce-Templates
 # to the synced repos that carry copies of them.
 #
-# Usage: sync-targets.sh [-n|--dry-run] [--check] [-r|--repo NAME]...
+# Usage: sync-targets.sh [-n|--dry-run] [--check] [-f|--force] [-r|--repo NAME]...
 #                        [-p|--repo-path NAME=PATH]... [-h|--help]
 #
 #   -n, --dry-run     Report what would change and print a unified diff for each
 #                     differing file. Writes nothing. Always exits 0.
 #       --check       Like --dry-run but without diffs; exits 1 if any existing
 #                     copy differs from the canonical file. For scripting/CI.
+#   -f, --force       Write into a checkout the guard below would refuse.
 #   -r, --repo NAME   Restrict the sync to synced repo NAME. Repeatable. NAME must
 #                     be one of the synced repos listed in this script.
 #   -p, --repo-path NAME=PATH
@@ -32,6 +33,13 @@
 # A file that does not exist in a synced repo is reported as "missing" and is never
 # created - copy it in by hand if that repo should carry it. A synced repo that is
 # not checked out on this machine is reported as "absent" and skipped.
+#
+# Guard: a git checkout is refused, and nothing is written to it, when a file the
+# sync would overwrite has uncommitted changes, or when it is the repo's shared
+# checkout (no --repo-path) and is on a branch other than origin/HEAD's. A refused
+# repo makes the run exit 1; --dry-run and --check report "would refuse".
+# The repo's other git worktrees are never written; those whose copies differ from
+# canonical are listed. Neither affects the --check exit status.
 
 set -euo pipefail
 
@@ -40,7 +48,6 @@ set -euo pipefail
 SYNCED_REPOS=(
     BroforceMods
     Bro-Maker
-    Bro-Maker-abilities
     RocketLib
     Rogueforce
     Mods-Broforce
@@ -103,6 +110,7 @@ require_synced_repo() {
 DRY_RUN=0
 SHOW_DIFF=0
 CHECK=0
+FORCE=0
 SELECTED_REPOS=()
 declare -A REPO_PATH_OVERRIDES=()
 
@@ -127,6 +135,51 @@ add_repo_path() {
     select_repo "$repo"
 }
 
+is_git_checkout() {
+    git -C "$1" rev-parse --is-inside-work-tree >/dev/null 2>&1
+}
+
+guard_refusal() {
+    local repo="$1" dir="$2" branch default dirty reasons=()
+    shift 2
+    dirty="$(git -C "$dir" status --porcelain -- "$@" | cut -c4- | tr '\n' ' ')"
+    if [[ -n "$dirty" ]]; then
+        reasons+=("uncommitted changes to ${dirty% }")
+    fi
+    if [[ -z "${REPO_PATH_OVERRIDES[$repo]:-}" ]]; then
+        default="$(git -C "$dir" symbolic-ref -q --short refs/remotes/origin/HEAD || true)"
+        default="${default#origin/}"
+        branch="$(git -C "$dir" symbolic-ref -q --short HEAD || echo "a detached HEAD")"
+        if [[ -n "$default" && "$branch" != "$default" ]]; then
+            reasons+=("on $branch, not the default branch $default (sync a worktree cut from $default with --repo-path)")
+        fi
+    fi
+    local reason out=""
+    for reason in ${reasons[@]+"${reasons[@]}"}; do
+        out+="${out:+; }$reason"
+    done
+    printf '%s' "$out"
+}
+
+report_other_worktrees() {
+    local self wt rel stale
+    self="$(cd "$1" && pwd -P)"
+    while IFS= read -r wt; do
+        [[ -d "$wt" ]] || continue
+        [[ "$(cd "$wt" && pwd -P)" == "$self" ]] && continue
+        stale=()
+        for rel in "${SYNC_PATHS[@]}"; do
+            if [[ -f "$wt/$rel" ]] && ! cmp -s "$(canonical_for "$rel")" "$wt/$rel"; then
+                stale+=("$rel")
+            fi
+        done
+        if [[ ${#stale[@]} -gt 0 ]]; then
+            echo "  worktree      $wt differs: ${stale[*]} (not synced)"
+            STALE_WORKTREES=$(( STALE_WORKTREES + 1 ))
+        fi
+    done < <(git -C "$1" worktree list --porcelain | sed -n 's/^worktree //p')
+}
+
 repo_dir_for() {
     printf '%s\n' "${REPO_PATH_OVERRIDES[$1]:-$REPOS_DIR/$1}"
 }
@@ -149,6 +202,9 @@ while [[ $# -gt 0 ]]; do
         --check)
             DRY_RUN=1
             CHECK=1
+            ;;
+        -f|--force)
+            FORCE=1
             ;;
         -r|--repo)
             [[ $# -ge 2 ]] || die "$1 requires a repository name"
@@ -223,6 +279,8 @@ declare -A MISSING_COUNT=()
 declare -A UPDATED_PATHS=()
 ABSENT_REPOS=()
 PRESENT_REPOS=()
+REFUSED_REPOS=()
+STALE_WORKTREES=0
 DIFFERENCES=0
 
 for repo in "${TARGET_REPOS[@]}"; do
@@ -244,6 +302,32 @@ for repo in "${TARGET_REPOS[@]}"; do
     MISSING_COUNT[$repo]=0
     UPDATED_PATHS[$repo]=""
 
+    differing=()
+    for rel_path in "${SYNC_PATHS[@]}"; do
+        canonical="$(canonical_for "$rel_path")"
+        copy="$repo_dir/$rel_path"
+        if [[ -f "$copy" ]] && ! cmp -s "$canonical" "$copy"; then
+            differing+=("$rel_path")
+        fi
+    done
+
+    refusal=""
+    if [[ ${#differing[@]} -gt 0 ]] && is_git_checkout "$repo_dir"; then
+        refusal="$(guard_refusal "$repo" "$repo_dir" "${differing[@]}")"
+    fi
+    if [[ -n "$refusal" ]]; then
+        if [[ $FORCE -eq 1 ]]; then
+            echo "  forced        $refusal"
+            refusal=""
+        elif [[ $DRY_RUN -eq 1 ]]; then
+            echo "  would refuse  $refusal"
+            REFUSED_REPOS+=("$repo")
+        else
+            echo "  refused       $refusal; nothing written (--force overrides)"
+            REFUSED_REPOS+=("$repo")
+        fi
+    fi
+
     for rel_path in "${SYNC_PATHS[@]}"; do
         canonical="$(canonical_for "$rel_path")"
         copy="$repo_dir/$rel_path"
@@ -261,21 +345,32 @@ for repo in "${TARGET_REPOS[@]}"; do
         fi
 
         DIFFERENCES=1
-        UPDATED_COUNT[$repo]=$(( UPDATED_COUNT[$repo] + 1 ))
-        UPDATED_PATHS[$repo]+="${rel_path}"$'\n'
 
         if [[ $DRY_RUN -eq 1 ]]; then
-            echo "  would update  $rel_path"
+            if [[ -n "$refusal" ]]; then
+                echo "  differs       $rel_path"
+            else
+                UPDATED_COUNT[$repo]=$(( UPDATED_COUNT[$repo] + 1 ))
+                echo "  would update  $rel_path"
+            fi
             if [[ $SHOW_DIFF -eq 1 ]]; then
                 diff -u "$copy" "$canonical" || true
             fi
+        elif [[ -n "$refusal" ]]; then
+            echo "  differs       $rel_path"
         else
             if ! cp "$canonical" "$copy"; then
                 die "failed to copy $canonical -> $copy"
             fi
+            UPDATED_COUNT[$repo]=$(( UPDATED_COUNT[$repo] + 1 ))
+            UPDATED_PATHS[$repo]+="${rel_path}"$'\n'
             echo "  updated       $rel_path"
         fi
     done
+
+    if is_git_checkout "$repo_dir"; then
+        report_other_worktrees "$repo_dir"
+    fi
     echo ""
 done
 
@@ -313,8 +408,22 @@ done
 for repo in ${ABSENT_REPOS[@]+"${ABSENT_REPOS[@]}"}; do
     echo "  $repo: absent"
 done
+for repo in ${REFUSED_REPOS[@]+"${REFUSED_REPOS[@]}"}; do
+    if [[ $DRY_RUN -eq 1 ]]; then
+        echo "  $(repo_label_for "$repo"): would refuse, nothing written"
+    else
+        echo "  $(repo_label_for "$repo"): refused, nothing written"
+    fi
+done
+if [[ $STALE_WORKTREES -gt 0 ]]; then
+    echo "  $STALE_WORKTREES other worktree(s) differ from canonical (listed above, not synced)"
+fi
 
 echo ""
+if [[ $DRY_RUN -eq 0 && ${#REFUSED_REPOS[@]} -gt 0 ]]; then
+    echo "Sync incomplete: ${#REFUSED_REPOS[@]} repo(s) refused."
+    exit 1
+fi
 if [[ $CHECK -eq 1 ]]; then
     if [[ $DIFFERENCES -eq 1 ]]; then
         echo "Check failed: copies differ from canonical."

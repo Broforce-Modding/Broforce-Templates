@@ -2,6 +2,7 @@
 import http.client
 import json
 import os
+import shutil
 import time
 import zipfile
 
@@ -9,6 +10,7 @@ import pytest
 import typer
 
 from broforce_tools import thunderstore
+from broforce_tools.assembly import assembly_references
 from broforce_tools.config import get_cache_file
 from broforce_tools.project import Project
 from broforce_tools.thunderstore import (
@@ -24,19 +26,20 @@ from broforce_tools.thunderstore import (
     do_package,
     fetch_thunderstore_version,
     find_changelog,
-    find_dll_in_modcontent,
     get_dependencies,
     get_dependency_versions,
     get_latest_version_entries,
     get_unreleased_entries,
     get_version_from_changelog,
-    get_version_from_info_json,
     has_unreleased_version,
     parse_version,
     sanitize_package_name,
-    sync_version_file,
+    read_json_file,
+    read_text_file,
+    PackageInputError,
     validate_package_name,
 )
+from conftest import png_bytes
 
 
 class TestValidatePackageName:
@@ -215,56 +218,30 @@ class TestDetectDependenciesFromCsproj:
         assert "UMM" in deps[0]
 
 
-class TestFindDllInModcontent:
-    def test_finds_dll(self, tmp_mod_project):
-        modcontent = str(tmp_mod_project / "_ModContent")
-        assert find_dll_in_modcontent(modcontent) is not None
-        assert find_dll_in_modcontent(modcontent).endswith(".dll")
+class TestReadHelpers:
+    def test_json_with_bom(self, tmp_path):
+        path = tmp_path / "Info.json"
+        path.write_bytes(b"\xef\xbb\xbf" + json.dumps({"Version": "1.2.3"}).encode())
+        assert read_json_file(str(path)) == {"Version": "1.2.3"}
 
-    def test_empty_dir(self, tmp_path):
-        empty = tmp_path / "empty"
-        empty.mkdir()
-        assert find_dll_in_modcontent(str(empty)) is None
+    def test_non_utf8_text_names_the_file(self, tmp_path):
+        path = tmp_path / "Changelog.md"
+        path.write_bytes(b"## v1.0.0\n- Caf\xe9\n")
+        with pytest.raises(PackageInputError) as excinfo:
+            read_text_file(str(path))
+        assert str(path) in str(excinfo.value)
 
-    def test_missing_dir(self):
-        assert find_dll_in_modcontent("/nonexistent") is None
+    def test_malformed_json_names_the_file(self, tmp_path):
+        path = tmp_path / "manifest.json"
+        path.write_text("{ bad")
+        with pytest.raises(PackageInputError) as excinfo:
+            read_json_file(str(path))
+        assert str(path) in str(excinfo.value)
 
-
-class TestSyncVersionFile:
-    def test_updates_info_json(self, tmp_mod_project):
-        modcontent = str(tmp_mod_project / "_ModContent")
-        updated, path = sync_version_file(modcontent, "mod", "2.0.0")
-        assert updated
-        with open(path, encoding="utf-8") as f:
-            data = json.load(f)
-        assert data["Version"] == "2.0.0"
-
-    def test_already_correct(self, tmp_mod_project):
-        modcontent = str(tmp_mod_project / "_ModContent")
-        updated, path = sync_version_file(modcontent, "mod", "1.0.0")
-        assert not updated
-        assert path is not None
-
-    def test_updates_mod_json(self, tmp_bro_project):
-        modcontent = str(tmp_bro_project / "_ModContent")
-        updated, path = sync_version_file(modcontent, "bro", "2.0.0")
-        assert updated
-
-    def test_missing_dir(self):
-        updated, path = sync_version_file("/nonexistent", "mod", "1.0.0")
-        assert not updated
-        assert path is None
-
-    def test_wardrobe_no_version_file(self, tmp_path):
-        """Wardrobe type has no version_file_label, so sync should return (False, None)."""
-        updated, path = sync_version_file(str(tmp_path), "wardrobe", "1.0.0")
-        assert not updated
-        assert path is None
-
-    def test_unknown_type(self, tmp_path):
-        updated, path = sync_version_file(str(tmp_path), "unknown", "1.0.0")
-        assert not updated
-        assert path is None
+    def test_changelog_with_bom(self, tmp_path):
+        path = tmp_path / "Changelog.md"
+        path.write_bytes(b"\xef\xbb\xbf## v1.2.0 (unreleased)\n- x\n")
+        assert get_latest_version_entries(str(path)) == ("1.2.0", True, ["- x"])
 
 
 class TestGetVersionFromChangelog:
@@ -289,22 +266,6 @@ class TestGetUnreleasedEntries:
         version, entries = get_unreleased_entries(path)
         assert version is None
         assert entries == []
-
-
-class TestGetVersionFromInfoJson:
-    def test_mod_version(self, tmp_mod_project):
-        modcontent = str(tmp_mod_project / "_ModContent")
-        assert get_version_from_info_json(modcontent, "mod") == "1.0.0"
-
-    def test_bro_version(self, tmp_bro_project):
-        modcontent = str(tmp_bro_project / "_ModContent")
-        assert get_version_from_info_json(modcontent, "bro") == "1.0.0"
-
-    def test_missing_dir(self):
-        assert get_version_from_info_json("/nonexistent", "mod") is None
-
-    def test_wardrobe_no_version(self, tmp_path):
-        assert get_version_from_info_json(str(tmp_path), "wardrobe") is None
 
 
 class TestGetDependencies:
@@ -609,7 +570,7 @@ def packageable_project(tmp_path, monkeypatch):
         "dependencies": [get_dependencies()["UMM"]],
     }), encoding="utf-8")
     (releases / "README.md").write_text("# MyMod", encoding="utf-8")
-    (releases / "icon.png").write_bytes(b"png")
+    (releases / "icon.png").write_bytes(png_bytes())
     changelog = releases / "Changelog.md"
     changelog.write_text("## v1.0.0 (unreleased)\n- Initial release\n", encoding="utf-8")
 
@@ -776,7 +737,7 @@ def packageable_bro(tmp_path, monkeypatch):
         "dependencies": [get_dependencies()["UMM"]],
     }), encoding="utf-8")
     (releases / "README.md").write_text("# MyBro", encoding="utf-8")
-    (releases / "icon.png").write_bytes(b"png")
+    (releases / "icon.png").write_bytes(png_bytes())
     (releases / "Changelog.md").write_text(
         "## v1.0.0 (unreleased)\n- Initial release\n", encoding="utf-8"
     )
@@ -790,25 +751,292 @@ def packageable_bro(tmp_path, monkeypatch):
     return project, mod_json
 
 
+FIXTURE_BRO_DLL = os.path.join(os.path.dirname(__file__), "..", "test-fixtures", "assemblies", "FixtureBro.dll")
+
+
+def _zip_json(zip_path, member):
+    with zipfile.ZipFile(zip_path) as z:
+        return json.loads(z.read(member).decode("utf-8-sig"))
+
+
+def _set_deps(project, deps):
+    manifest_path = os.path.join(project.get_releases_path(), "manifest.json")
+    _write_json(manifest_path, dict(_read_json(manifest_path), dependencies=deps))
+    return manifest_path
+
+
+class TestAssemblyReferences:
+    def test_reads_the_bromakerlib_version_a_real_bro_was_built_against(self):
+        refs = assembly_references(FIXTURE_BRO_DLL)
+        assert refs["BroMakerLib"] == "2.7.0.0"
+        assert refs["mscorlib"] == "2.0.0.0"
+
+    def test_unreadable_file_gives_no_references(self, tmp_path):
+        (tmp_path / "x.dll").write_bytes(b"MZ not a real assembly")
+        assert assembly_references(str(tmp_path / "x.dll")) == {}
+
+
 class TestPackageBroMakerVersion:
-    def test_outdated_bromaker_version_warns_without_rewriting(self, packageable_bro, capsys):
+    def _declare(self, mod_json, version):
+        mod_json.write_text(json.dumps(dict(_read_json(mod_json), BroMakerVersion=version)), encoding="utf-8")
+
+    def test_declared_version_older_than_latest_is_silent(self, packageable_bro, capsys):
         project, mod_json = packageable_bro
-        latest = get_dependency_versions()["BroMaker"]
-
         do_package(project, non_interactive=True)
-
-        output = capsys.readouterr().out
-        assert "BroMakerVersion" in output
-        assert "2.6.1" in output
-        assert latest in output
+        assert "BroMakerVersion" not in capsys.readouterr().out
         assert _read_json(mod_json)["BroMakerVersion"] == "2.6.1"
 
-    def test_matching_bromaker_version_is_silent(self, packageable_bro, capsys):
+    def test_declared_version_newer_than_published_is_refused(self, packageable_bro, capsys):
         project, mod_json = packageable_bro
-        data = _read_json(mod_json)
-        data["BroMakerVersion"] = get_dependency_versions()["BroMaker"]
-        mod_json.write_text(json.dumps(data), encoding="utf-8")
+        latest = get_dependency_versions()["BroMaker"]
+        self._declare(mod_json, "9.0.0")
+        manifest_path = os.path.join(project.get_releases_path(), "manifest.json")
+        manifest_before = _read_json(manifest_path)
 
+        with pytest.raises(typer.Exit) as excinfo:
+            do_package(project, non_interactive=True)
+        assert excinfo.value.exit_code == 1
+        output = capsys.readouterr().out
+        assert f"declares BroMakerVersion 9.0.0, above the latest published BroMaker {latest}" in output
+        assert _read_json(manifest_path) == manifest_before
+        assert not [f for f in os.listdir(project.get_releases_path()) if f.endswith(".zip")]
+
+    def test_dll_built_against_newer_bromakerlib_than_declared_warns(self, packageable_bro, capsys):
+        project, mod_json = packageable_bro
+        shutil.copyfile(FIXTURE_BRO_DLL, os.path.join(project.project_dir, "_ModContent", "MyBro.dll"))
         do_package(project, non_interactive=True)
+        output = capsys.readouterr().out
+        assert "built against BroMakerLib 2.7.0, but MyBro.mod.json declares BroMakerVersion 2.6.1" in output
 
-        assert "BroMakerVersion" not in capsys.readouterr().out
+    def test_manifest_bromaker_dependency_is_raised_to_the_declared_version(self, packageable_bro):
+        project, mod_json = packageable_bro
+        self._declare(mod_json, "2.7.0")
+        manifest_path = _set_deps(project, [get_dependencies()["UMM"], "BroMaker-BroMaker-2.6.0"])
+        do_package(project, non_interactive=True, update_deps=False)
+        assert "BroMaker-BroMaker-2.7.0" in _read_json(manifest_path)["dependencies"]
+
+
+class TestPackageDependencies:
+    def test_newer_manifest_dependency_is_not_downgraded(self, packageable_project, capsys):
+        project, _ = packageable_project
+        newer = "RocketLib-RocketLib-99.0.0"
+        manifest_path = _set_deps(project, [get_dependencies()["UMM"], newer])
+        do_package(project, non_interactive=True)
+        assert newer in _read_json(manifest_path)["dependencies"]
+        assert "Outdated" not in capsys.readouterr().out
+
+    def test_older_dependency_is_upgraded(self, packageable_project):
+        project, _ = packageable_project
+        manifest_path = _set_deps(project, ["UMM-UMM-0.0.1"])
+        do_package(project, non_interactive=True)
+        assert _read_json(manifest_path)["dependencies"] == [get_dependencies()["UMM"]]
+
+    def test_declined_update_is_kept_when_missing_dependencies_are_added(self, packageable_project):
+        project, _ = packageable_project
+        (open(os.path.join(project.project_dir, "MyMod.csproj"), "w")).write(
+            '<Project><ItemGroup><Reference Include="RocketLib" /></ItemGroup></Project>')
+        manifest_path = _set_deps(project, ["UMM-UMM-0.0.1"])
+        do_package(project, non_interactive=True, update_deps=False)
+        assert _read_json(manifest_path)["dependencies"] == ["UMM-UMM-0.0.1", get_dependencies()["RocketLib"]]
+
+    def test_older_listed_library_is_not_added_twice(self, packageable_project):
+        project, _ = packageable_project
+        (open(os.path.join(project.project_dir, "MyMod.csproj"), "w")).write(
+            '<Project><ItemGroup><Reference Include="RocketLib" /></ItemGroup></Project>')
+        manifest_path = _set_deps(project, [get_dependencies()["UMM"], "RocketLib-RocketLib-0.0.1"])
+        do_package(project, non_interactive=True, update_deps=False)
+        deps = _read_json(manifest_path)["dependencies"]
+        assert [d for d in deps if d.startswith("RocketLib-")] == ["RocketLib-RocketLib-0.0.1"]
+
+    def test_compiled_library_version_floors_the_dependency(self, packageable_bro, capsys):
+        project, mod_json = packageable_bro
+        shutil.copyfile(FIXTURE_BRO_DLL, os.path.join(project.project_dir, "_ModContent", "MyBro.dll"))
+        mod_json.write_text(json.dumps(dict(_read_json(mod_json), BroMakerVersion="2.7.0")), encoding="utf-8")
+        manifest_path = _set_deps(project, [get_dependencies()["UMM"], "BroMaker-BroMaker-2.5.0"])
+        do_package(project, non_interactive=True, update_deps=False)
+        assert "BroMaker-BroMaker-2.7.0" in _read_json(manifest_path)["dependencies"]
+
+    def test_unpublished_compiled_version_still_applies_the_declared_floor(self, packageable_bro, capsys):
+        project, mod_json = packageable_bro
+        cache = json.loads(get_cache_file().read_text())
+        cache["versions"]["BroMaker"] = "2.6.5"
+        get_cache_file().write_text(json.dumps(cache))
+        shutil.copyfile(FIXTURE_BRO_DLL, os.path.join(project.project_dir, "_ModContent", "MyBro.dll"))
+        mod_json.write_text(json.dumps(dict(_read_json(mod_json), BroMakerVersion="2.6.2")), encoding="utf-8")
+        manifest_path = _set_deps(project, [get_dependencies()["UMM"], "BroMaker-BroMaker-2.6.0"])
+
+        do_package(project, non_interactive=True, update_deps=False)
+
+        assert "BroMaker-BroMaker-2.6.2" in _read_json(manifest_path)["dependencies"]
+        output = capsys.readouterr().out
+        assert "the mod needs BroMaker 2.7.0, newer than the latest published 2.6.5" in output
+        assert "built against an unreleased BroMaker" in output
+
+    def test_fallback_versions_are_announced(self, packageable_project, capsys):
+        project, _ = packageable_project
+        cache = json.loads(get_cache_file().read_text())
+        cache["fallbacks"] = ["RocketLib"]
+        get_cache_file().write_text(json.dumps(cache))
+        do_package(project, non_interactive=True)
+        assert "versions for RocketLib are cached values" in capsys.readouterr().out
+
+    def test_wardrobe_gets_its_type_dependency(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("BROFORCE_CONFIG_DIR", str(tmp_path / "config"))
+        monkeypatch.setenv("BROFORCE_TEMPLATES_DIR", str(tmp_path / "templates"))
+        repo = tmp_path / "repos" / "TestRepo"
+        (repo / "Outfit").mkdir(parents=True)
+        (repo / "Outfit" / "Outfit.fa.json").write_text('{"Wearer": "Brommando"}')
+        releases = repo / "Release"
+        releases.mkdir()
+        (releases / "manifest.json").write_text(json.dumps({
+            "name": "Outfit", "author": "Tester", "version_number": "1.0.0",
+            "website_url": "", "description": "d", "dependencies": [get_dependencies()["UMM"]],
+        }))
+        (releases / "README.md").write_text("r")
+        (releases / "icon.png").write_bytes(png_bytes())
+        (releases / "Changelog.md").write_text("## v1.0.0\n- x\n")
+        project = Project(name="Outfit", repo="TestRepo", subdir="Outfit", repos_parent=str(tmp_path / "repos"))
+        do_package(project, non_interactive=True)
+        assert get_dependencies()["DresserMod"] in _read_json(releases / "manifest.json")["dependencies"]
+
+
+class TestPackageAssembly:
+    def test_third_party_dll_alone_is_not_a_build(self, packageable_project, capsys):
+        project, _ = packageable_project
+        modcontent = os.path.join(project.project_dir, "_ModContent")
+        os.remove(os.path.join(modcontent, "MyMod.dll"))
+        open(os.path.join(modcontent, "Newtonsoft.Json.dll"), "wb").close()
+        with pytest.raises(typer.Exit) as excinfo:
+            do_package(project, non_interactive=True)
+        assert excinfo.value.exit_code == 1
+        assert "MyMod.dll not found" in capsys.readouterr().out
+
+    def test_info_json_assembly_name_is_the_required_dll(self, packageable_project, capsys):
+        project, _ = packageable_project
+        info_path = os.path.join(project.project_dir, "_ModContent", "Info.json")
+        _write_json(info_path, dict(_read_json(info_path), AssemblyName="Other.dll"))
+        with pytest.raises(typer.Exit):
+            do_package(project, non_interactive=True)
+        assert "Other.dll not found" in capsys.readouterr().out
+
+    def test_newer_build_output_warns(self, packageable_project, capsys):
+        project, _ = packageable_project
+        installed = os.path.join(project.project_dir, "_ModContent", "MyMod.dll")
+        os.utime(installed, (1, 1))
+        bin_dir = os.path.join(project.project_dir, "bin", "Release")
+        os.makedirs(bin_dir)
+        with open(os.path.join(bin_dir, "MyMod.dll"), "wb") as f:
+            f.write(b"newer build")
+        do_package(project, non_interactive=True)
+        assert "older than the build output" in capsys.readouterr().out
+
+    def test_install_folder_name_from_csproj(self, packageable_project):
+        project, _ = packageable_project
+        with open(os.path.join(project.project_dir, "MyMod.csproj"), "w") as f:
+            f.write("<Project><PropertyGroup><InstallFolderName>MyFolder</InstallFolderName></PropertyGroup></Project>")
+        do_package(project, non_interactive=True)
+        zip_path = os.path.join(project.get_releases_path(), "Tester-MyMod-1.0.0.zip")
+        with zipfile.ZipFile(zip_path) as z:
+            assert "UMM/Mods/MyFolder/Info.json" in z.namelist()
+
+
+class TestPackageInputs:
+    def test_non_utf8_changelog_fails_before_touching_the_released_zip(self, packageable_project, capsys):
+        project, changelog = packageable_project
+        do_package(project, non_interactive=True, keep_unreleased=True)
+        zip_path = os.path.join(project.get_releases_path(), "Tester-MyMod-1.0.0.zip")
+        before = open(zip_path, "rb").read()
+        changelog.write_bytes(b"## v1.0.1 (unreleased)\n- Caf\xe9\n")
+
+        with pytest.raises(typer.Exit) as excinfo:
+            do_package(project, non_interactive=True, overwrite=True)
+        assert excinfo.value.exit_code == 1
+        assert "is not UTF-8" in capsys.readouterr().out
+        assert open(zip_path, "rb").read() == before
+
+    def test_bom_metadata_is_synced_and_shipped(self, packageable_project):
+        project, changelog = packageable_project
+        changelog.write_text("## v1.1.0 (unreleased)\n- x\n", encoding="utf-8")
+        info_path = os.path.join(project.project_dir, "_ModContent", "Info.json")
+        with open(info_path, "rb") as f:
+            data = f.read()
+        with open(info_path, "wb") as f:
+            f.write(b"\xef\xbb\xbf" + data)
+        do_package(project, non_interactive=True)
+        assert _read_json(info_path)["Version"] == "1.1.0"
+        zip_path = os.path.join(project.get_releases_path(), "Tester-MyMod-1.1.0.zip")
+        assert _zip_json(zip_path, "UMM/Mods/MyMod/Info.json")["Version"] == "1.1.0"
+
+    def test_malformed_manifest_is_reported_by_name(self, packageable_project, capsys):
+        project, _ = packageable_project
+        with open(os.path.join(project.get_releases_path(), "manifest.json"), "w") as f:
+            f.write("{ bad")
+        with pytest.raises(typer.Exit) as excinfo:
+            do_package(project, non_interactive=True)
+        assert excinfo.value.exit_code == 1
+        assert "manifest.json is not valid JSON" in capsys.readouterr().out
+
+    def test_missing_changelog_packages_without_one(self, packageable_project, capsys):
+        project, changelog = packageable_project
+        changelog.unlink()
+        do_package(project, non_interactive=True)
+        zip_path = os.path.join(project.get_releases_path(), "Tester-MyMod-1.0.0.zip")
+        with zipfile.ZipFile(zip_path) as z:
+            assert "CHANGELOG.md" not in z.namelist()
+            assert "manifest.json" in z.namelist()
+        assert "no Changelog.md" in capsys.readouterr().out
+
+
+class TestPackageWritesOnlyWhenGoingAhead:
+    def test_refused_overwrite_leaves_manifest_and_metadata_alone(self, packageable_project):
+        project, _ = packageable_project
+        do_package(project, non_interactive=True, keep_unreleased=True)
+        manifest_path = _set_deps(project, ["UMM-UMM-0.0.1"])
+        info_path = os.path.join(project.project_dir, "_ModContent", "Info.json")
+        manifest_before = open(manifest_path).read()
+        info_before = open(info_path).read()
+
+        with pytest.raises(typer.Exit) as excinfo:
+            do_package(project, non_interactive=True)
+        assert excinfo.value.exit_code == 1
+        assert open(manifest_path).read() == manifest_before
+        assert open(info_path).read() == info_before
+
+    def test_zip_is_built_before_old_zips_are_archived(self, packageable_project, monkeypatch):
+        project, changelog = packageable_project
+        do_package(project, non_interactive=True)
+        changelog.write_text("## v1.1.0 (unreleased)\n- x\n", encoding="utf-8")
+
+        def boom(*args, **kwargs):
+            raise RuntimeError("zip failed")
+
+        monkeypatch.setattr(zipfile, "ZipFile", boom)
+        with pytest.raises(RuntimeError):
+            do_package(project, non_interactive=True)
+        assert sorted(os.listdir(project.get_releases_path())) == [
+            "Changelog.md", "README.md", "Tester-MyMod-1.0.0.zip", "icon.png", "manifest.json",
+        ]
+
+
+class TestPackageVersionFormat:
+    @pytest.mark.parametrize("override", ["v2.5", "2.5", "1.0.0-beta", "1.2.3.4"])
+    def test_override_must_be_major_minor_patch(self, packageable_project, override, capsys):
+        project, _ = packageable_project
+        manifest_path = os.path.join(project.get_releases_path(), "manifest.json")
+        with pytest.raises(typer.Exit) as excinfo:
+            do_package(project, version_override=override, non_interactive=True)
+        assert excinfo.value.exit_code == 1
+        assert _read_json(manifest_path)["version_number"] == "1.0.0"
+
+    def test_leading_v_is_dropped(self, packageable_project):
+        project, _ = packageable_project
+        do_package(project, version_override="v2.5.0", non_interactive=True)
+        assert os.path.exists(os.path.join(project.get_releases_path(), "Tester-MyMod-2.5.0.zip"))
+
+    def test_two_part_metadata_version_is_ignored(self, packageable_project, capsys):
+        project, _ = packageable_project
+        info_path = os.path.join(project.project_dir, "_ModContent", "Info.json")
+        _write_json(info_path, dict(_read_json(info_path), Version="1.5"))
+        do_package(project, non_interactive=True)
+        assert "Info.json version '1.5' is not a numeric version" in capsys.readouterr().out
+        assert _read_json(info_path)["Version"] == "1.0.0"

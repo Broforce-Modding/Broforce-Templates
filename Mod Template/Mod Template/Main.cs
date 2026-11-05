@@ -1,86 +1,81 @@
 ﻿using System;
-using System.Collections.Generic;
-using System.Linq;
-using System.Text;
+using System.Reflection;
 using HarmonyLib;
 using UnityEngine;
 using UnityModManagerNet;
-using System.Reflection;
 
 namespace Mod_Template
 {
-    static class Main
+    internal static class Main
     {
         public static UnityModManager.ModEntry mod;
         public static bool enabled;
         public static Settings settings;
 
-        static bool Load(UnityModManager.ModEntry modEntry)
+        private static bool Load( UnityModManager.ModEntry modEntry )
         {
             modEntry.OnGUI = OnGUI;
             modEntry.OnSaveGUI = OnSaveGUI;
             modEntry.OnToggle = OnToggle;
-            settings = Settings.Load<Settings>(modEntry);
-            var harmony = new Harmony(modEntry.Info.Id);
-            var assembly = Assembly.GetExecutingAssembly();
-            harmony.PatchAll(assembly);
+            settings = Settings.Load<Settings>( modEntry );
+            Harmony harmony = new Harmony( modEntry.Info.Id );
+            Assembly assembly = Assembly.GetExecutingAssembly();
+            harmony.PatchAll( assembly );
             mod = modEntry;
 
             return true;
         }
 
-        static void OnGUI(UnityModManager.ModEntry modEntry)
+        private static void OnGUI( UnityModManager.ModEntry modEntry )
         {
-            if (GUILayout.Button("Button 1", GUILayout.Width(100)))
+            if ( GUILayout.Button( "Button 1", GUILayout.Width( 100 ) ) )
             {
-                Main.Log("Button 1 Pressed");
+                Log( "Button 1 Pressed" );
                 settings.count++;
             }
 
-            GUILayout.Label("Button 1 Pressed: " + settings.count + " times");
+            GUILayout.Label( "Button 1 Pressed: " + settings.count + " times" );
         }
 
-        static void OnSaveGUI(UnityModManager.ModEntry modEntry)
+        private static void OnSaveGUI( UnityModManager.ModEntry modEntry )
         {
-            settings.Save(modEntry);
+            settings.Save( modEntry );
         }
 
-        static bool OnToggle(UnityModManager.ModEntry modEntry, bool value)
+        private static bool OnToggle( UnityModManager.ModEntry modEntry, bool value )
         {
             enabled = value;
             return true;
         }
 
-        public static void Log(String str)
+        public static void Log( String str )
         {
-            mod.Logger.Log(str);
+            mod.Logger.Log( str );
         }
-
     }
 
     public class Settings : UnityModManager.ModSettings
     {
         public int count = 0;
 
-        public override void Save(UnityModManager.ModEntry modEntry)
+        public override void Save( UnityModManager.ModEntry modEntry )
         {
-            Save(this, modEntry);
+            Save( this, modEntry );
         }
-
     }
 
-    [HarmonyPatch(typeof(Player), "GetInput")]
-    static class Player_GetInput_Patch
+    [HarmonyPatch( typeof( Player ), "GetInput" )]
+    internal static class Player_GetInput_Patch
     {
-        public static void Prefix(Player __instance, ref bool buttonGesture)
+        public static void Prefix( Player __instance, ref bool buttonGesture )
         {
-            if (!Main.enabled)
+            if ( !Main.enabled )
             {
                 return;
             }
-            if (buttonGesture)
+            if ( buttonGesture )
             {
-                Main.Log("Player taunted");
+                Main.Log( "Player taunted" );
             }
         }
     }

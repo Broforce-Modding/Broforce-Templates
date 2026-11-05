@@ -43,9 +43,9 @@ Mods are released as Thunderstore packages and installed through r2modman. Unity
 
 Unity Mod Manager is at the bottom. RocketLib builds on top of it, BroMakerLib builds on RocketLib, and the mods build on those.
 
-Broforce-Templates supplies the build system (`BroforceModBuild.targets` and `Makefile.common`) to BroforceMods, Bro-Maker, RocketLib, Mods-Broforce, VojkanBroforceMods. CustomBros has `BroforceModBuild.targets` and no `Makefile.common`, so there's no `make` wrapper there.
+Broforce-Templates supplies the build system (`BroforceModBuild.targets` and `Makefile.common`) to BroforceMods, Bro-Maker, RocketLib, Rogueforce, Mods-Broforce, VojkanBroforceMods. CustomBros has `BroforceModBuild.targets` and no `Makefile.common`, so there's no `make` wrapper there.
 
-`sync-targets.sh` copies the build files out to the consumer repos in its list, and it only writes files a consumer already has. It takes `--dry-run`, `--check`, `--repo` to scope it to one repo, and `--repo-path NAME=PATH` for a consumer at another checkout.
+`sync-targets.sh` copies the build files out to the consumer repos in its list, and it only writes files a consumer already has. It takes `--dry-run`, `--check`, `--repo` to scope it to one repo, and `--repo-path NAME=PATH` for a consumer at another checkout. It refuses a checkout with uncommitted edits to a synced file, or a shared checkout off its default branch, unless given `--force`.
 
 ## Reference
 
