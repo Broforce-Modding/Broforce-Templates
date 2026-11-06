@@ -51,9 +51,6 @@ Copy `Scripts/LocalBroforcePath.example.props` to your repo's root directory as 
     <!-- <UseHardLinksForInstall>false</UseHardLinksForInstall> (Windows only) -->
     <!-- <VerboseBuildOutput>false</VerboseBuildOutput> -->
 
-    <!-- Game processes whose working directory is under it are not closed by the build -->
-    <!-- <BroforceInstancesRoot>/path/to/instances</BroforceInstancesRoot> -->
-
   </PropertyGroup>
 </Project>
 ```
@@ -62,6 +59,9 @@ Copy `Scripts/LocalBroforcePath.example.props` to your repo's root directory as 
 Create this file in your repos parent directory with the same structure.
 
 See `Scripts/LocalBroforcePath.example.props` and `Scripts/BroforceGlobal.example.props` for templates.
+
+### Extending the build on one machine
+You can add two more files next to `BroforceGlobal.props`, and every repo below that folder picks them up. `BroforceGlobal.targets` is imported at the very end of `BroforceModBuild.targets`, so it can override properties and redefine targets. `BroforceGlobal.mk` is included by `Makefile.common` once it has worked out its flags, so it can add to those and define extra make targets.
 
 ## broforce-tools
 

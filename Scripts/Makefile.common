@@ -31,12 +31,9 @@
 # Command-line variables:
 #   MSBUILD=<path>    - MSBuild binary to use, or a command with arguments: MSBUILD="dotnet msbuild -restore"
 #   LAUNCH=yes        - Close the running game and launch it after the install (never under a Claude Code session)
-#   LAUNCH=no         - Don't kill, launch or restart the user's game, or relaunch this session's game instance
+#   LAUNCH=no         - Don't kill or launch the game
 #                       Without LAUNCH, CloseBroforceOnBuild and LaunchBroforceOnBuild from the props decide
 #   INSTALL=no        - Build without installing, killing or launching the game
-#   INSTALL=default   - Install into the Default profile instead of this session's stage
-#   ALLOW_STAGE_REFS=1 - Let INSTALL=default proceed when the mod was compiled against a RocketLib or
-#                      BroMakerLib from this session's stage
 #   LAUNCH_ARGS="..." - Extra args forwarded to the launch command
 #   PROJECT=<name>    - Scope the cleanup targets to one discovered or listed project
 #   ALL=1             - Let an unscoped `make cleanup` touch every discovered or listed project
@@ -47,8 +44,6 @@ _comma := ,
 
 _one_of = $(if $(and $(strip $($(1))),$(or $(word 2,$($(1))),$(filter-out $(2),$($(1))))),$(error Error: $(1) must be one of: $(2)))
 $(call _one_of,LAUNCH,yes no)
-$(call _one_of,INSTALL,no default)
-$(call _one_of,ALLOW_STAGE_REFS,1)
 $(call _one_of,ALL,1)
 $(call _one_of,AUTO_DISCOVER,1)
 $(call _one_of,CUSTOM_BUILD,1)
@@ -60,9 +55,6 @@ IS_WSL := $(shell grep -qi microsoft /proc/version 2>/dev/null && echo 1)
 ifdef IS_WSL
     # WSL: Use Windows MSBuild via /mnt/c path (override if your VS installation differs)
     MSBUILD ?= /mnt/c/Program Files/Microsoft Visual Studio/2022/Community/MSBuild/Current/Bin/MSBuild.exe
-    # A Windows MSBuild sees only the variables WSLENV names
-    _WSLENV_NAMES := $(foreach e,$(subst :, ,$(WSLENV)),$(firstword $(subst /, ,$(e))))
-    export WSLENV := $(subst $(_space),:,$(strip $(subst :, ,$(WSLENV)) $(foreach v,CLAUDECODE CLAUDE_SESSION_ID,$(if $(filter $(v),$(_WSLENV_NAMES)),,$(v)/w))))
 else
     # Native Linux/macOS/Windows: Use msbuild from PATH. On Windows the recipes need a POSIX shell (Git Bash, MSYS2)
     MSBUILD ?= msbuild
@@ -76,8 +68,7 @@ MSBUILD_FLAGS := -p:Configuration=Release -verbosity:minimal -nologo
 # $(call _MSB,<msbuild arguments>) - one msbuild run; a failure ends the recipe
 _MSB = $(_MSBUILD_CMD) $(1) || exit $$?
 
-# Session stage used by unisolate
-_STAGE_DIR = $(HOME)/.local/share/broforce-stages/$(CLAUDE_SESSION_ID)
+_BUILTIN_TARGETS := build build-no-launch clean rebuild cleanup cleanup-changed help
 
 ifdef CLAUDECODE
     _LAUNCH_MODE := off
@@ -88,32 +79,17 @@ else ifeq ($(LAUNCH),no)
 else
     _LAUNCH_MODE := props
 endif
-ifeq ($(LAUNCH),no)
-    RELAUNCH_FLAGS := -p:RelaunchInstanceOnBuild=false -p:RestartUserGameOnPromotion=false
-endif
-ifndef IS_WSL
-ifneq ($(OS),Windows_NT)
-ifneq ($(and $(strip $(CLAUDECODE)),$(strip $(CLAUDE_SESSION_ID))),)
-    _DO_RELAUNCH := $(if $(RELAUNCH_FLAGS),,1)
-endif
-endif
-endif
 
 _launch_prop = $(if $(filter props,$(_LAUNCH_MODE)),,-p:$(1)=$(if $(filter on,$(_LAUNCH_MODE)),true,false))
-LAUNCH_FLAGS := $(call _launch_prop,CloseBroforceOnBuild) $(call _launch_prop,LaunchBroforceOnBuild) $(RELAUNCH_FLAGS)
+LAUNCH_FLAGS := $(call _launch_prop,CloseBroforceOnBuild) $(call _launch_prop,LaunchBroforceOnBuild)
 
-# INSTALL variable controls where (or whether) the built DLL is installed
-# Usage: make build INSTALL=no / make build INSTALL=default
+# INSTALL variable controls whether the built DLL is installed
+# Usage: make build INSTALL=no
+_INSTALL_VALUES := no
 ifeq ($(INSTALL),no)
     INSTALL_FLAGS := -p:SkipInstall=true
-else ifeq ($(INSTALL),default)
-    INSTALL_FLAGS := -p:InstallTo=default
 else
     INSTALL_FLAGS :=
-endif
-
-ifeq ($(ALLOW_STAGE_REFS),1)
-    INSTALL_FLAGS += -p:AllowStageRefs=true
 endif
 
 # MSBuild splits a -p: value at ; and , and unescapes %XX and @(...), so those are %-escaped
@@ -125,13 +101,18 @@ else
 endif
 
 _BUILD_ONLY_FLAGS := $(call _launch_prop,CloseBroforceOnBuild) -p:LaunchBroforceOnBuild=false
-_BUILD_ONLY_FLAGS += -p:DeferInstanceRelaunch=true $(RELAUNCH_FLAGS)
 
-_NO_LAUNCH_FLAGS := -p:CloseBroforceOnBuild=false -p:LaunchBroforceOnBuild=false -p:RelaunchInstanceOnBuild=false -p:RestartUserGameOnPromotion=false
+_NO_LAUNCH_FLAGS := -p:CloseBroforceOnBuild=false -p:LaunchBroforceOnBuild=false
 
 _POST_FLAGS := -t:LaunchOnly $(MSBUILD_FLAGS) -p:CloseBroforceOnBuild=false $(call _launch_prop,LaunchBroforceOnBuild)
-_POST_FLAGS += $(INSTALL_FLAGS) $(RELAUNCH_FLAGS) $(LAUNCH_ARGS_FLAGS) $(if $(filter props,$(_LAUNCH_MODE)),-nowarn:BRO0004)
-_DO_POST_BUILD := $(if $(filter no,$(INSTALL)),,$(if $(filter-out off,$(_LAUNCH_MODE))$(_DO_RELAUNCH),1))
+_POST_FLAGS += $(INSTALL_FLAGS) $(LAUNCH_ARGS_FLAGS) $(if $(filter props,$(_LAUNCH_MODE)),-nowarn:BRO0004)
+
+# A machine can extend the flags above in a BroforceGlobal.mk beside BroforceGlobal.props
+-include $(firstword $(wildcard ../BroforceGlobal.mk ../../BroforceGlobal.mk ../../../BroforceGlobal.mk))
+
+$(call _one_of,INSTALL,$(_INSTALL_VALUES))
+
+_DO_POST_BUILD := $(if $(filter no,$(INSTALL)),,$(if $(filter-out off,$(_LAUNCH_MODE))$(_FORCE_POST_BUILD),1))
 
 .NOTPARALLEL:
 
@@ -218,7 +199,7 @@ _PROJ_PAIRS := $(filter-out ?%,$(_PROJ_PAIRS))
 endif
 
 DISCOVER_TARGETS := $(foreach p,$(_PROJ_PAIRS),$(firstword $(subst =, ,$(p))))
-_CLASHING_TARGET := $(firstword $(filter build build-no-launch clean rebuild cleanup cleanup-changed unisolate help,$(DISCOVER_TARGETS)))
+_CLASHING_TARGET := $(firstword $(filter $(_BUILTIN_TARGETS),$(DISCOVER_TARGETS)))
 $(if $(_CLASHING_TARGET),$(error Error: project target '$(_CLASHING_TARGET)' is also a built-in target; rename it (in PROJECTS, or the project) or add it to EXCLUDE))
 
 # $(call _csproj_for,<target>) - decoded .csproj path for one discovered target
@@ -429,17 +410,6 @@ cleanup-changed:
 	  $(_JB_CLEAN); \
 	done
 
-.PHONY: unisolate
-unisolate:
-	@test -n "$(CLAUDE_SESSION_ID)" || { echo "Error: unisolate needs CLAUDE_SESSION_ID; there is no session to unisolate." >&2; exit 1; }
-	@if [ ! -d "$(_STAGE_DIR)" ]; then \
-	  echo "No stage at $(_STAGE_DIR); nothing to remove."; \
-	 else \
-	  find "$(_STAGE_DIR)" -mindepth 1 -maxdepth 3 | sort; \
-	  rm -rf "$(_STAGE_DIR)"; \
-	  echo "Removed $(_STAGE_DIR); the next build in this session recreates it."; \
-	 fi
-
 .PHONY: help
 help:
 	@echo "$(PROJECT_NAME) Build System"
@@ -451,30 +421,31 @@ help:
 	@echo "  make rebuild            Clean, then build all projects"
 	@echo "  make cleanup            Run ReSharper code cleanup on all code$(if $(_PROJECT_TABLE), (needs PROJECT=<name> or ALL=1))"
 	@echo "  make cleanup-changed    Run ReSharper code cleanup on git-changed files"
-	@echo "  make unisolate          Delete this session's stage; the next build recreates it"
 ifdef EXTRA_HELP
 	@echo ""
 	@$(EXTRA_HELP)
 endif
 	@echo ""
 	@echo "Options:"
-	@echo "  LAUNCH=no               Don't kill or launch game, relaunch this session's game instance, or restart the game after INSTALL=default"
+	@echo "  LAUNCH=no               Don't kill or launch game"
 	@echo "  LAUNCH=yes              Close the running game and launch it after the install (never under a Claude Code session)"
 	@echo "                          Without LAUNCH, CloseBroforceOnBuild and LaunchBroforceOnBuild from the props decide"
 	@echo "  INSTALL=no              Build without installing, killing or launching game"
-	@echo "  INSTALL=default         Install into the Default profile instead of this session's stage; under a Claude Code session, then restart the user's game visibly once at the end unless LAUNCH=no"
-	@echo "  ALLOW_STAGE_REFS=1      Let INSTALL=default proceed when the mod was compiled against a RocketLib or BroMakerLib from this session's stage"
 	@echo "  LAUNCH_ARGS=\"...\"       Forward extra args to the launch command"
 	@echo "  PROJECT=<name>          Scope cleanup to one project (AUTO_DISCOVER or PROJECTS)"
 	@echo "  ALL=1                   Let an unscoped make cleanup touch every project (AUTO_DISCOVER or PROJECTS)"
 	@echo "  EXCLUDE=<name>          Skip a project (AUTO_DISCOVER); adds to the repo's list when the repo sets it with override EXCLUDE +="
 	@echo "  MSBUILD=<path>          MSBuild to use; a command with arguments works too: MSBUILD=\"dotnet msbuild -restore\""
+ifdef LOCAL_HELP
+	@echo ""
+	@$(LOCAL_HELP)
+endif
 	@echo ""
 	@echo "Examples:"
-	@echo "  make build                  Build everything, then launch the game if the props say so (under a Claude Code session, relaunch its running instance) unless LAUNCH=no"
-	$(if $(_PROJECT_TABLE),@echo "  make <a> <b>                Build several projects$(_comma) then launch or relaunch once$(_comma) as make build does")
+	@echo "  make build                  Build everything, then launch the game if the props say so unless LAUNCH=no"
+	$(if $(_PROJECT_TABLE),@echo "  make <a> <b>                Build several projects$(_comma) then launch once$(_comma) as make build does")
 	@echo "  make build LAUNCH=no        Build without disrupting running game"
-	@echo "  make build LAUNCH=yes       Build and relaunch the game (never under a Claude Code session)"
+	@echo "  make build LAUNCH=yes       Build, close the game and launch it again (never under a Claude Code session)"
 	@echo "  make build INSTALL=no       Build without installing, killing or launching game"
 
 # Build targets - can be overridden by setting CUSTOM_BUILD=1 before including

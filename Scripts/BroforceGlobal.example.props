@@ -14,6 +14,8 @@
     Import chain: each repo's BroforceModBuild.targets imports this file from the repos
     parent directory first, then that repo's LocalBroforcePath.props. Settings in a repo's
     LocalBroforcePath.props override the ones here.
+
+    A machine can also add BroforceGlobal.targets and BroforceGlobal.mk beside this file.
   -->
 
   <PropertyGroup>
@@ -38,9 +40,6 @@
 
     <!-- Show detailed build messages (default: false) -->
     <VerboseBuildOutput>false</VerboseBuildOutput>
-
-    <!-- Game processes whose working directory is under it are not closed by the build -->
-    <!-- <BroforceInstancesRoot>/path/to/instances</BroforceInstancesRoot> -->
 
     <!-- Library path for DLL references (uncomment to override - default points to BroforceMods/libs) -->
     <!-- <LibPath>$(MSBuildThisFileDirectory)BroforceMods/libs</LibPath> -->

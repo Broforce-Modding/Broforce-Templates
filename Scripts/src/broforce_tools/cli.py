@@ -267,7 +267,7 @@ def select_projects_interactive(
 _PROJECT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._-]*$")
 
 _MAKEFILE_COMMON_TARGETS = frozenset({
-    'build', 'build-no-launch', 'clean', 'rebuild', 'cleanup', 'cleanup-changed', 'unisolate', 'help',
+    'build', 'build-no-launch', 'clean', 'rebuild', 'cleanup', 'cleanup-changed', 'help',
 })
 
 SHARED_BUILD_FILES = (
