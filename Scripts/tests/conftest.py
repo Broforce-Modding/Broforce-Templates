@@ -30,6 +30,10 @@ def png_bytes(width: int = 256, height: int = 256) -> bytes:
     return b"\x89PNG\r\n\x1a\n" + struct.pack(">I", 13) + b"IHDR" + ihdr + b"\x00\x00\x00\x00"
 
 
+def _refuse_network(*args, **kwargs):
+    raise OSError("tests never reach the network")
+
+
 @pytest.fixture(autouse=True)
 def isolated_cache(tmp_path, monkeypatch):
     """Keep every test off the network and out of the real dependency cache.
@@ -40,6 +44,7 @@ def isolated_cache(tmp_path, monkeypatch):
     cache_dir = tmp_path / "cache"
     monkeypatch.setenv("BROFORCE_CACHE_DIR", str(cache_dir))
     monkeypatch.setattr(thunderstore, "fetch_thunderstore_version", lambda ns, pkg: None)
+    monkeypatch.setattr("urllib.request.urlopen", _refuse_network)
 
     cache_dir.mkdir(parents=True, exist_ok=True)
     (cache_dir / "dependency_cache.json").write_text(json.dumps({

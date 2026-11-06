@@ -398,7 +398,7 @@ class TestCreateNameRules:
         assert result.exit_code == 1
         assert "already has the make target 'my-cool-mod'" in result.output
 
-    @pytest.mark.parametrize("name", ["Build", "clean", "Cleanup-Changed", "help"])
+    @pytest.mark.parametrize("name", ["Build", "clean", "Cleanup-Changed", "help", "Compat-Check", "compat check"])
     def test_rejects_makefile_common_target_names(self, create_env, name):
         result = _create("-t", "mod", "-n", name)
         assert result.exit_code == 1

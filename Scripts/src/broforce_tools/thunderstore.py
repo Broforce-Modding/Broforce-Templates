@@ -2,6 +2,7 @@
 import filecmp
 import fnmatch
 import http.client
+import io
 import json
 import os
 import re
@@ -37,6 +38,16 @@ CACHE_DURATION = 24 * 60 * 60
 FETCH_RETRY_INTERVAL = 10 * 60
 
 CACHE_SCHEMA = 2
+
+COMMUNITY_LISTING_URL = "https://thunderstore.io/c/broforce/api/v1/package/"
+
+COMMUNITY_LISTING_FILE = "community_listing.json"
+
+CORPUS_DIR = "corpus"
+
+LISTING_TIMEOUT = 30
+
+DOWNLOAD_TIMEOUT = 120
 
 
 class PackageInputError(Exception):
@@ -87,17 +98,176 @@ def fail_dependency_versions(exc: DependencyVersionsUnavailable) -> None:
     raise typer.Exit(1)
 
 
+class CommunityListingUnavailable(Exception):
+    """Raised when the community's package list cannot be fetched and no cached copy exists."""
+
+
+class PackageDownloadFailed(Exception):
+    """Raised when a package cannot be downloaded or extracted."""
+
+
+def _get(url: str, timeout: float = LISTING_TIMEOUT) -> bytes:
+    req = urllib.request.Request(url, headers={'User-Agent': f'broforce-tools/{__version__}'})
+    with urllib.request.urlopen(req, timeout=timeout) as response:
+        return response.read()
+
+
 def fetch_thunderstore_version(namespace: str, package_name: str) -> Optional[str]:
     """Fetch latest version from Thunderstore API."""
     url = f"https://thunderstore.io/api/experimental/package/{namespace}/{package_name}/"
 
     try:
-        req = urllib.request.Request(url, headers={'User-Agent': f'broforce-tools/{__version__}'})
-        with urllib.request.urlopen(req, timeout=5) as response:
-            data = json.loads(response.read().decode('utf-8'))
-            return data.get('latest', {}).get('version_number', None)
+        data = json.loads(_get(url, timeout=5).decode('utf-8'))
+        return data.get('latest', {}).get('version_number', None)
     except (OSError, http.client.HTTPException, json.JSONDecodeError, ValueError):
         return None
+
+
+def fetch_community_listing() -> list[dict]:
+    """Fetch every package of the Broforce community, deprecated ones included."""
+    try:
+        listing = json.loads(_get(COMMUNITY_LISTING_URL).decode('utf-8'))
+    except (OSError, http.client.HTTPException, ValueError) as e:
+        raise CommunityListingUnavailable(f"Could not fetch the Thunderstore package list: {e}") from e
+    if not isinstance(listing, list):
+        raise CommunityListingUnavailable("The Thunderstore package list is not a list")
+    return listing
+
+
+def _read_cached_listing(path: str) -> Optional[list[dict]]:
+    try:
+        with open(path, 'r', encoding='utf-8') as f:
+            listing = json.load(f)
+    except (OSError, ValueError):
+        return None
+    return listing if isinstance(listing, list) else None
+
+
+def _write_cached_listing(path: str, listing: list[dict]) -> None:
+    ensure_dir(get_cache_dir())
+    fd, partial = tempfile.mkstemp(dir=os.path.dirname(path), prefix=f".{COMMUNITY_LISTING_FILE}.", suffix=".partial")
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            json.dump(listing, f)
+        os.replace(partial, path)
+    finally:
+        if os.path.exists(partial):
+            os.remove(partial)
+
+
+def load_community_listing() -> tuple[list[dict], Optional[float]]:
+    """The community's package list and, when it came from the offline cache, that copy's age in seconds."""
+    path = str(get_cache_dir() / COMMUNITY_LISTING_FILE)
+    try:
+        listing = fetch_community_listing()
+    except CommunityListingUnavailable:
+        cached = _read_cached_listing(path)
+        if cached is None:
+            raise
+        return cached, time.time() - os.path.getmtime(path)
+
+    try:
+        _write_cached_listing(path, listing)
+    except OSError:
+        pass
+    return listing, None
+
+
+def latest_version(package: dict) -> Optional[dict]:
+    """The package's newest active version entry, or None when none is active."""
+    active = [v for v in package.get('versions') or [] if v.get('is_active')]
+    if not active:
+        return None
+    return max(active, key=lambda v: parse_version(v.get('version_number')) or ())
+
+
+def _extract_package(data: bytes, dest: str) -> None:
+    root = os.path.abspath(dest)
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        for entry in archive.infolist():
+            # Zips built on Windows can carry backslashes, which zipfile leaves in names on Linux
+            name = entry.filename.replace('\\', '/')
+            target = os.path.normpath(os.path.join(root, name))
+            if target != root and not target.startswith(root + os.sep):
+                raise ValueError(f"entry '{entry.filename}' escapes the package folder")
+            if name.endswith('/'):
+                os.makedirs(target, exist_ok=True)
+                continue
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            with archive.open(entry) as source, open(target, 'wb') as out:
+                shutil.copyfileobj(source, out)
+
+
+def download_package(download_url: str, dest: str) -> None:
+    """Download and unpack a package into dest, a no-op when dest exists."""
+    if os.path.exists(dest):
+        return
+    parent, name = os.path.split(os.path.abspath(dest))
+    os.makedirs(parent, exist_ok=True)
+    partial = tempfile.mkdtemp(dir=parent, prefix=f"{name}.", suffix=".partial")
+    try:
+        _extract_package(_get(download_url, timeout=DOWNLOAD_TIMEOUT), partial)
+        try:
+            os.rename(partial, dest)
+        except OSError:
+            if not os.path.isdir(dest):
+                raise
+    except Exception as e:
+        raise PackageDownloadFailed(f"{download_url}: {str(e) or type(e).__name__}") from e
+    finally:
+        shutil.rmtree(partial, ignore_errors=True)
+
+
+def get_corpus_dir() -> str:
+    return str(get_cache_dir() / CORPUS_DIR)
+
+
+def _corpus_selection(listing: list[dict]) -> dict[str, dict]:
+    umm = '-'.join(THUNDERSTORE_PACKAGES['UMM'])
+    selected = {}
+    for package in listing:
+        version = latest_version(package)
+        if version and (version.get('dependencies') or package.get('full_name') == umm):
+            selected[package['full_name']] = version
+    return selected
+
+
+def _prune_corpus(corpus: str, selected: dict[str, dict]) -> None:
+    if not os.path.isdir(corpus):
+        return
+    for package in os.listdir(corpus):
+        package_dir = os.path.join(corpus, package)
+        if package not in selected:
+            shutil.rmtree(package_dir, ignore_errors=True)
+            continue
+        for version in os.listdir(package_dir):
+            if parse_version(version) and version != selected[package]['version_number']:
+                shutil.rmtree(os.path.join(package_dir, version), ignore_errors=True)
+
+
+def download_corpus(listing: list[dict]) -> dict[str, str]:
+    """Bring the corpus cache to the latest version of every package that declares a dependency, plus UMM.
+
+    Returns the packages that failed to download, each with its failure.
+    """
+    corpus = get_corpus_dir()
+    selected = _corpus_selection(listing)
+    _prune_corpus(corpus, selected)
+    failures = {}
+    for name, version in selected.items():
+        try:
+            download_package(version['download_url'], os.path.join(corpus, name, version['version_number']))
+        except PackageDownloadFailed as e:
+            failures[name] = str(e)
+    return failures
+
+
+def format_age(seconds: float) -> str:
+    if seconds < 60:
+        return f"{int(seconds)}s"
+    if seconds < 3600:
+        return f"{int(seconds / 60)}m"
+    return f"{seconds / 3600:.1f}h"
 
 
 def _read_dependency_cache() -> Optional[dict]:
@@ -710,7 +880,16 @@ def _csproj_property(project_path: str, name: str) -> Optional[str]:
     return None
 
 
-def _expected_assemblies(project: Project, version_data: Optional[dict]) -> list[str]:
+def read_version_metadata(metadata_dir: str, project_type: Optional[str]) -> tuple[Optional[str], Optional[dict]]:
+    """The project's Info.json or *.mod.json path and contents; (None, None) for a type or folder without one."""
+    type_info = PROJECT_TYPES.get(project_type, {})
+    if not type_info.get("version_file_label"):
+        return None, None
+    version_file = _find_metadata_file(metadata_dir, type_info["metadata_patterns"])
+    return version_file, read_json_file(version_file) if version_file else None
+
+
+def expected_assemblies(project: Project, version_data: Optional[dict]) -> list[str]:
     data = version_data or {}
     if isinstance(data.get('AssemblyName'), str) and data['AssemblyName']:
         return [data['AssemblyName']]
@@ -720,7 +899,7 @@ def _expected_assemblies(project: Project, version_data: Optional[dict]) -> list
     return [f"{assembly or project.name}.dll"]
 
 
-def _stale_assembly_warnings(project_dir: str, dll_path: str) -> list[str]:
+def stale_assembly_warnings(project_dir: str, dll_path: str) -> list[str]:
     dll_name = os.path.basename(dll_path)
     dll_mtime = os.path.getmtime(dll_path)
     newer_build = None
@@ -737,8 +916,7 @@ def _stale_assembly_warnings(project_dir: str, dll_path: str) -> list[str]:
                 newest_source = max(newest_source, os.path.getmtime(path))
     warnings = []
     if newer_build:
-        warnings.append(f"{dll_name} in the metadata folder is older than the build output {newer_build} "
-                        f"(a build with INSTALL=no or SkipInstall=true does not refresh it)")
+        warnings.append(f"{dll_name} in the metadata folder is older than the build output {newer_build}")
     if newest_source > dll_mtime:
         warnings.append(f"source files changed after {dll_name} was built")
     return warnings
@@ -988,16 +1166,11 @@ def _do_package(
 
     manifest_data = read_json_file(manifest_path)
     changelog_content = read_text_file(changelog_path) if changelog_path else None
-    version_file = None
-    version_data = None
-    if type_info.get("version_file_label"):
-        version_file = _find_metadata_file(metadata_dir, type_info["metadata_patterns"])
-        if version_file:
-            version_data = read_json_file(version_file)
+    version_file, version_data = read_version_metadata(metadata_dir, project_type)
 
     compiled_refs: dict[str, str] = {}
     if type_info.get("has_code", True):
-        expected = _expected_assemblies(project, version_data)
+        expected = expected_assemblies(project, version_data)
         missing_dlls = [n for n in expected if not os.path.isfile(os.path.join(metadata_dir, n))]
         if missing_dlls:
             print(f"{Colors.FAIL}Error: {', '.join(missing_dlls)} not found in {metadata_dir}{Colors.ENDC}")
@@ -1005,7 +1178,7 @@ def _do_package(
             raise typer.Exit(1)
         for name in expected:
             dll_path = os.path.join(metadata_dir, name)
-            for warning in _stale_assembly_warnings(project_path, dll_path):
+            for warning in stale_assembly_warnings(project_path, dll_path):
                 print(f"{Colors.WARNING}{WARNING_ICON}Warning: {warning}{Colors.ENDC}")
             for ref, ref_version in assembly_references(dll_path).items():
                 if compare_versions(ref_version, compiled_refs.get(ref)) > 0:

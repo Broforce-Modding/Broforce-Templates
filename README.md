@@ -262,6 +262,23 @@ bt deps              # Show cached versions
 bt deps --refresh    # Force re-fetch from API
 ```
 
+### compat-check
+
+Shows which published mods a fresh build of your library would break. It scans the published mods' DLLs for references into the library that your build no longer has, then repeats the scan against the published library, so the report separates mods this build breaks from mods that were already broken.
+
+```bash
+bt compat-check RocketLib
+bt compat-check BroMakerLib --with path/to/RocketLib.dll
+```
+
+- `--corpus DIR` - Scan the mods in this directory (r2modman's cache layout) instead of downloading them from Thunderstore. Can be repeated.
+- `--with PATH` - Use this `RocketLib.dll`, `BroMakerLib.dll` or `dnlib.dll` instead of the published one. Can be repeated.
+- `--libs DIR` - Directory of game assemblies, `BroforceMods/libs` by default.
+
+It exits 1 when something new breaks. On Linux it needs `mono` and either `mcs` or `csc`.
+
+To run it with `make` in a repo that builds one solution, set `COMPAT_PROJECT := RocketLib` in the repo's Makefile before the include, then run `make compat-check`. It builds without installing or launching anything, then runs `bt`. `CORPUS=`, `WITH=` and `LIBS=` pass through, and `CORPUS` and `WITH` take comma-separated paths.
+
 ### Global Flags
 
 - `--clear-cache` - Clear the dependency version cache

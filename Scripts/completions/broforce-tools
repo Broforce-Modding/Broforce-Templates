@@ -12,7 +12,7 @@ _broforce_tools_completions()
     COMPREPLY=()
     cur="${COMP_WORDS[COMP_CWORD]}"
     prev="${COMP_WORDS[COMP_CWORD-1]}"
-    commands="create init-thunderstore package unreleased changelog config deps"
+    commands="create init-thunderstore package unreleased compat-check changelog config deps"
 
     # Complete subcommands
     if [ $COMP_CWORD -eq 1 ]; then
@@ -63,6 +63,23 @@ _broforce_tools_completions()
                 COMPREPLY=($(compgen -W "$(_get_projects package)" -- "$cur"))
             elif [[ "$cur" == -* ]]; then
                 COMPREPLY=($(compgen -W "-y --non-interactive --all-repos --package-all --package --allow-outdated-changelog --overwrite --keep-unreleased --update-deps --no-update-deps --add-missing-deps --no-add-missing-deps --help -h" -- "$cur"))
+            fi
+            ;;
+        compat-check)
+            if [[ "$prev" == "--corpus" ]] || [[ "$prev" == "--libs" ]]; then
+                compopt -o filenames 2>/dev/null
+                local IFS=$'\n'
+                COMPREPLY=($(compgen -d -- "$cur"))
+            elif [[ "$prev" == "--with" ]]; then
+                compopt -o filenames 2>/dev/null
+                local IFS=$'\n'
+                COMPREPLY=($(compgen -f -- "$cur"))
+            elif [[ "$cur" == -* ]]; then
+                COMPREPLY=($(compgen -W "--corpus --with --libs --help -h" -- "$cur"))
+            else
+                compopt -o filenames 2>/dev/null
+                local IFS=$'\n'
+                COMPREPLY=($(compgen -W "$(_get_projects package)" -- "$cur"))
             fi
             ;;
         deps)

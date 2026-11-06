@@ -6,26 +6,50 @@ _HAS_CUSTOM_ATTRIBUTE = (6, 4, 1, 2, 8, 9, 0x0A, 0, 0x0E, 0x17, 0x14, 0x11, 0x1A
                          0x26, 0x27, 0x28, 0x2A, 0x2C, 0x2B)
 
 
+_READ_ERRORS = (OSError, struct.error, ValueError, KeyError, IndexError, TypeError, UnicodeDecodeError)
+
+_CLI_DATA_DIRECTORY = 14
+
+
 def assembly_references(dll_path: str) -> dict[str, str]:
     try:
         with open(dll_path, 'rb') as f:
             data = f.read()
         return _read_references(data)
-    except (OSError, struct.error, ValueError, KeyError, IndexError, TypeError, UnicodeDecodeError):
+    except _READ_ERRORS:
         return {}
+
+
+def has_cli_header(dll_path: str) -> bool:
+    """True for a PE that declares managed code, whether or not the rest of it is readable."""
+    try:
+        with open(dll_path, 'rb') as f:
+            return _cli_rva(f.read()) != 0
+    except _READ_ERRORS:
+        return False
+
+
+def _cli_rva(d: bytes) -> int:
+    pe = struct.unpack_from('<I', d, 0x3C)[0]
+    if d[pe:pe + 4] != b'PE\0\0':
+        raise ValueError('not a PE file')
+    optional_size = struct.unpack_from('<H', d, pe + 20)[0]
+    optional = pe + 24
+    directories = 96 if struct.unpack_from('<H', d, optional)[0] == 0x10B else 112
+    if optional_size < directories + (_CLI_DATA_DIRECTORY + 1) * 8:
+        return 0
+    return struct.unpack_from('<I', d, optional + directories + _CLI_DATA_DIRECTORY * 8)[0]
 
 
 def _read_references(d: bytes) -> dict[str, str]:
     u16 = lambda o: struct.unpack_from('<H', d, o)[0]
     u32 = lambda o: struct.unpack_from('<I', d, o)[0]
 
+    cli_rva = _cli_rva(d)
     pe = u32(0x3C)
-    if d[pe:pe + 4] != b'PE\0\0':
-        raise ValueError('not a PE file')
     section_count = u16(pe + 6)
     optional_size = u16(pe + 20)
     optional = pe + 24
-    data_dirs = optional + (96 if u16(optional) == 0x10B else 112)
     sections = [struct.unpack_from('<8sIIII', d, optional + optional_size + i * 40) for i in range(section_count)]
 
     def offset(rva: int) -> int:
@@ -34,7 +58,6 @@ def _read_references(d: bytes) -> dict[str, str]:
                 return rva - virtual_address + raw_offset
         raise ValueError(f'RVA {rva:#x} is in no section')
 
-    cli_rva = u32(data_dirs + 14 * 8)
     if not cli_rva:
         raise ValueError('no CLI header')
     metadata = offset(u32(offset(cli_rva) + 8))

@@ -24,8 +24,8 @@ function _bt_complete_list {
     }
 }
 
-function _bt_complete_dirs {
-    param([string]$WordToComplete)
+function _bt_complete_paths {
+    param([string]$WordToComplete, [switch]$Files)
     $word = $WordToComplete.Trim('"', "'")
     $cut = $word.LastIndexOfAny([char[]]@('/', '\'))
     $prefix = if ($cut -ge 0) { $word.Substring(0, $cut + 1) } else { '' }
@@ -34,12 +34,14 @@ function _bt_complete_dirs {
     if ($searchDir -like '~*') { $searchDir = $HOME + $searchDir.Substring(1) }
     $sep = if ($cut -ge 0) { $word[$cut] } else { [System.IO.Path]::DirectorySeparatorChar }
     try {
-        $dirs = Get-ChildItem -LiteralPath $searchDir -Directory -Force:($leaf -like '.*') -ErrorAction Stop
+        $items = Get-ChildItem -LiteralPath $searchDir -Directory:(-not $Files) -Force:($leaf -like '.*') -ErrorAction Stop
     } catch { return }
-    $dirs | Where-Object { $_.Name.StartsWith($leaf, [System.StringComparison]::OrdinalIgnoreCase) } | ForEach-Object {
-        $path = "$prefix$($_.Name)$sep"
+    $items | Where-Object { $_.Name.StartsWith($leaf, [System.StringComparison]::OrdinalIgnoreCase) } | ForEach-Object {
+        $isDir = $_.PSIsContainer
+        $path = if ($isDir) { "$prefix$($_.Name)$sep" } else { "$prefix$($_.Name)" }
         $text = if ($path -match "[\s']") { "'" + ($path -replace "'", "''") + "'" } else { $path }
-        [System.Management.Automation.CompletionResult]::new($text, $path, 'ProviderContainer', $path)
+        $type = if ($isDir) { 'ProviderContainer' } else { 'ProviderItem' }
+        [System.Management.Automation.CompletionResult]::new($text, $path, $type, $path)
     }
 }
 
@@ -55,7 +57,7 @@ function _bt_complete {
     }
     $tokenCount = $tokens.Count
 
-    $commands = @('create', 'init-thunderstore', 'package', 'unreleased', 'changelog', 'config', 'deps')
+    $commands = @('create', 'init-thunderstore', 'package', 'unreleased', 'compat-check', 'changelog', 'config', 'deps')
     $globalFlags = @('--help', '-h', '--clear-cache', '--version')
 
     # Position 1: complete commands and global flags
@@ -73,7 +75,7 @@ function _bt_complete {
                 _bt_complete_list @('mod', 'bro', 'wardrobe') $wordToComplete
             } elseif ($prev -eq '-o' -or $prev -eq '--output-repo') {
                 _bt_complete_list (_bt_get_projects 'repos') $wordToComplete
-                _bt_complete_dirs $wordToComplete
+                _bt_complete_paths $wordToComplete
             } elseif ($wordToComplete -like '-*') {
                 $flags = @('-t', '--type', '-n', '--name', '-a', '--author', '-o', '--output-repo',
                            '-r', '--with-rocketlib', '-y', '--non-interactive', '--no-thunderstore', '--help', '-h')
@@ -114,6 +116,17 @@ function _bt_complete {
                 _bt_complete_list $flags $wordToComplete 'ParameterName'
             }
         }
+        'compat-check' {
+            if ($prev -eq '--corpus' -or $prev -eq '--libs') {
+                _bt_complete_paths $wordToComplete
+            } elseif ($prev -eq '--with') {
+                _bt_complete_paths $wordToComplete -Files
+            } elseif ($wordToComplete -like '-*') {
+                _bt_complete_list @('--corpus', '--with', '--libs', '--help', '-h') $wordToComplete 'ParameterName'
+            } else {
+                _bt_complete_list (_bt_get_projects 'package') $wordToComplete
+            }
+        }
         'deps' {
             if ($wordToComplete -like '-*') {
                 $flags = @('-r', '--refresh', '--help', '-h')
@@ -152,7 +165,7 @@ function _bt_complete {
                     }
                     'add-repo' {
                         if ($tokenCount -le 4) {
-                            _bt_complete_dirs $wordToComplete
+                            _bt_complete_paths $wordToComplete
                         }
                     }
                     'remove-repo' {

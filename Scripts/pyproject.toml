@@ -23,7 +23,7 @@ build-backend = "setuptools.build_meta"
 where = ["src"]
 
 [tool.setuptools.package-data]
-broforce_tools = ["templates/**/*", "templates/.editorconfig"]
+broforce_tools = ["templates/**/*", "templates/.editorconfig", "compat_runner.cs"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

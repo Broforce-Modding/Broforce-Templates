@@ -27,6 +27,8 @@
 #   CLEANUP_PROFILE  - Cleanup profile name (default: BroforceMods)
 #   CLEANUP_EXCLUDE  - ";"-separated paths or globs, relative to the solution, that jb cleanupcode skips; no quotes even around spaces
 #   JB               - jb binary (default: jb; override for dotnet local tools: JB="dotnet jb")
+#   COMPAT_PROJECT   - Project bt compat-check reads; setting it defines the compat-check target (SOLUTION builds only)
+#   BT               - bt binary (default: bt)
 #
 # Command-line variables:
 #   MSBUILD=<path>    - MSBuild binary to use, or a command with arguments: MSBUILD="dotnet msbuild -restore"
@@ -37,6 +39,9 @@
 #   LAUNCH_ARGS="..." - Extra args forwarded to the launch command
 #   PROJECT=<name>    - Scope the cleanup targets to one discovered or listed project
 #   ALL=1             - Let an unscoped `make cleanup` touch every discovered or listed project
+#   CORPUS=<dirs>     - compat-check: corpus directories to scan instead of Thunderstore's packages, comma-separated; paths may contain spaces
+#   WITH=<dlls>       - compat-check: replacements for the published RocketLib.dll, BroMakerLib.dll or dnlib.dll, comma-separated; paths may contain spaces
+#   LIBS=<dir>        - compat-check: directory of game assemblies
 
 _empty :=
 _space := $(_empty) $(_empty)
@@ -68,7 +73,7 @@ MSBUILD_FLAGS := -p:Configuration=Release -verbosity:minimal -nologo
 # $(call _MSB,<msbuild arguments>) - one msbuild run; a failure ends the recipe
 _MSB = $(_MSBUILD_CMD) $(1) || exit $$?
 
-_BUILTIN_TARGETS := build build-no-launch clean rebuild cleanup cleanup-changed help
+_BUILTIN_TARGETS := build build-no-launch clean rebuild cleanup cleanup-changed compat-check help
 
 ifdef CLAUDECODE
     _LAUNCH_MODE := off
@@ -265,10 +270,11 @@ _EACH_PROJECT = printf ''
 endif
 
 # Code cleanup targets
-_CHECK_JB = @command -v $(firstword $(JB)) >/dev/null 2>&1 || { \
-	echo "Error: '$(firstword $(JB))' not found."; \
-	echo "Install with: dotnet tool install -g JetBrains.ReSharper.GlobalTools"; \
+_CHECK_TOOL = @command -v $(firstword $(1)) >/dev/null 2>&1 || { \
+	echo "Error: '$(firstword $(1))' not found."; \
+	echo "Install with: $(2)"; \
 	exit 1; }
+_CHECK_JB = $(call _CHECK_TOOL,$(JB),dotnet tool install -g JetBrains.ReSharper.GlobalTools)
 _CHECK_SETTINGS = @test -f "$(CLEANUP_SETTINGS)" || { \
 	echo "Error: $(CLEANUP_SETTINGS) not found."; \
 	echo "Copy it from the Broforce-Templates repo: cp <Broforce-Templates>/Scripts/BroforceMods.DotSettings $(CLEANUP_SETTINGS)"; \
@@ -410,6 +416,25 @@ cleanup-changed:
 	  $(_JB_CLEAN); \
 	done
 
+ifdef COMPAT_PROJECT
+BT ?= bt
+_CHECK_BT = $(call _CHECK_TOOL,$(BT),pipx install path/to/Broforce-Templates/Scripts)
+# $(call _compat_paths,<flag>,<comma-separated paths>) - | stands in for a space while foreach splits
+_compat_paths = $(foreach p,$(subst $(_comma), ,$(subst $(_space),|,$(strip $(2)))),$(1) "$(subst |, ,$(p))")
+_COMPAT_ARGS = $(call _compat_paths,--corpus,$(CORPUS)) $(call _compat_paths,--with,$(WITH)) $(if $(strip $(LIBS)),--libs "$(strip $(LIBS))")
+
+.PHONY: compat-check
+ifneq ($(and $(strip $(SOLUTION)),$(if $(_PROJECT_TABLE),,1)),)
+compat-check:
+	$(_CHECK_BT)
+	@$(call _MSB,$(SOLUTION) $(MSBUILD_FLAGS) $(_NO_LAUNCH_FLAGS) -p:SkipInstall=true </dev/null)
+	@$(BT) compat-check "$(COMPAT_PROJECT)" $(_COMPAT_ARGS)
+else
+compat-check:
+	@echo "Error: compat-check runs in a single-library repo: set SOLUTION instead of AUTO_DISCOVER or PROJECTS." >&2; exit 1
+endif
+endif
+
 .PHONY: help
 help:
 	@echo "$(PROJECT_NAME) Build System"
@@ -421,6 +446,9 @@ help:
 	@echo "  make rebuild            Clean, then build all projects"
 	@echo "  make cleanup            Run ReSharper code cleanup on all code$(if $(_PROJECT_TABLE), (needs PROJECT=<name> or ALL=1))"
 	@echo "  make cleanup-changed    Run ReSharper code cleanup on git-changed files"
+ifdef COMPAT_PROJECT
+	@echo "  make compat-check       Build without installing, then report the published mods this build breaks"
+endif
 ifdef EXTRA_HELP
 	@echo ""
 	@$(EXTRA_HELP)
@@ -436,6 +464,12 @@ endif
 	@echo "  ALL=1                   Let an unscoped make cleanup touch every project (AUTO_DISCOVER or PROJECTS)"
 	@echo "  EXCLUDE=<name>          Skip a project (AUTO_DISCOVER); adds to the repo's list when the repo sets it with override EXCLUDE +="
 	@echo "  MSBUILD=<path>          MSBuild to use; a command with arguments works too: MSBUILD=\"dotnet msbuild -restore\""
+ifdef COMPAT_PROJECT
+	@echo "  CORPUS=<dirs>           compat-check: scan these corpus directories instead of Thunderstore's packages"
+	@echo "  WITH=<dlls>             compat-check: use these RocketLib.dll, BroMakerLib.dll or dnlib.dll in place of the published ones"
+	@echo "  LIBS=<dir>              compat-check: read the game assemblies from this directory"
+	@echo "                          CORPUS and WITH take several paths separated by commas; all three paths may contain spaces"
+endif
 ifdef LOCAL_HELP
 	@echo ""
 	@$(LOCAL_HELP)

@@ -73,7 +73,7 @@
         in
         {
           default = pkgs.mkShell {
-            packages = [ pythonWithDevDeps pkgs.bash-completion ];
+            packages = [ pythonWithDevDeps pkgs.bash-completion pkgs.mono ];
             shellHook = ''
               # Find the live working tree. BROFORCE_SCRIPTS_DIR wins, else $PWD if
               # it looks like the Scripts dir, else give up and stay in store mode.

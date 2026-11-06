@@ -14,6 +14,7 @@ import typer
 
 from . import __version__, prompts
 from .colors import Colors, init_colors
+from .compat import do_compat_check
 from .paths import TemplatesDirNotFound
 from .config import (
     get_config_file,
@@ -61,6 +62,7 @@ from .thunderstore import (
     fail_dependency_versions,
     do_init_thunderstore,
     do_package,
+    format_age,
     get_cache_file,
     get_dependency_versions,
     get_latest_version_entries,
@@ -267,7 +269,7 @@ def select_projects_interactive(
 _PROJECT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._-]*$")
 
 _MAKEFILE_COMMON_TARGETS = frozenset({
-    'build', 'build-no-launch', 'clean', 'rebuild', 'cleanup', 'cleanup-changed', 'help',
+    'build', 'build-no-launch', 'clean', 'rebuild', 'cleanup', 'cleanup-changed', 'compat-check', 'help',
 })
 
 SHARED_BUILD_FILES = (
@@ -1160,12 +1162,17 @@ def unreleased(
         _run_batch(to_package, do_package, **package_options)
 
 
-def _format_age(seconds: float) -> str:
-    if seconds < 60:
-        return f"{int(seconds)}s"
-    if seconds < 3600:
-        return f"{int(seconds / 60)}m"
-    return f"{seconds / 3600:.1f}h"
+@app.command("compat-check")
+def compat_check(
+    project_name: str = typer.Argument(..., help="The library project: RocketLib or BroMakerLib", autocompletion=_complete_project_names_with_metadata),
+    corpus: Optional[list[str]] = typer.Option(None, "--corpus", help="Directory of <Namespace-Name>/<version>/ packages to use instead of downloading from Thunderstore (repeatable)"),
+    with_dlls: Optional[list[str]] = typer.Option(None, "--with", help="RocketLib.dll, BroMakerLib.dll or dnlib.dll to use instead of the published one (repeatable)"),
+    libs: Optional[str] = typer.Option(None, "--libs", help="Directory holding the game assemblies (default: <repos_parent>/BroforceMods/libs)"),
+):
+    """Name the published mods a fresh library build would break."""
+    init_colors()
+    project = _find_named_project(_repos_parent(), project_name)
+    do_compat_check(project, corpus or [], with_dlls or [], libs)
 
 
 @app.command()
@@ -1205,7 +1212,7 @@ def deps(
     for name, version in sorted(versions.items()):
         if name in fallbacks:
             fetched = fetched_at.get(name)
-            when = f", fetched {_format_age(time.time() - fetched)} ago" if fetched else ""
+            when = f", fetched {format_age(time.time() - fetched)} ago" if fetched else ""
             print(f"  {name}: {version} {Colors.WARNING}(not fetched - API unreachable{when}){Colors.ENDC}")
         else:
             print(f"  {name}: {version}")
@@ -1214,7 +1221,7 @@ def deps(
         try:
             cache_time = cache_data.get('timestamp', 0)
             age_seconds = time.time() - cache_time
-            age_str = _format_age(age_seconds)
+            age_str = format_age(age_seconds)
             ttl = FETCH_RETRY_INTERVAL if cache_data.get('fallbacks') else CACHE_DURATION
             expires_in = ttl - age_seconds
             if expires_in > 0:
