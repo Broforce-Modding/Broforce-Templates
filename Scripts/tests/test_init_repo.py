@@ -224,34 +224,13 @@ class TestExistingFiles:
         assert ".gitignore" in next(line for line in result.output.splitlines() if "Left as they were:" in line)
 
 
-class TestConsumerListReminder:
-    @pytest.fixture
-    def checkout(self, env):
-        checkout = env.repos / "Broforce-Templates"
-        checkout.mkdir()
-        return checkout
-
-    def test_a_new_repo_is_named_for_the_consumer_list(self, env, checkout):
+class TestAfterSeeding:
+    def test_a_templates_checkout_under_repos_parent_adds_no_consumer_list_line(self, env):
+        (env.repos / "Broforce-Templates").mkdir()
         result = init_repo(str(env.repo), "--game-path", str(env.tmp / "game"))
         assert result.exit_code == 0, result.output
-        consumers = checkout / "Scripts" / "src" / "broforce_tools" / "sync.py"
-        assert f"Add NewRepo to SYNCED_REPOS in {consumers}" in result.output
+        assert "SYNCED_REPOS" not in result.output
         assert f"Run bt doctor in {env.repo} to check that it is set up to build." in result.output
-
-    def test_a_repo_that_already_has_the_targets_is_not(self, env, checkout):
-        (env.repo / "Scripts").mkdir(parents=True)
-        (env.repo / "Scripts" / "BroforceModBuild.targets").write_text("<Project>old</Project>\n")
-        result = init_repo(str(env.repo), "--game-path", str(env.tmp / "game"))
-        assert result.exit_code == 0, result.output
-        assert "SYNCED_REPOS" not in result.output
-        assert "bt doctor" in result.output
-
-    def test_a_repo_already_in_the_consumer_list_is_not(self, env, checkout):
-        repo = env.repos / sync.SYNCED_REPOS[0]
-        result = init_repo(str(repo), "--game-path", str(env.tmp / "game"))
-        assert result.exit_code == 0, result.output
-        assert (repo / "Scripts" / "BroforceModBuild.targets").is_file()
-        assert "SYNCED_REPOS" not in result.output
 
 
 class TestConfig:

@@ -172,7 +172,7 @@ class TestCreateNextSteps:
     def test_bro_names_the_bromakerlib_install(self, bt_env):
         result = self._create("-t", "bro", "-n", "StepBro")
         steps = result.output.split("Next steps:")[1]
-        assert "Install BroMakerLib, which the bro builds against: bt install BroMaker-BroMaker" in steps
+        assert "Install BroMakerLib 2.7.0 or later, which the bro builds against: bt install BroMaker-BroMaker" in steps
         assert "BroMakerLibPath" not in steps
 
     def test_mod_does_not_name_the_bromakerlib_install(self, bt_env):

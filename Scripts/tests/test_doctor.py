@@ -40,7 +40,7 @@ def library(mods: Path, folder: str, name: str, version):
 
 class World:
     """A repo that passes every check: registered under repos_parent, props naming an r2modman profile holding
-    BroMakerLib 2.6.2 and RocketLib 2.4.3, a bro referencing both, BroforceMods/libs beside it, a stand-in msbuild
+    BroMakerLib 2.7.0 and RocketLib 2.4.3, a bro referencing both, BroforceMods/libs beside it, a stand-in msbuild
     alone on PATH, and the shared build files matching bt's bundle."""
 
     def __init__(self, tmp: Path, monkeypatch):
@@ -79,7 +79,7 @@ class World:
         (self.root / "BroforceMods" / "libs").mkdir(parents=True)
         self.repo.mkdir()
         self.write_props(BroforcePath=str(self.profile))
-        library(self.mods, "BroMaker-BroMaker", "BroMakerLib", "2.6.2")
+        library(self.mods, "BroMaker-BroMaker", "BroMakerLib", "2.7.0")
         library(self.mods, "RocketLib-RocketLib", "RocketLib", "2.4.3")
         self.project("MyBro", ["BroMakerLib", "RocketLib"])
         stand_in(self.bin / "msbuild", "exit 0")
@@ -262,7 +262,7 @@ class TestEachCheckFailingAlone:
     def test_no_props_file_names_init_repo(self, world, monkeypatch, capfd):
         (world.repo / "LocalBroforcePath.props").unlink()
         steam = Path(os.environ["HOME"]) / ".steam/steam/steamapps/common/Broforce"
-        library(steam / "Mods", "BroMaker-BroMaker", "BroMakerLib", "2.6.2")
+        library(steam / "Mods", "BroMaker-BroMaker", "BroMakerLib", "2.7.0")
         library(steam / "Mods", "", "RocketLib", "2.4.3")
 
         self.assert_fails_alone(monkeypatch, capfd, "BroforcePath", "bt init-repo")
@@ -285,16 +285,6 @@ class TestEachCheckFailingAlone:
             monkeypatch, capfd, "BroforcePath",
             f"set BroforcePath in {world.repo / 'LocalBroforcePath.props'} to the Broforce folder, or to an "
             f"r2modman profile's UMM folder")
-
-    @pytest.mark.parametrize("folder,name,package", [
-        ("BroMaker-BroMaker", "BroMakerLib", "BroMaker-BroMaker"),
-        ("RocketLib-RocketLib", "RocketLib", "RocketLib-RocketLib"),
-    ])
-    def test_a_library_below_its_types_minimum(self, world, monkeypatch, capfd, folder, name, package):
-        library(world.mods, folder, name, "2.4.2")
-
-        check = self.assert_fails_alone(monkeypatch, capfd, name, f"bt install {package}")
-        assert "2.4.2" in check["message"] and "below the minimum" in check["message"]
 
     def test_a_missing_library_dll(self, world, monkeypatch, capfd):
         (world.mods / "RocketLib-RocketLib" / "RocketLib" / "RocketLib.dll").unlink()
@@ -420,12 +410,24 @@ class TestLibraries:
         lib_dir = world.mods / folder
         lib_dir.mkdir(parents=True)
         (lib_dir / "BroMakerLib.dll").write_bytes(b"")
-        (lib_dir / "Info.json").write_text(json.dumps({"Id": "BroMakerLib", "Version": "2.6.2"}))
+        (lib_dir / "Info.json").write_text(json.dumps({"Id": "BroMakerLib", "Version": "2.7.0"}))
 
         code, document, checks = checks_of(monkeypatch, capfd)
 
         assert code == 0, document
-        assert checks["BroMakerLib"]["message"] == f"2.6.2 at {lib_dir / 'BroMakerLib.dll'}"
+        assert checks["BroMakerLib"]["message"] == f"2.7.0 at {lib_dir / 'BroMakerLib.dll'}"
+
+    @pytest.mark.parametrize("folder,name,version", [
+        ("BroMaker-BroMaker", "BroMakerLib", "2.6.2"),
+        ("RocketLib-RocketLib", "RocketLib", "2.4.2"),
+    ])
+    def test_a_library_below_a_templates_minimum_passes(self, world, monkeypatch, capfd, folder, name, version):
+        dll = library(world.mods, folder, name, version)
+
+        code, document, checks = checks_of(monkeypatch, capfd)
+
+        assert checks[name] == {"name": name, "status": "pass", "message": f"{version} at {dll}", "fix": None}
+        assert code == 0, document
 
     def test_no_bromakerlib_installed_names_the_source_build_path(self, world, monkeypatch, capfd):
         shutil.rmtree(world.mods / "BroMaker-BroMaker")

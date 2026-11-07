@@ -36,7 +36,7 @@ PROJECT_TYPES = {
         "extra_dependencies": [],
         "anchors": ["Bro Template", "Bro_Template", "BroTemplate", "AUTHOR_NAME", "BROMAKER_VERSION", GUIDS_ANCHOR],
         "rocketlib_anchors": [UMM_REFERENCE_ANCHOR],
-        "min_library_versions": {"BroMakerLib": "2.6.2", "RocketLib": "2.4.3"},
+        "min_library_versions": {"BroMakerLib": "2.7.0", "RocketLib": "2.4.3"},
     },
     "wardrobe": {
         "display_name": "Wardrobe",

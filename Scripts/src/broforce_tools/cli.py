@@ -82,9 +82,12 @@ from .thunderstore import (
     next_unreleased_header,
 )
 from .thunderstore import (
+    CSPROJ_LIBRARY_DEPENDENCIES,
+    THUNDERSTORE_PACKAGES,
     CommunityListingUnavailable,
     PackageDownloadFailed,
     PackageInputError,
+    compare_versions,
     fetch_community_listing,
     find_changelog,
     find_csproj_files,
@@ -92,6 +95,7 @@ from .thunderstore import (
     latest_version,
     read_json_file,
     read_version_metadata,
+    referenced_libraries,
 )
 
 app = typer.Typer(
@@ -471,12 +475,6 @@ def _seed_build_system(repo_path: str, repo_name: str, template_dir: str, repos_
                   f"of a BroforceMods or Broforce-Templates clone.{Colors.ENDC}")
 
     print(f"{Colors.CYAN}Run bt doctor in {repo_path} to check that it is set up to build.{Colors.ENDC}")
-    checkout = os.path.join(repos_parent, 'Broforce-Templates')
-    if (sync.SYNCED_FILES[0].consumer in result.written and repo_name not in sync.SYNCED_REPOS
-            and os.path.isdir(checkout)):
-        consumers = os.path.join(checkout, 'Scripts', 'src', 'broforce_tools', 'sync.py')
-        print(f"{Colors.CYAN}Add {repo_name} to SYNCED_REPOS in {consumers} "
-              f"so sync.py keeps these files current.{Colors.ENDC}")
     return result
 
 
@@ -484,11 +482,24 @@ def _print_next_steps(output_repo_path: str, name: str, template_type: str, type
                       thunderstore_done: bool) -> None:
     steps = []
     if type_info["has_code"]:
-        if not resolve_build_props(os.path.join(output_repo_path, 'Scripts')).props_files:
+        build = resolve_build_props(os.path.join(output_repo_path, 'Scripts'))
+        if not build.props_files:
             steps.append(f'Write {LOCAL_PROPS_NAME}: bt init-repo "{output_repo_path}" --game-path <the game\'s UMM folder>, '
                          f'or run bt install UMM-UMM first and bt init-repo finds its profile')
-        if template_type == "bro":
-            steps.append("Install BroMakerLib, which the bro builds against: bt install BroMaker-BroMaker")
+        packages = dict(CSPROJ_LIBRARY_DEPENDENCIES)
+        referenced = referenced_libraries(os.path.join(output_repo_path, name))
+        for library, minimum in type_info.get("min_library_versions", {}).items():
+            if library not in referenced:
+                continue
+            dll = build.get(f'{library}Path') or ''
+            version = doctor.installed_version(dll)[0] if os.path.isfile(dll) else None
+            if version is not None and compare_versions(version, minimum) >= 0:
+                continue
+            if version is not None:
+                print(f"{Colors.WARNING}Warning: {library} {version} at {dll} is below {minimum}, the minimum the "
+                      f"{template_type} builds against{Colors.ENDC}")
+            steps.append(f"Install {library} {minimum} or later, which the {template_type} builds against: "
+                         f"bt install {'-'.join(THUNDERSTORE_PACKAGES[packages[library]])}")
         csproj = '/'.join([name, name, f"{name}.csproj"])
         has_makefile = os.path.isfile(os.path.join(output_repo_path, 'Makefile'))
         if is_windows():

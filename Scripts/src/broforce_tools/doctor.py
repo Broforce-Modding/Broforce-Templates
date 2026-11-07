@@ -13,9 +13,8 @@ from .colors import ARROW, CHECK, CROSS, WARNING_ICON, Colors
 from .config import get_config_file, get_configured_repos, get_nix_config_file
 from .paths import TemplatesDirNotFound, get_repos_parent, get_templates_dir, is_windows
 from .project import detect_current_repo, find_projects, repo_name_of
-from .project_types import PROJECT_TYPES
 from .templates import LIBPATH_USER_SET, LOCAL_PROPS_NAME, BuildProps, repo_of, resolve_build_props
-from .thunderstore import CSPROJ_LIBRARY_DEPENDENCIES, THUNDERSTORE_PACKAGES, compare_versions, referenced_libraries
+from .thunderstore import CSPROJ_LIBRARY_DEPENDENCIES, THUNDERSTORE_PACKAGES, referenced_libraries
 
 PASS, WARN, FAIL = 'pass', 'warn', 'fail'
 
@@ -132,17 +131,7 @@ def _props_check(build: BuildProps) -> Check:
     return Check('props', PASS, ', '.join(build.props_files) if build.props_files else "no props file to read")
 
 
-def _minimum_version(library: str) -> Optional[str]:
-    """The highest minimum any project type records for library."""
-    minimum = None
-    for type_info in PROJECT_TYPES.values():
-        version = type_info.get('min_library_versions', {}).get(library)
-        if version and (minimum is None or compare_versions(version, minimum) > 0):
-            minimum = version
-    return minimum
-
-
-def _installed_version(dll: str) -> tuple[Optional[str], str]:
+def installed_version(dll: str) -> tuple[Optional[str], str]:
     """The Version in the Info.json beside dll, or None with why it can't be read."""
     info = os.path.join(os.path.dirname(dll), 'Info.json')
     try:
@@ -174,13 +163,9 @@ def _library_checks(build: BuildProps, repos_parent: str, repo_entry: str) -> li
         if not os.path.isfile(dll):
             checks.append(Check(library, FAIL, f"{dll} does not exist ({referenced})", fix))
             continue
-        version, problem = _installed_version(dll)
+        version, problem = installed_version(dll)
         if version is None:
             checks.append(Check(library, FAIL, f"{problem} ({referenced})", fix))
-            continue
-        minimum = _minimum_version(library)
-        if minimum and compare_versions(version, minimum) < 0:
-            checks.append(Check(library, FAIL, f"{version} at {dll}, below the minimum {minimum} ({referenced})", fix))
             continue
         checks.append(Check(library, PASS, f"{version} at {dll}"))
     return checks

@@ -27,7 +27,7 @@ from .config import get_cache_file, get_defaults, get_release_dir
 from .paths import TemplatesDirNotFound, ensure_dir, get_cache_dir, get_templates_dir
 from .project import CHANGELOG_NAMES, Project, detect_project_type, find_mod_metadata_dir
 from .project_types import DECLARES_BROMAKER_VERSION, PROJECT_TYPES, README_ANCHORS
-from .templates import copyanything, missing_anchors
+from .templates import copy_file, copyanything, missing_anchors
 
 THUNDERSTORE_PACKAGES = {
     'UMM': ('UMM', 'UMM'),
@@ -865,7 +865,7 @@ def do_init_thunderstore(
     if os.path.exists(icon_dest):
         print(f"{Colors.BLUE}icon.png already exists, skipping{Colors.ENDC}")
     elif os.path.exists(icon_template):
-        shutil.copy(icon_template, icon_dest)
+        copy_file(icon_template, icon_dest)
         print(f"{Colors.GREEN}Created icon.png{Colors.ENDC}")
         print(f"{Colors.WARNING}{WARNING_ICON}Replace icon.png with a custom 256x256 image!{Colors.ENDC}")
     else:

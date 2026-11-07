@@ -215,6 +215,7 @@ def bundle_env(create_env, tmp_path, monkeypatch):
         target = bundle / canonical
         shutil.copyfile(os.path.join(real, canonical), target)
         target.chmod(stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH)
+    (bundle / "ThunderstorePackage" / "icon.png").chmod(stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH)
     monkeypatch.setenv("BROFORCE_TEMPLATES_DIR", str(bundle))
     return {**create_env, "bundle": bundle}
 
@@ -233,19 +234,18 @@ class TestCreateSeedsBuildSystem:
         assert f"Run bt doctor in {repo} to check that it is set up to build." in result.output
         assert "SYNCED_REPOS" not in result.output
 
-    def test_a_templates_checkout_under_repos_parent_names_the_consumer_list(self, bundle_env):
-        checkout = bundle_env["repos_parent"] / "Broforce-Templates"
-        checkout.mkdir()
+    def test_a_templates_checkout_under_repos_parent_adds_no_consumer_list_line(self, bundle_env):
+        (bundle_env["repos_parent"] / "Broforce-Templates").mkdir()
         result = _create("-t", "mod", "-n", "TestMod")
         assert result.exit_code == 0, result.output
-        consumers = checkout / "Scripts" / "src" / "broforce_tools" / "sync.py"
-        assert (f"Add TestRepo to SYNCED_REPOS in {consumers} so sync.py keeps these files current."
-                in result.output)
+        assert "SYNCED_REPOS" not in result.output
         assert "bt doctor" in result.output
 
     def test_copies_are_user_writable_from_a_read_only_bundle(self, bundle_env):
         _create("-t", "mod", "-n", "TestMod")
-        for rel, _ in SHARED_FILES:
+        result = runner.invoke(app, ["init-thunderstore", "TestMod", "-y", "-n", "TestAuthor", "-d", "d"])
+        assert result.exit_code == 0, result.output
+        for rel, _ in SHARED_FILES + [("Releases/TestMod/icon.png", None)]:
             assert (bundle_env["repo"] / rel).stat().st_mode & stat.S_IWUSR, rel
 
     def test_existing_makefile_and_files_are_kept(self, bundle_env):
@@ -627,3 +627,114 @@ class TestCreateMissingPrerequisites:
         assert "Error: Template directory not found:" in result.output
         assert f"Update the Broforce-Templates checkout at {templates}, or reinstall bt." in result.output
         assert "in your repository" not in result.output
+
+
+NO_INFO = object()
+NO_VERSION = object()
+
+
+@pytest.fixture
+def game_env(create_env, tmp_path, monkeypatch):
+    """TestRepo's LocalBroforcePath.props naming a game folder with no libraries yet; returns an installer of
+    <game>/Mods/<folder>/<name>.dll with an Info.json beside it giving version (none when version is NO_INFO, one
+    without a Version when NO_VERSION), which returns the DLL's path."""
+    for key in list(os.environ):
+        if key.lower() in ("broforcepath", "bromakerlibpath", "rocketlibpath"):
+            monkeypatch.delenv(key)
+    game = tmp_path / "game"
+    (game / "Mods").mkdir(parents=True)
+    (create_env["repo"] / "LocalBroforcePath.props").write_text(
+        f"<Project><PropertyGroup><BroforcePath>{game}</BroforcePath></PropertyGroup></Project>")
+
+    def install(name, version):
+        lib_dir = game / "Mods" / {"BroMakerLib": "BroMaker", "RocketLib": "RocketLib"}[name]
+        lib_dir.mkdir(parents=True, exist_ok=True)
+        (lib_dir / f"{name}.dll").write_bytes(b"")
+        if version is not NO_INFO:
+            info = {"Id": name} if version is NO_VERSION else {"Id": name, "Version": version}
+            (lib_dir / "Info.json").write_text(json.dumps(info))
+        return lib_dir / f"{name}.dll"
+
+    return install
+
+
+def _create_with_libraries(install, args, libraries):
+    dlls = {name: install(name, version) for name, version in libraries.items()}
+    result = _create(*args)
+    assert result.exit_code == 0, result.output
+    return result, result.output.split("Next steps:")[1], dlls
+
+
+def _library_warnings(output, library):
+    return [line for line in _warnings(output) if library in line]
+
+
+class TestCreateLibraryMinimum:
+    @pytest.mark.parametrize("args,libraries,library,version,minimum,kind,package", [
+        (["-t", "bro", "-n", "OldBro"], {"BroMakerLib": "2.6.2", "RocketLib": "2.4.3"},
+         "BroMakerLib", "2.6.2", "2.7.0", "bro", "BroMaker-BroMaker"),
+        (["-t", "mod", "-r", "-n", "OldMod"], {"RocketLib": "2.4.2"},
+         "RocketLib", "2.4.2", "2.4.3", "mod", "RocketLib-RocketLib"),
+        (["-t", "bro", "-r", "-n", "OldRocketBro"], {"BroMakerLib": "2.7.0", "RocketLib": "2.4.2"},
+         "RocketLib", "2.4.2", "2.4.3", "bro", "RocketLib-RocketLib"),
+    ], ids=["bro-bromakerlib", "mod-rocketlib", "bro-rocketlib"])
+    def test_a_library_below_the_templates_minimum_warns_and_names_its_install(
+            self, game_env, args, libraries, library, version, minimum, kind, package):
+        result, steps, dlls = _create_with_libraries(game_env, args, libraries)
+
+        warnings = _library_warnings(result.output, library)
+        assert len(warnings) == 1, result.output
+        for fragment in (version, str(dlls[library]), minimum):
+            assert fragment in warnings[0]
+        assert (f"Install {library} {minimum} or later, which the {kind} builds against: bt install {package}"
+                in steps)
+        other = ({"BroMakerLib", "RocketLib"} - {library}).pop()
+        assert _library_warnings(result.output, other) == []
+        assert other not in steps
+
+    # 2.10.0 is above 2.7.0 by version order though below it as text
+    @pytest.mark.parametrize("args,libraries,library,package", [
+        (["-t", "bro", "-n", "Bro270"], {"BroMakerLib": "2.7.0"}, "BroMakerLib", "BroMaker-BroMaker"),
+        (["-t", "bro", "-n", "Bro271"], {"BroMakerLib": "2.7.1"}, "BroMakerLib", "BroMaker-BroMaker"),
+        (["-t", "bro", "-n", "Bro2100"], {"BroMakerLib": "2.10.0"}, "BroMakerLib", "BroMaker-BroMaker"),
+        (["-t", "mod", "-r", "-n", "Mod243"], {"RocketLib": "2.4.3"}, "RocketLib", "RocketLib-RocketLib"),
+        (["-t", "bro", "-r", "-n", "RocketBro243"], {"BroMakerLib": "2.7.0", "RocketLib": "2.4.3"}, "RocketLib",
+         "RocketLib-RocketLib"),
+    ], ids=["bro-2.7.0", "bro-2.7.1", "bro-2.10.0", "mod-rocketlib-2.4.3", "bro-rocketlib-2.4.3"])
+    def test_a_library_at_or_above_the_minimum_gets_no_warning_or_install_step(
+            self, game_env, args, libraries, library, package):
+        result, steps, _ = _create_with_libraries(game_env, args, libraries)
+
+        assert _library_warnings(result.output, library) == []
+        assert f"bt install {package}" not in steps
+
+    @pytest.mark.parametrize("args,libraries,library,minimum,kind,package", [
+        (["-t", "bro", "-n", "NoLibBro"], {}, "BroMakerLib", "2.7.0", "bro", "BroMaker-BroMaker"),
+        (["-t", "bro", "-n", "NoInfoBro"], {"BroMakerLib": NO_INFO}, "BroMakerLib", "2.7.0", "bro",
+         "BroMaker-BroMaker"),
+        (["-t", "bro", "-n", "NoVersionBro"], {"BroMakerLib": NO_VERSION}, "BroMakerLib", "2.7.0", "bro",
+         "BroMaker-BroMaker"),
+        (["-t", "mod", "-r", "-n", "NoLibMod"], {}, "RocketLib", "2.4.3", "mod", "RocketLib-RocketLib"),
+        (["-t", "bro", "-r", "-n", "NoRocketBro"], {"BroMakerLib": "2.7.0"}, "RocketLib", "2.4.3", "bro",
+         "RocketLib-RocketLib"),
+    ], ids=["bro-no-bromakerlib", "bro-no-info-json", "bro-no-version", "mod-no-rocketlib", "bro-no-rocketlib"])
+    def test_a_library_with_no_dll_or_version_names_its_install_without_a_warning(
+            self, game_env, args, libraries, library, minimum, kind, package):
+        result, steps, _ = _create_with_libraries(game_env, args, libraries)
+
+        assert f"Install {library} {minimum} or later, which the {kind} builds against: bt install {package}" in steps
+        assert _library_warnings(result.output, library) == []
+
+    @pytest.mark.parametrize("libraries", [{"RocketLib": "2.4.2"}, {}], ids=["below-minimum", "absent"])
+    def test_a_mod_without_rocketlib_ignores_rocketlib(self, game_env, libraries):
+        result, steps, _ = _create_with_libraries(game_env, ["-t", "mod", "-n", "PlainMod"], libraries)
+
+        assert _library_warnings(result.output, "RocketLib") == []
+        assert "RocketLib" not in steps
+
+    def test_a_json_bro_keeps_its_install_step_and_gets_no_minimum_warning(self, game_env):
+        result, steps, _ = _create_with_libraries(game_env, ["-t", "json-bro", "-n", "JsonBro"],
+                                                  {"BroMakerLib": "2.6.2"})
+
+        assert "There is nothing to build. Install BroMakerLib, which loads the bro: bt install BroMaker-BroMaker" in steps
+        assert _library_warnings(result.output, "BroMakerLib") == []
