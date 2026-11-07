@@ -39,6 +39,7 @@
 #   LAUNCH_ARGS="..." - Extra args forwarded to the launch command
 #   PROJECT=<name>    - Scope the cleanup targets to one discovered or listed project
 #   ALL=1             - Let an unscoped `make cleanup` touch every discovered or listed project
+#   BASE=<ref>        - Make cleanup-changed take the changes since the branch left <ref>, committed ones included
 #   CORPUS=<dirs>     - compat-check: corpus directories to scan instead of Thunderstore's packages, comma-separated; paths may contain spaces
 #   WITH=<dlls>       - compat-check: replacements for the published RocketLib.dll, BroMakerLib.dll or dnlib.dll, comma-separated; paths may contain spaces
 #   LIBS=<dir>        - compat-check: directory of game assemblies
@@ -319,7 +320,7 @@ _RESOLVE_CLEANUP_TARGETS = while IFS= read -r f; do \
 	  esac; \
 	done
 
-# git diff --raw -U0 to "<path><TAB><line>" for the lines changed against HEAD. The raw "none" entry
+# git diff --raw -U0 to "<path><TAB><line>" for the lines changed against HEAD, or against the BASE merge base. The raw "none" entry
 # tells a file with no line changes (a pure rename) from one new to git, which has no entry at all.
 define _CHANGED_LINES_AWK
 skip > 0 { c = substr($$0, 1, 1); if (c == "+" || c == "-") skip--; next }
@@ -335,63 +336,141 @@ skip > 0 { c = substr($$0, 1, 1); if (c == "+" || c == "-") skip--; next }
 endef
 export _CHANGED_LINES_AWK
 
-# jb's edits come in syntactic pairs (a brace pair, a using a rewritten line needs), so a file takes all of them or none:
-# prints keep when every hunk touches or borders a changed line or holds only usings, else revert.
-define _JB_SCOPE_AWK
-function settle() { if (open && (!any || !(ok || usings || (line + 1) in changed))) bad = 1; open = 0 }
-NR == FNR { if ($$1 != "none") { changed[$$1] = 1; any = 1 }; next }
-{ tag = substr($$0, 1, 1) }
-tag == " " { settle(); line++; next }
-!open { open = 1; ok = line in changed; usings = 1 }
-tag == "-" { line++; if (line in changed) ok = 1 }
-substr($$0, 2) !~ /^(\357\273\277)?[ \t]*using [^(]*;/ { usings = 0 }
-END { settle(); print bad ? "revert" : "keep" }
+# Keeps jb's hunks on or beside a changed line, then those they need: using-only hunks (jb's using block serves all of C) and, for a
+# hunk whose brackets differ, the hunks holding its brackets' partners in W and in C. Lines are joined, not terminated.
+define _KEEP_HUNKS_AWK
+function take(h) { if (!(h in kept)) { kept[h] = 1; q[++nq] = h } }
+function skipchr(s, i, n, c) { while (i <= n) { c = substr(s, i++, 1); if (c == "\134") i++; else if (c == "'") break } return i }
+function skipstr(s, i, n, verb, interp, c, d) {
+  while (i <= n) {
+    c = substr(s, i, 1)
+    if (d) {
+      if (c == "\"") i = skipstr(s, i + 1, n, 0, 0)
+      else if (c == "'") i = skipchr(s, i + 1, n)
+      else { if (c == "{") d++; else if (c == "}") d--; i++ }
+    } else if (interp && c == "{") { if (substr(s, i + 1, 1) == "{") i += 2; else { d = 1; i++ } }
+    else if (c == "\"") { if (verb && substr(s, i + 1, 1) == "\"") i += 2; else return i + 1 }
+    else i += (c == "\134" && !verb) ? 2 : 1
+  }
+  if (verb) inv = 1
+  return i
+}
+function brk(s, n, i, c, o, k) {
+  n = length(s); i = 1
+  if (inv) { inv = 0; i = skipstr(s, 1, n, 1, 0) }
+  while (i <= n) {
+    if (incom) { k = index(substr(s, i), "*/"); if (!k) return o; i += k + 1; incom = 0; continue }
+    c = substr(s, i, 1); k = substr(s, i, 3)
+    if (k ~ /^\/\//) return o
+    if (k ~ /^\/[*]/) { incom = 1; i += 2 }
+    else if (c == "\"") i = skipstr(s, i + 1, n, 0, 0)
+    else if (c == "'") i = skipchr(s, i + 1, n)
+    else if (k ~ /^(@\$$|\$$@)"/) i = skipstr(s, i + 3, n, 1, 1)
+    else if (k ~ /^@"/) i = skipstr(s, i + 2, n, 1, 0)
+    else if (k ~ /^\$$"/) i = skipstr(s, i + 2, n, 0, 1)
+    else { if (c ~ /[(){}]/) o = o c; i++ }
+  }
+  return o
+}
+function pairs(L, n, BT, PT, j, k, c, t) {
+  incom = inv = 0; sp["("] = sp["{"] = 0
+  for (j = 1; j <= n; j++) {
+    BT[j] = brk(L[j])
+    for (k = 1; k <= length(BT[j]); k++) {
+      c = substr(BT[j], k, 1)
+      if (c == "(" || c == "{") stk[c, ++sp[c]] = j
+      else if (sp[t = (c == ")" ? "(" : "{")]) { PT[j] = PT[j] " " stk[t, sp[t]]; PT[stk[t, sp[t]]] = PT[stk[t, sp[t]]] " " j; sp[t]-- }
+    }
+  }
+}
+function seq(BT, a, b, j, o) { for (j = a; j <= b; j++) o = o BT[j]; return o }
+function mates(PT, at, a, b, j, m, i, x) { for (j = a; j <= b; j++) { m = split(PT[j], x, " "); for (i = 1; i <= m; i++) if (x[i] in at) take(at[x[i]]) } }
+function usings(L, a, b, j) { for (j = a; j <= b; j++) if (L[j] !~ /^(\357\273\277)?[ \t]*using [^(]*;/) return 0; return 1 }
+function emit(L, a, b, j) { for (j = a; j <= b; j++) { printf "%s%s", sep, L[j] > out; sep = "\n" } }
+FILENAME == ARGV[1] { if ($$1 != "none") changed[$$1] = 1; next }
+FILENAME == ARGV[2] {
+  if ($$0 !~ /^[0-9]/) next
+  match($$0, /[acd]/); op = substr($$0, RSTART, 1)
+  n = split(substr($$0, 1, RSTART - 1), r, ","); a = r[1] + 0; b = r[n] + 0
+  n = split(substr($$0, RSTART + 1), r, ","); c = r[1] + 0; d = r[n] + 0
+  if (op == "a") b = a++
+  if (op == "d") d = c++
+  H++; ws[H] = a; we[H] = b; cs[H] = c; ce[H] = d
+  for (j = a; j <= b; j++) wh[j] = H
+  for (j = c; j <= d; j++) ch[j] = H
+  next
+}
+FILENAME == ARGV[3] { w[++nw] = $$0; next }
+{ cc[++nc] = $$0 }
+END {
+  for (h = 1; h <= H; h++) for (j = ws[h] - 1; j <= we[h] + 1; j++) if (j in changed) { take(h); break }
+  if (nq) for (h = 1; h <= H; h++) if (usings(w, ws[h], we[h]) && usings(cc, cs[h], ce[h])) take(h)
+  if (nq) { pairs(w, nw, wb, wp); pairs(cc, nc, cb, cp) }
+  for (k = 1; k <= nq; k++) {
+    h = q[k]
+    if (seq(cb, cs[h], ce[h]) != seq(wb, ws[h], we[h])) { mates(cp, ch, cs[h], ce[h]); mates(wp, wh, ws[h], we[h]) }
+  }
+  p = 1
+  for (h = 1; h <= H; h++) {
+    emit(w, p, ws[h] - 1)
+    if (h in kept) emit(cc, cs[h], ce[h]); else emit(w, ws[h], we[h])
+    p = we[h] + 1
+  }
+  emit(w, p, nw)
+  close(out)
+  print (nq + 0) " " (H - nq)
+}
 endef
-export _JB_SCOPE_AWK
+export _KEEP_HUNKS_AWK
 
 # Optimize-usings deletes live usings when a reference doesn't resolve or match the code, hence the compile first.
 # jb runs --no-build after msbuild's restore: jb's own restore can hang "Building solution" forever.
 # One jb pass isn't always a fixed point (nested redundant parentheses), so the files it changed get a second.
-# jb takes whole files, so for cleanup-changed keep sends a file back when jb changed it off the lines changed against HEAD.
+# jb takes whole files, so for cleanup-changed settle keeps only the hunks the changed lines need, or the originals if that doesn't compile.
 _JB_CLEAN = \
-	if ! $(_MSBUILD_CMD) "$$t" -restore -t:Compile $(MSBUILD_FLAGS) -p:SkipInstall=true < /dev/null > "$$JBLOG/check" 2>&1; then \
+	compile() { $(_MSBUILD_CMD) "$$t" -restore -t:Compile $(MSBUILD_FLAGS) -p:SkipInstall=true < /dev/null > "$$JBLOG/check" 2>&1 && return 0; \
 	  errs=$$(grep -E '(error [A-Z]+[0-9]+|warning (MSB3245|BRO000[123])):' "$$JBLOG/check" | sed 's/^ *//' | sort -u); \
 	  if [ -n "$$errs" ]; then printf '%s\n' "$$errs"; else tail -n 20 "$$JBLOG/check"; fi; \
-	  echo "Error: $$t does not restore or compile against its references, so cleanup could delete live using lines; fix the above and rerun."; \
-	  exit 1; \
-	fi; \
+	  return 1; }; \
+	compile || { echo "Error: $$t does not restore or compile against its references, so cleanup could delete live using lines; fix the above and rerun."; exit 1; }; \
 	if [ -n "$$INCL" ]; then printf '%s\n' "$$INCL" | tr ';' '\n'; \
 	else (cd "$$dir" && find . -name '*.cs' -type f ! -path '*/obj/*' ! -path '*/bin/*' | sed 's|^\./||'); fi > "$$JBLOG/files"; \
 	snap() { (cd "$$dir" && tr '\n' '\0' < "$$JBLOG/files" | xargs -0 cksum); }; \
-	keep() { [ -n "$$INCL" ] || return 0; while IFS= read -r f; do \
+	keep() { : > "$$JBLOG/cut"; [ -n "$$INCL" ] || return 0; while IFS= read -r f; do \
 	  cmp -s "$$JBLOG/pre/$$f" "$$dir/$$f" && continue; \
 	  LC_ALL=C awk -F'\t' -v f="$$f" '$$1 == f { print $$2 }' "$$JBLOG/lines" > "$$JBLOG/nums"; \
 	  [ -s "$$JBLOG/nums" ] || continue; \
-	  v=$$(diff -a --strip-trailing-cr --old-line-format="-%l%c'\012'" --new-line-format="+%l%c'\012'" \
-	    --unchanged-line-format=" %l%c'\012'" "$$JBLOG/pre/$$f" "$$dir/$$f" | LC_ALL=C awk "$$_JB_SCOPE_AWK" "$$JBLOG/nums" -); \
-	  [ "$$v" = keep ] && continue; \
-	  cp "$$JBLOG/pre/$$f" "$$dir/$$f"; \
-	  if [ "$$dir" = . ]; then printf '%s\n' "$$f"; else printf '%s/%s\n' "$$dir" "$$f"; fi >> "$$JBLOG/reverted"; \
+	  { cat "$$JBLOG/pre/$$f"; echo; } > "$$JBLOG/w"; { cat "$$dir/$$f"; echo; } > "$$JBLOG/c"; \
+	  diff -a --strip-trailing-cr "$$JBLOG/w" "$$JBLOG/c" > "$$JBLOG/hunks"; \
+	  r=$$(LC_ALL=C awk -v BINMODE=3 -v out="$$JBLOG/kept" "$$_KEEP_HUNKS_AWK" "$$JBLOG/nums" "$$JBLOG/hunks" "$$JBLOG/w" "$$JBLOG/c") \
+	    && [ -n "$$r" ] || { echo "Error: could not filter jb's changes to $$f, which keeps all of them."; exit 1; }; \
+	  case "$$r" in *" 0") continue;; "0 "*) cp "$$JBLOG/pre/$$f" "$$dir/$$f";; *) cp "$$JBLOG/kept" "$$dir/$$f";; esac; \
+	  printf '%s\n' "$$f" >> "$$JBLOG/cut"; \
 	done < "$$JBLOG/files"; }; \
+	named() { while IFS= read -r f; do if [ "$$dir" = . ]; then printf '%s\n' "$$f"; else printf '%s/%s\n' "$$dir" "$$f"; fi; done < "$$JBLOG/cut" >> "$$JBLOG/$$1"; }; \
+	settle() { keep; [ -s "$$JBLOG/cut" ] || return 0; \
+	  if compile; then named partial; return 0; fi; \
+	  while IFS= read -r f; do cp "$$JBLOG/pre/$$f" "$$dir/$$f"; done < "$$JBLOG/cut"; \
+	  named reverted; : > "$$JBLOG/failed"; }; \
 	jbrun() { { $(JB) cleanupcode "$$t" --no-build --properties=Configuration=Release --settings="$(CLEANUP_SETTINGS)" \
 	  --profile="$(CLEANUP_PROFILE)" $(_CLEANUP_EXCLUDE_FLAG) "$$@" < /dev/null 2>&1; echo $$? > "$$JBLOG/rc"; } | tee "$$JBLOG/out"; \
 	  return "$$(cat "$$JBLOG/rc")"; }; \
 	if [ -n "$$INCL" ]; then \
 	  (cd "$$dir" && git -c core.quotePath=false diff -U0 -M --raw --no-color --no-ext-diff --relative \
-	    --src-prefix=a/ --dst-prefix=b/ HEAD -- '*.cs') | LC_ALL=C awk "$$_CHANGED_LINES_AWK" > "$$JBLOG/lines"; \
+	    --src-prefix=a/ --dst-prefix=b/ "$$B" -- '*.cs') | LC_ALL=C awk -v BINMODE=3 "$$_CHANGED_LINES_AWK" > "$$JBLOG/lines"; \
 	  rm -rf "$$JBLOG/pre"; mkdir "$$JBLOG/pre"; \
 	  (cd "$$dir" && tr '\n' '\0' < "$$JBLOG/files" | xargs -0 cp --parents -t "$$JBLOG/pre"); \
 	fi; \
 	snap > "$$JBLOG/before"; \
 	if [ -n "$$INCL" ]; then jbrun --include="$$INCL"; else jbrun; fi || { \
-	  [ -n "$$INCL" ] && grep -q 'No items were found to cleanup' "$$JBLOG/out" || { keep; exit 1; }; \
+	  [ -n "$$INCL" ] && grep -q 'No items were found to cleanup' "$$JBLOG/out" || { settle; exit 1; }; \
 	  echo "jb found nothing to clean in $$t: no project there compiles these files."; continue; }; \
 	CHANGED=$$(snap | diff "$$JBLOG/before" - | sed -n 's/^> //p' | cut -d' ' -f3- | paste -sd';' -); \
 	if [ -n "$$CHANGED" ]; then \
 	  echo "Second pass over the files the first pass changed..."; \
-	  jbrun --include="$$CHANGED" || { keep; exit 1; }; \
+	  jbrun --include="$$CHANGED" || { settle; exit 1; }; \
 	fi; \
-	keep
+	settle
 
 .PHONY: cleanup
 cleanup:
@@ -420,7 +499,12 @@ cleanup-changed:
 	$(_CHECK_SETTINGS)
 	$(_CLEANUP_PREFLIGHT)
 	@git rev-parse --verify -q HEAD >/dev/null || { echo "Error: cleanup-changed compares against HEAD, so it needs a git repository with a commit."; exit 1; }
-	@FILES=$$({ git -c core.quotePath=false diff --name-only --diff-filter=ACMR HEAD -- '*.cs'; \
+	@B=HEAD; \
+	if [ -n "$(BASE)" ]; then \
+	  git rev-parse --verify -q "$(BASE)^{commit}" >/dev/null || { echo "Error: BASE=$(BASE) is not a commit."; exit 1; }; \
+	  B=$$(git merge-base "$(BASE)" HEAD) || { echo "Error: $(BASE) and HEAD have no merge base."; exit 1; }; \
+	fi; \
+	FILES=$$({ git -c core.quotePath=false diff --name-only --diff-filter=ACMR "$$B" -- '*.cs'; \
 	  git -c core.quotePath=false ls-files --others --exclude-standard -- '*.cs'; } | sort -u); \
 	if [ -z "$$FILES" ]; then \
 	  echo "No changed .cs files."; \
@@ -463,10 +547,15 @@ cleanup-changed:
 	  echo "Cleaning up changed files in $$t..."; \
 	  $(_JB_CLEAN); \
 	done; rc=$$?; \
+	[ -e "$$JBLOG/failed" ] && rc=1; \
+	cmd="make cleanup$(if $(_PROJECT_TABLE), PROJECT=$${STRICT:-<name>})"; \
+	if [ -s "$$JBLOG/partial" ]; then \
+	  while IFS= read -r p; do printf "%s: cleaned the changed lines and left jb's other changes out\n" "$$p"; done < "$$JBLOG/partial"; \
+	  echo "To take the rest, run '$$cmd' on its own as a formatting-only change."; \
+	fi; \
 	if [ -s "$$JBLOG/reverted" ]; then \
-	  while IFS= read -r p; do printf "%s: left as it was, because jb also changed lines this change doesn't touch\n" "$$p"; done < "$$JBLOG/reverted"; \
-	  cmd="make cleanup$(if $(_PROJECT_TABLE), PROJECT=$${STRICT:-<name>})"; \
-	  echo "To clean them, run '$$cmd' on its own as a formatting-only change, or format the changed lines by hand."; \
+	  while IFS= read -r p; do printf "%s: left as it was, because keeping only the changed lines' cleanup didn't compile\n" "$$p"; done < "$$JBLOG/reverted"; \
+	  echo "Format their changed lines by hand, or take the whole files through '$$cmd' on its own as a formatting-only change."; \
 	fi; \
 	exit $$rc
 
@@ -499,7 +588,7 @@ help:
 	@echo "  make clean              Clean build artifacts"
 	@echo "  make rebuild            Clean, then build all projects"
 	@echo "  make cleanup            Run ReSharper code cleanup on all code$(if $(_PROJECT_TABLE), (needs PROJECT=<name> or ALL=1))"
-	@echo "  make cleanup-changed    Clean up git-changed files, leaving any it would change beyond the changed lines"
+	@echo "  make cleanup-changed    Clean up the git-changed lines, leaving jb's other changes out"
 ifdef COMPAT_PROJECT
 	@echo "  make compat-check       Build without installing, then report the published mods this build breaks"
 endif
@@ -516,6 +605,7 @@ endif
 	@echo "  LAUNCH_ARGS=\"...\"       Forward extra args to the launch command"
 	@echo "  PROJECT=<name>          Scope cleanup to one project (AUTO_DISCOVER or PROJECTS)"
 	@echo "  ALL=1                   Let an unscoped make cleanup touch every project (AUTO_DISCOVER or PROJECTS)"
+	@echo "  BASE=<ref>              Make cleanup-changed take the changes since the branch left <ref>, committed ones included"
 	@echo "  EXCLUDE=<name>          Skip a project (AUTO_DISCOVER); adds to the repo's list when the repo sets it with override EXCLUDE +="
 	@echo "  MSBUILD=<path>          MSBuild to use; a command with arguments works too: MSBUILD=\"dotnet msbuild -restore\""
 ifdef COMPAT_PROJECT
