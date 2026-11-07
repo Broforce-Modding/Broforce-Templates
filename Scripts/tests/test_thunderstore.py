@@ -1,4 +1,5 @@
 """Tests for thunderstore module - version parsing, validation, dependencies."""
+import errno
 import http.client
 import json
 import os
@@ -930,6 +931,19 @@ class TestPackageAssembly:
         do_package(project, non_interactive=True)
         assert "older than the build output" in capsys.readouterr().out
 
+    def test_newer_source_file_warns(self, packageable_project, capsys):
+        project, _ = packageable_project
+        installed = os.path.join(project.project_dir, "_ModContent", "MyMod.dll")
+        source = os.path.join(project.project_dir, "Main.cs")
+        with open(source, "w") as f:
+            f.write("class Main {}")
+        os.utime(installed, (1000, 1000))
+        os.utime(source, (2000, 2000))
+        do_package(project, non_interactive=True)
+        out = capsys.readouterr().out
+        assert "source files changed after MyMod.dll was built" in out
+        assert "older than the build output" not in out
+
     def test_install_folder_name_from_csproj(self, packageable_project):
         project, _ = packageable_project
         with open(os.path.join(project.project_dir, "MyMod.csproj"), "w") as f:
@@ -985,6 +999,53 @@ class TestPackageInputs:
             assert "CHANGELOG.md" not in z.namelist()
             assert "manifest.json" in z.namelist()
         assert "no Changelog.md" in capsys.readouterr().out
+
+
+class TestPackageWriteFailures:
+    @staticmethod
+    def _fail_write_to(monkeypatch, target):
+        real = thunderstore.write_json_file
+
+        def failing(path, data):
+            if os.path.abspath(path) == os.path.abspath(target):
+                raise PermissionError(errno.EACCES, "Permission denied", path)
+            real(path, data)
+
+        monkeypatch.setattr(thunderstore, "write_json_file", failing)
+
+    def test_manifest_write_failure_is_an_error_line(self, packageable_project, monkeypatch, capsys):
+        project, _ = packageable_project
+        manifest = os.path.join(project.get_releases_path(), "manifest.json")
+        self._fail_write_to(monkeypatch, manifest)
+        with pytest.raises(typer.Exit) as excinfo:
+            do_package(project, non_interactive=True)
+        assert excinfo.value.exit_code == 1
+        assert f"Error: {manifest}: Permission denied" in capsys.readouterr().out
+
+    def test_version_file_write_failure_is_an_error_line(self, packageable_project, monkeypatch, capsys):
+        project, changelog = packageable_project
+        changelog.write_text("## v1.1.0 (unreleased)\n- x\n", encoding="utf-8")
+        info = os.path.join(project.project_dir, "_ModContent", "Info.json")
+        self._fail_write_to(monkeypatch, info)
+        with pytest.raises(typer.Exit) as excinfo:
+            do_package(project, non_interactive=True)
+        assert excinfo.value.exit_code == 1
+        assert f"Error: {info}: Permission denied" in capsys.readouterr().out
+
+    def test_changelog_write_failure_is_an_error_line(self, packageable_project, monkeypatch, capsys):
+        project, changelog = packageable_project
+        real_open = open
+
+        def failing_open(file, mode="r", *args, **kwargs):
+            if os.path.abspath(str(file)) == os.path.abspath(str(changelog)) and "w" in mode:
+                raise PermissionError(errno.EACCES, "Permission denied", str(file))
+            return real_open(file, mode, *args, **kwargs)
+
+        monkeypatch.setattr("builtins.open", failing_open)
+        with pytest.raises(typer.Exit) as excinfo:
+            do_package(project, non_interactive=True)
+        assert excinfo.value.exit_code == 1
+        assert f"Error: {changelog}: Permission denied" in capsys.readouterr().out
 
 
 class TestPackageWritesOnlyWhenGoingAhead:

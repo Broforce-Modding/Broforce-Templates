@@ -1,4 +1,5 @@
 """Thunderstore API integration and packaging."""
+import contextlib
 import filecmp
 import fnmatch
 import http.client
@@ -90,6 +91,23 @@ class DependencyVersionsUnavailable(Exception):
             f"Could not reach Thunderstore and no cached versions exist for: "
             f"{', '.join(packages)}. Run 'bt deps --refresh' once while online."
         )
+
+
+def os_error_text(exc: OSError) -> str:
+    names = str(exc.filename or 'file operation')
+    if exc.filename2:
+        names += f" -> {exc.filename2}"
+    return f"{names}: {exc.strerror or exc}"
+
+
+@contextlib.contextmanager
+def exit_on_os_error():
+    """Report an OSError as an Error line naming the file and exit 1; also usable as a decorator."""
+    try:
+        yield
+    except OSError as e:
+        print(f"{Colors.FAIL}Error: {os_error_text(e)}{Colors.ENDC}")
+        raise typer.Exit(1)
 
 
 def fail_dependency_versions(exc: DependencyVersionsUnavailable) -> None:
@@ -1102,6 +1120,7 @@ def _zip_tree(source_dir: str, zip_path: str) -> None:
                 zipf.write(file_path, os.path.relpath(file_path, source_dir))
 
 
+@exit_on_os_error()
 def do_package(
     project: Project,
     version_override: Optional[str] = None,

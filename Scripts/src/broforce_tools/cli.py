@@ -59,6 +59,7 @@ from .thunderstore import (
     add_changelog_entry,
     check_missing_required,
     clear_cache,
+    exit_on_os_error,
     fail_dependency_versions,
     do_init_thunderstore,
     do_package,
@@ -182,7 +183,8 @@ def _run_batch(projects: list[Project], action, failures: Optional[list[str]] = 
         if len(projects) > 1:
             print(f"\n{Colors.HEADER}{'='*50}{Colors.ENDC}")
         try:
-            action(project, **kwargs)
+            with exit_on_os_error():
+                action(project, **kwargs)
         except PromptCancelled:
             print(f"\n{Colors.WARNING}Cancelled; {len(projects) - index - 1} project(s) not attempted{Colors.ENDC}")
             break
@@ -370,6 +372,7 @@ def _print_next_steps(output_repo_path: str, name: str, template_type: str, type
         print(f"  {number}. {step}")
 
 
+@exit_on_os_error()
 def do_create_project(
     template_type: Optional[str],
     name: Optional[str],
@@ -609,15 +612,7 @@ def do_create_project(
     try:
         os.makedirs(newReleaseFolder, exist_ok=True)
         copyanything(templatePath, newRepoPath, exclude_built=True)
-    except Exception as e:
-        print(f"{Colors.FAIL}Error: Failed to copy template files: {_error_text(e)}{Colors.ENDC}")
-        if os.path.exists(newReleaseFolder):
-            shutil.rmtree(newReleaseFolder)
-        if os.path.exists(newRepoPath):
-            shutil.rmtree(newRepoPath)
-        raise typer.Exit(1)
 
-    try:
         rename_files(newRepoPath, source_template_name, newName)
         rename_files(newRepoPath, type_info["class_prefix"], newNameNoSpaces)
 
@@ -701,13 +696,15 @@ def do_create_project(
     except (SystemExit, typer.Exit):
         raise
     except Exception as e:
-        print(f"{Colors.FAIL}Error: Failed during file processing: {_error_text(e)}{Colors.ENDC}")
-        import traceback
-        traceback.print_exc()
         if os.path.exists(newReleaseFolder):
             shutil.rmtree(newReleaseFolder)
         if os.path.exists(newRepoPath):
             shutil.rmtree(newRepoPath)
+        if isinstance(e, OSError):
+            raise
+        print(f"{Colors.FAIL}Error: Failed during file processing: {_error_text(e)}{Colors.ENDC}")
+        import traceback
+        traceback.print_exc()
         raise typer.Exit(1)
 
 
@@ -921,6 +918,7 @@ def create(
 
 
 @app.command("init-thunderstore")
+@exit_on_os_error()
 def init_thunderstore_cmd(
     project_name: Optional[str] = typer.Argument(None, help="Project name (optional)", autocompletion=_complete_project_names_without_metadata),
     all_repos: bool = typer.Option(False, "--all-repos", help="Show projects from all configured repos"),
@@ -1163,6 +1161,7 @@ def unreleased(
 
 
 @app.command("compat-check")
+@exit_on_os_error()
 def compat_check(
     project_name: str = typer.Argument(..., help="The library project: RocketLib or BroMakerLib", autocompletion=_complete_project_names_with_metadata),
     corpus: Optional[list[str]] = typer.Option(None, "--corpus", help="Directory of <Namespace-Name>/<version>/ packages to use instead of downloading from Thunderstore (repeatable)"),
@@ -1315,6 +1314,7 @@ def _changelog_for_command(project_name, all_repos, non_interactive, usage: str)
 
 
 @changelog_app.command("edit")
+@exit_on_os_error()
 def changelog_edit(
     project_name: Optional[str] = typer.Argument(
         None,
@@ -1438,6 +1438,7 @@ def config_path():
 
 
 @config_app.command("edit")
+@exit_on_os_error()
 def config_edit():
     """Open config file in $EDITOR."""
     init_colors()

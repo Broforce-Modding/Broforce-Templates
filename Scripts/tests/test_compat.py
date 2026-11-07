@@ -9,8 +9,10 @@ from pathlib import Path
 
 import pytest
 import typer
+from typer.testing import CliRunner
 
 from broforce_tools import compat
+from broforce_tools.cli import app
 from broforce_tools.assembly import assembly_references, has_cli_header
 from broforce_tools.compat import (
     CompatError,
@@ -494,6 +496,23 @@ class TestErrors:
     def test_a_library_not_built_says_so(self, world, scans, capsys):
         os.remove(os.path.join(world.project.project_dir, "_ModContent", "BroMakerLib.dll"))
         self.expect_error(world, capsys, "Build the project first")
+
+    @pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory permissions")
+    def test_an_unwritable_cache_directory_ends_in_an_error_line(self, world, monkeypatch, tmp_path):
+        cache = tmp_path / "locked-cache"
+        cache.mkdir()
+        cache.chmod(0o555)
+        monkeypatch.setenv("BROFORCE_CACHE_DIR", str(cache))
+        monkeypatch.setattr(compat.shutil, "which", lambda name: f"/bin/{name}")
+        try:
+            result = CliRunner().invoke(app, ["compat-check", "BroMakerLib", "--corpus", str(world.corpus),
+                                              "--libs", str(world.libs)])
+        finally:
+            cache.chmod(0o755)
+        assert result.exit_code == 1, result.output
+        assert isinstance(result.exception, SystemExit), repr(result.exception)
+        assert f"Error: {cache / 'compat-runner'}" in result.output and "Permission denied" in result.output
+        assert "Traceback" not in result.output
 
     def test_with_a_missing_file(self, world, scans, capsys):
         self.expect_error(world, capsys, "no such file", with_dlls=["/absent/RocketLib.dll"])
