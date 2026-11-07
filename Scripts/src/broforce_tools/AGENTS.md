@@ -9,6 +9,7 @@
 - Running `bt` with no arguments opens a menu that calls the same functions as the commands, asking through `prompts` for what a command takes; add no interactive-only code path. `compat-check` is not in it.
 - Every prompt goes through `prompts` and passes a hint naming the flag or argument that answers it, printed when stdin is not a terminal.
 - `run()` sets stdout's `errors` to `replace`, so a character the console's code page can't encode prints as `?`. Every command calls `init_colors()`. Commands that write files run under `exit_on_os_error()`, as do `deps`, `unreleased`, `list`, `search`, `doctor`, `install` and `log`; `search` and `install` also turn `CommunityListingUnavailable` and `PackageDownloadFailed` into an `Error:` line and exit 1.
+- Copy a file out of the templates with `copy_file()` or `copyanything()`: the Nix `bt`'s templates are a read-only store copy, and `shutil.copy`/`copy2` carry that mode into the user's repo.
 - A new command or flag goes into both completion scripts in `Scripts/completions/`. A user-facing feature or an installation or config change updates the README.
 
 ## JSON output
@@ -94,6 +95,7 @@
 
 - `bt compat-check PROJECT` names the published Thunderstore mods a build of BroMakerLib or RocketLib breaks; a second scan with the published copy of the library separates what this build breaks from what was already broken. Exit 0 when nothing new breaks, 1 when something does or the check can't run.
 - The C# 5 runner in this folder is compiled on first use into `<cache_dir>/compat-runner/<source sha>/` and calls `RocketLib.Utils.ReferenceScanner` by reflection through `Assembly.GetType`, never `GetTypes()`, which throws on RocketLib's Unity types.
+- The corpus takes every package that declares any dependency, and DLLs are picked by AssemblyRef, never by declared dependency: a mod can reference RocketLib or BroMakerLib without declaring its package.
 
 ## Adding things
 
