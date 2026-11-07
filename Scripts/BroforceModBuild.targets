@@ -460,6 +460,10 @@ if [ -f "%24DIR/.install-manifest" ] &amp;&amp; cmp -s "%24DIR/.install-manifest
   while IFS= read -r f; do cmp -s "%24STG/%24f" "%24DIR/%24f" || { same=; break; }; done &lt; "%24STG/.install-manifest"
 fi
 if [ -n "%24same" ]; then
+  # buildId changes only when the installed bytes do; readers compare it to spot a new build
+  id=%24(grep -o '"buildId"[^,]*' "%24DIR/.build-stamp.json" 2&gt;/dev/null | head -n 1)
+  [ -z "%24id" ] || sed -i 's|"buildId"[^,]*|'"%24id"'|' "%24STG/.build-stamp.json"
+  mv "%24STG/.build-stamp.json" "%24DIR/.build-stamp.json"
   rm -rf "%24STG"
 else
   if [ -d "%24DIR" ]; then

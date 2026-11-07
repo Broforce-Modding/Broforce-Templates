@@ -319,9 +319,40 @@ _RESOLVE_CLEANUP_TARGETS = while IFS= read -r f; do \
 	  esac; \
 	done
 
+# git diff --raw -U0 to "<path><TAB><line>" for the lines changed against HEAD. The raw "none" entry
+# tells a file with no line changes (a pure rename) from one new to git, which has no entry at all.
+define _CHANGED_LINES_AWK
+skip > 0 { c = substr($$0, 1, 1); if (c == "+" || c == "-") skip--; next }
+/^:/ { n = split($$0, f, "\t"); print f[n] "\tnone"; next }
+/^[+][+][+] / { path = substr($$0, 7); sub(/\t$$/, "", path); next }
+/^@@ / {
+  n = split(substr($$2, 2), r, ","); b = (n > 1 ? r[2] : 1) + 0
+  n = split(substr($$3, 2), r, ","); c = r[1] + 0; d = (n > 1 ? r[2] : 1) + 0
+  skip = b + d
+  if (d == 0) { print path "\t" c; print path "\t" (c + 1) }
+  for (i = 0; i < d; i++) print path "\t" (c + i)
+}
+endef
+export _CHANGED_LINES_AWK
+
+# jb's edits come in syntactic pairs (a brace pair, a using a rewritten line needs), so a file takes all of them or none:
+# prints keep when every hunk touches or borders a changed line or holds only usings, else revert.
+define _JB_SCOPE_AWK
+function settle() { if (open && (!any || !(ok || usings || (line + 1) in changed))) bad = 1; open = 0 }
+NR == FNR { if ($$1 != "none") { changed[$$1] = 1; any = 1 }; next }
+{ tag = substr($$0, 1, 1) }
+tag == " " { settle(); line++; next }
+!open { open = 1; ok = line in changed; usings = 1 }
+tag == "-" { line++; if (line in changed) ok = 1 }
+substr($$0, 2) !~ /^(\357\273\277)?[ \t]*using [^(]*;/ { usings = 0 }
+END { settle(); print bad ? "revert" : "keep" }
+endef
+export _JB_SCOPE_AWK
+
 # Optimize-usings deletes live usings when a reference doesn't resolve or match the code, hence the compile first.
 # jb runs --no-build after msbuild's restore: jb's own restore can hang "Building solution" forever.
 # One jb pass isn't always a fixed point (nested redundant parentheses), so the files it changed get a second.
+# jb takes whole files, so for cleanup-changed keep sends a file back when jb changed it off the lines changed against HEAD.
 _JB_CLEAN = \
 	if ! $(_MSBUILD_CMD) "$$t" -restore -t:Compile $(MSBUILD_FLAGS) -p:SkipInstall=true < /dev/null > "$$JBLOG/check" 2>&1; then \
 	  errs=$$(grep -E '(error [A-Z]+[0-9]+|warning (MSB3245|BRO000[123])):' "$$JBLOG/check" | sed 's/^ *//' | sort -u); \
@@ -332,18 +363,35 @@ _JB_CLEAN = \
 	if [ -n "$$INCL" ]; then printf '%s\n' "$$INCL" | tr ';' '\n'; \
 	else (cd "$$dir" && find . -name '*.cs' -type f ! -path '*/obj/*' ! -path '*/bin/*' | sed 's|^\./||'); fi > "$$JBLOG/files"; \
 	snap() { (cd "$$dir" && tr '\n' '\0' < "$$JBLOG/files" | xargs -0 cksum); }; \
+	keep() { [ -n "$$INCL" ] || return 0; while IFS= read -r f; do \
+	  cmp -s "$$JBLOG/pre/$$f" "$$dir/$$f" && continue; \
+	  LC_ALL=C awk -F'\t' -v f="$$f" '$$1 == f { print $$2 }' "$$JBLOG/lines" > "$$JBLOG/nums"; \
+	  [ -s "$$JBLOG/nums" ] || continue; \
+	  v=$$(diff -a --strip-trailing-cr --old-line-format="-%l%c'\012'" --new-line-format="+%l%c'\012'" \
+	    --unchanged-line-format=" %l%c'\012'" "$$JBLOG/pre/$$f" "$$dir/$$f" | LC_ALL=C awk "$$_JB_SCOPE_AWK" "$$JBLOG/nums" -); \
+	  [ "$$v" = keep ] && continue; \
+	  cp "$$JBLOG/pre/$$f" "$$dir/$$f"; \
+	  if [ "$$dir" = . ]; then printf '%s\n' "$$f"; else printf '%s/%s\n' "$$dir" "$$f"; fi >> "$$JBLOG/reverted"; \
+	done < "$$JBLOG/files"; }; \
 	jbrun() { { $(JB) cleanupcode "$$t" --no-build --properties=Configuration=Release --settings="$(CLEANUP_SETTINGS)" \
 	  --profile="$(CLEANUP_PROFILE)" $(_CLEANUP_EXCLUDE_FLAG) "$$@" < /dev/null 2>&1; echo $$? > "$$JBLOG/rc"; } | tee "$$JBLOG/out"; \
 	  return "$$(cat "$$JBLOG/rc")"; }; \
+	if [ -n "$$INCL" ]; then \
+	  (cd "$$dir" && git -c core.quotePath=false diff -U0 -M --raw --no-color --no-ext-diff --relative \
+	    --src-prefix=a/ --dst-prefix=b/ HEAD -- '*.cs') | LC_ALL=C awk "$$_CHANGED_LINES_AWK" > "$$JBLOG/lines"; \
+	  rm -rf "$$JBLOG/pre"; mkdir "$$JBLOG/pre"; \
+	  (cd "$$dir" && tr '\n' '\0' < "$$JBLOG/files" | xargs -0 cp --parents -t "$$JBLOG/pre"); \
+	fi; \
 	snap > "$$JBLOG/before"; \
 	if [ -n "$$INCL" ]; then jbrun --include="$$INCL"; else jbrun; fi || { \
-	  [ -n "$$INCL" ] && grep -q 'No items were found to cleanup' "$$JBLOG/out" || exit 1; \
+	  [ -n "$$INCL" ] && grep -q 'No items were found to cleanup' "$$JBLOG/out" || { keep; exit 1; }; \
 	  echo "jb found nothing to clean in $$t: no project there compiles these files."; continue; }; \
 	CHANGED=$$(snap | diff "$$JBLOG/before" - | sed -n 's/^> //p' | cut -d' ' -f3- | paste -sd';' -); \
 	if [ -n "$$CHANGED" ]; then \
 	  echo "Second pass over the files the first pass changed..."; \
-	  jbrun --include="$$CHANGED" || exit 1; \
-	fi
+	  jbrun --include="$$CHANGED" || { keep; exit 1; }; \
+	fi; \
+	keep
 
 .PHONY: cleanup
 cleanup:
@@ -414,7 +462,13 @@ cleanup-changed:
 	  INCL=$$(echo "$$SCOPED" | paste -sd';' -); \
 	  echo "Cleaning up changed files in $$t..."; \
 	  $(_JB_CLEAN); \
-	done
+	done; rc=$$?; \
+	if [ -s "$$JBLOG/reverted" ]; then \
+	  while IFS= read -r p; do printf "%s: left as it was, because jb also changed lines this change doesn't touch\n" "$$p"; done < "$$JBLOG/reverted"; \
+	  cmd="make cleanup$(if $(_PROJECT_TABLE), PROJECT=$${STRICT:-<name>})"; \
+	  echo "To clean them, run '$$cmd' on its own as a formatting-only change, or format the changed lines by hand."; \
+	fi; \
+	exit $$rc
 
 ifdef COMPAT_PROJECT
 BT ?= bt
@@ -445,7 +499,7 @@ help:
 	@echo "  make clean              Clean build artifacts"
 	@echo "  make rebuild            Clean, then build all projects"
 	@echo "  make cleanup            Run ReSharper code cleanup on all code$(if $(_PROJECT_TABLE), (needs PROJECT=<name> or ALL=1))"
-	@echo "  make cleanup-changed    Run ReSharper code cleanup on git-changed files"
+	@echo "  make cleanup-changed    Clean up git-changed files, leaving any it would change beyond the changed lines"
 ifdef COMPAT_PROJECT
 	@echo "  make compat-check       Build without installing, then report the published mods this build breaks"
 endif

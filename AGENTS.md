@@ -13,7 +13,7 @@ From the root of a repo that uses this build system:
 - `make <target> INSTALL=no` skips installing to the game.
 - `make <target> LAUNCH_ARGS="..."` forwards args to the launch command.
 - `make clean` and `make rebuild`.
-- `make cleanup-changed` runs ReSharper code cleanup on the C# files git reports as changed. It picks the project automatically when all the changes are in one, and `PROJECT=<target>` scopes it.
+- `make cleanup-changed` runs ReSharper code cleanup on the C# files git reports as changed, leaving any file it would change beyond the changed lines. It picks the project automatically when all the changes are in one, and `PROJECT=<target>` scopes it.
 - `make help` lists the targets.
 - From a project directory, `make -C .. <target>`.
 
