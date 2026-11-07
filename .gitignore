@@ -436,8 +436,10 @@ Releases/**/*.dll
 # Claude
 CLAUDE.md
 CLAUDE*.md
-.claude
 *.claude*
+**/.claude/*
+!**/.claude/
+!**/.claude/skills/
 .serena
 **/.serena
 
