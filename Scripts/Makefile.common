@@ -1,6 +1,7 @@
 # Makefile.common - Shared build infrastructure for Broforce mods
 # Source: Broforce-Templates/Scripts/Makefile.common
-# Synced to repos via sync-targets.sh
+# Synced to repos via sync.py
+# Revision: 1
 
 # Required variables (must be set before including this file):
 #   PROJECT_NAME  - Display name for help text
@@ -61,15 +62,21 @@ IS_WSL := $(shell grep -qi microsoft /proc/version 2>/dev/null && echo 1)
 ifdef IS_WSL
     # WSL: Use Windows MSBuild via /mnt/c path (override if your VS installation differs)
     MSBUILD ?= /mnt/c/Program Files/Microsoft Visual Studio/2022/Community/MSBuild/Current/Bin/MSBuild.exe
+    _RESTORE_FLAG := -restore
+else ifeq ($(OS),Windows_NT)
+    # Windows: the recipes need a POSIX shell (Git Bash, MSYS2), where a bare msbuild names the MSBuild folder beside MSBuild.exe
+    MSBUILD ?= msbuild.exe
+    _RESTORE_FLAG := -restore
 else
-    # Native Linux/macOS/Windows: Use msbuild from PATH. On Windows the recipes need a POSIX shell (Git Bash, MSYS2)
+    # Native Linux/macOS: Use msbuild from PATH
     MSBUILD ?= msbuild
 endif
 
 _MSBUILD_CMD := $(if $(wildcard $(subst $(_space),\ ,$(MSBUILD))),"$(MSBUILD)",$(MSBUILD))
 
 # Dash switches: MSYS (Git Bash) rewrites a native program's /p:... or /nologo argument as a path
-MSBUILD_FLAGS := -p:Configuration=Release -verbosity:minimal -nologo
+# Visual Studio's MSBuild finds the .NET 3.5 reference assemblies only through the restored PackageReference; a repeated -restore is allowed
+MSBUILD_FLAGS := $(strip -p:Configuration=Release -verbosity:minimal -nologo $(_RESTORE_FLAG))
 
 # $(call _MSB,<msbuild arguments>) - one msbuild run; a failure ends the recipe
 _MSB = $(_MSBUILD_CMD) $(1) || exit $$?

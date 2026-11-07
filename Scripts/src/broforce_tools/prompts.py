@@ -4,12 +4,15 @@ from typing import Any, Optional
 import questionary
 import typer
 
+from . import output
 from .colors import Colors
 
 Choice = questionary.Choice
 
 
 def has_terminal() -> bool:
+    if output.json_mode():
+        return False
     try:
         return sys.stdin.isatty()
     except (AttributeError, ValueError):
@@ -44,3 +47,8 @@ def text(message: str, hint: str, **kwargs: Any) -> Optional[str]:
 def confirm(message: str, hint: str, default: bool = True) -> Optional[bool]:
     _require(message, hint)
     return questionary.confirm(message, default=default).ask()
+
+
+def autocomplete(message: str, choices: list[str], hint: str, **kwargs: Any) -> Optional[str]:
+    _require(message, hint)
+    return questionary.autocomplete(message, choices=choices, **kwargs).ask()

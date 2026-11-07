@@ -4,68 +4,29 @@ Templates and tools for creating Broforce mods and custom bros.
 
 ## Setup
 
-Create a props file to configure paths for the build system.
+Create a props file to configure paths for the build system. `bt init-repo` writes one for you, or you can make it by hand with one of the options below.
 
 ### Option 1: LocalBroforcePath.props (per-repo)
-Copy `Scripts/LocalBroforcePath.example.props` to your repo's root directory as `LocalBroforcePath.props` and edit it:
-```xml
-<?xml version="1.0" encoding="utf-8"?>
-<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+Copy `Scripts/LocalBroforcePath.example.props` to your repo's root directory as `LocalBroforcePath.props` and set `BroforcePath` to your r2modman profile's `UMM` folder (or the game folder if you don't use r2modman). For the Default profile that's:
 
-  <!--
-    Copy this file to LocalBroforcePath.props in your repo root and configure for your system.
-    This file is git-ignored and contains your personal build settings.
-
-    Import chain: BroforceModBuild.targets imports BroforceGlobal.props from the repos
-    parent directory first, then LocalBroforcePath.props from the repo root. Settings here
-    override the global ones. Do not import BroforceGlobal.props from this file - the
-    targets file already does it, and a second import warns MSB4011 on every build.
-  -->
-
-  <PropertyGroup>
-
-    <!-- REQUIRED: Broforce installation directory - UPDATE THIS PATH -->
-    <!-- For Thunderstore/r2modman installs on Windows, replace YourName with your Windows username: -->
-    <BroforcePath>C:/Users/YourName/AppData/Roaming/r2modmanPlus-local/Broforce/profiles/Default/UMM</BroforcePath>
-
-    <!-- For Thunderstore/r2modman installs on Linux: -->
-    <!-- <BroforcePath>$(HOME)/.config/r2modmanPlus-local/Broforce/profiles/Default/UMM</BroforcePath> -->
-
-    <!-- For UMM installs without r2modman: -->
-    <!-- <BroforcePath>C:/Program Files (x86)/Steam/steamapps/common/Broforce</BroforcePath> -->
-
-    <!-- LibPath (uncomment to override - default points to BroforceMods/libs) -->
-    <!-- <LibPath>$(MSBuildThisFileDirectory)../BroforceMods/libs</LibPath> -->
-
-    <!-- BroMakerLibPath and RocketLibPath (uncomment only to override - by default the build looks
-         under BroforcePath/Mods for both the source-built and the Thunderstore layout) -->
-    <!-- <BroMakerLibPath>$(BroforcePath)/Mods/BroMaker-BroMaker/BroMakerLib/BroMakerLib.dll</BroMakerLibPath> -->
-    <!-- <RocketLibPath>$(BroforcePath)/Mods/RocketLib-RocketLib/RocketLib/RocketLib.dll</RocketLibPath> -->
-    <!-- If building from source repos: -->
-    <!-- <BroMakerLibPath>$(MSBuildThisFileDirectory)../Bro-Maker/BroMakerLib/_ModContent/BroMakerLib.dll</BroMakerLibPath> -->
-    <!-- <RocketLibPath>$(MSBuildThisFileDirectory)../RocketLib/RocketLib/_ModContent/RocketLib.dll</RocketLibPath> -->
-
-    <!-- Build Options (uncomment to override - values shown are defaults) -->
-    <!-- <CloseBroforceOnBuild>true</CloseBroforceOnBuild> -->
-    <!-- <LaunchBroforceOnBuild>false</LaunchBroforceOnBuild> -->
-    <!-- <UseHardLinksForInstall>false</UseHardLinksForInstall> (Windows only) -->
-    <!-- <VerboseBuildOutput>false</VerboseBuildOutput> -->
-
-  </PropertyGroup>
-</Project>
+```
+# Windows
+C:/Users/<you>/AppData/Roaming/r2modmanPlus-local/Broforce/profiles/Default/UMM
+# Linux
+$(HOME)/.config/r2modmanPlus-local/Broforce/profiles/Default/UMM
 ```
 
-### Option 2: BroforceGlobal.props (shared across repos)
-Create this file in your repos parent directory with the same structure.
+The other settings are in the example file, commented out with their defaults. Don't import `BroforceGlobal.props` from this file, the targets file already does and a second import warns MSB4011 on every build.
 
-See `Scripts/LocalBroforcePath.example.props` and `Scripts/BroforceGlobal.example.props` for templates.
+### Option 2: BroforceGlobal.props (shared across repos)
+Create this file in your repos parent directory with the same settings, starting from `Scripts/BroforceGlobal.example.props`. A repo's `LocalBroforcePath.props` overrides it.
 
 ### Extending the build on one machine
 You can add two more files next to `BroforceGlobal.props`, and every repo below that folder picks them up. `BroforceGlobal.targets` is imported at the very end of `BroforceModBuild.targets`, so it can override properties and redefine targets. `BroforceGlobal.mk` is included by `Makefile.common` once it has worked out its flags, so it can add to those and define extra make targets.
 
 ## broforce-tools
 
-Tool for creating projects, setting up Thunderstore metadata, and packaging mods.
+Tool for setting up repos, creating projects, setting up Thunderstore metadata, packaging mods and installing Thunderstore packages.
 
 ### Installation
 
@@ -152,9 +113,22 @@ Additional config file keys (edit manually or via NixOS module):
 - `repos` - Repositories to search for projects
 - `ignore` - Per-repo lists of project names to hide from selection menus
 
+### init-repo
+
+Sets up a new or existing repo for the build system. It writes the shared build files, a `Makefile`, `.gitignore` and `LocalBroforcePath.props`, and adds the repo to bt's config. It never overwrites a file.
+
+```bash
+bt init-repo
+bt init-repo ../MyMods --game-path "C:/Users/<you>/AppData/Roaming/r2modmanPlus-local/Broforce/profiles/Default/UMM"
+```
+
+- `--game-path PATH` - The game's `UMM` folder, used as `BroforcePath`. Defaults to r2modman's Default profile, otherwise it asks
+
+Then run `bt doctor` in the repo.
+
 ### create
 
-Create a new mod or bro project from templates.
+Create a new mod, bro, wardrobe or JSON bro project from templates.
 
 ```bash
 # Interactive
@@ -163,18 +137,47 @@ bt create
 # Command line
 bt create -t mod -n "My Mod" -a "YourName"
 bt create -t bro -n "My Bro" -a "YourName" -o "BroforceMods"
+bt create -t json-bro -n "My Bro" -a "YourName"
 ```
 
 Options:
-- `-t, --type` - Project type: `mod`, `bro`, or `wardrobe`
+- `-t, --type` - Project type: `mod`, `bro`, `wardrobe` or `json-bro`
 - `-n, --name` - Project name
 - `-a, --author` - Author name
 - `-o, --output-repo` - Target repository, a name under `repos_parent` or a path (defaults to current)
-- `-r, --with-rocketlib` - Add a RocketLib reference to a mod
+- `-r, --with-rocketlib` - Add a RocketLib reference to a mod or bro
 - `--no-thunderstore` - Don't offer to set up Thunderstore metadata
 - `-y, --non-interactive` - Don't prompt. Missing values come from the configured defaults or fail the command
+- `--game-path PATH` - `BroforcePath` for a repo new to the build system. Defaults to r2modman's Default profile, if it exists
 
-Creates source files and a Changelog.md in `Releases/<Name>/` (or `Release/<Name>/` when the repo only has a `Release` folder), then prints the steps to build and test it. A repo without `Scripts/BroforceModBuild.targets` also gets the shared build files (`Scripts/BroforceModBuild.targets`, `Scripts/Makefile.common`, `Scripts/BroforceMods.DotSettings`, `LocalBroforcePath.example.props`, `.editorconfig`) and a `Makefile`, each only if missing.
+Creates source files and a Changelog.md in `Releases/<Name>/` (or `Release/<Name>/` when the repo only has a `Release` folder), then prints the steps to build and test it. A mod or bro created in a repo without `Scripts/BroforceModBuild.targets` also gets the files `bt init-repo` writes, each only if missing.
+
+A JSON bro has no code and nothing to build. You define it in `<Name>.json` (the format is on [this Bro-Maker wiki page](https://github.com/Gorzontrok/Bro-Maker/wiki/Creating-a-Bro-Via-a-JSON-File)) and replace its placeholder sprites.
+
+### doctor
+
+Checks that the current repo is set up to build and prints the fix for each problem it finds. It doesn't change anything, and exits 1 if a check fails.
+
+```bash
+bt doctor
+```
+
+It reads the props files but not `BroforceGlobal.targets`, so it won't see paths you set there.
+
+### update-build-files
+
+Updates the current repo's shared build files from bt's copy, which is your Broforce-Templates checkout under `repos_parent` if you have one and otherwise the templates installed with bt.
+
+```bash
+bt update-build-files --dry-run
+bt update-build-files
+```
+
+- `--dry-run` - Print the diffs and write nothing
+- `--overwrite` - Also replace a file at the same revision whose content differs
+- `--force` - Write even when a file has uncommitted changes
+
+Without `--overwrite`, a file only gets replaced when bt's copy has a higher `Revision:` number.
 
 ### init-thunderstore
 
@@ -223,6 +226,13 @@ By default, the `(unreleased)` tag is removed from the source Changelog.md when 
 
 Output: `{Namespace}-{PackageName}-{Version}.zip` in the project's release folder.
 
+`--check` runs the same checks without packaging. It writes nothing and exits 1 if a check fails.
+
+```bash
+bt package "Project Name" --check
+bt package --check --all-repos
+```
+
 ### unreleased
 
 List projects with unreleased changelog entries and optionally package them.
@@ -232,7 +242,7 @@ bt unreleased              # Current repo only
 bt unreleased --all-repos  # All configured repos
 ```
 
-`--all-repos` works the same way on `init-thunderstore`, `package` and the `changelog` commands.
+`--all-repos` works the same way on `init-thunderstore`, `package`, `list` and the `changelog` commands.
 
 ### changelog
 
@@ -262,6 +272,50 @@ bt deps              # Show cached versions
 bt deps --refresh    # Force re-fetch from API
 ```
 
+### list
+
+Lists every project in the current repo, with or without Thunderstore metadata, one line each with its type, paths and versions.
+
+```bash
+bt list
+bt list --all-repos
+```
+
+### search
+
+Lists the Broforce packages on Thunderstore with their latest version, description and dependencies. Give it some text to only show packages whose name or description contains it.
+
+```bash
+bt search
+bt search rocketlib
+```
+
+### install
+
+Installs a Thunderstore package and its dependencies into an r2modman profile the way r2modman does, so r2modman can update or uninstall it later. If r2modman is open, the package shows up once you switch profiles.
+
+```bash
+bt install RocketLib-RocketLib
+bt install BroMaker-BroMaker --profile Testing
+```
+
+- `--version VERSION` - Version to install, the latest by default
+- `--profile NAME` - Install into this profile. Defaults to the one `BroforcePath` points to, or `Default`
+
+### log
+
+Prints Unity Mod Manager's `Log.txt` for the game at `BroforcePath`. It also prints where Unity's player log is, on stderr.
+
+```bash
+bt log --tail 50
+bt log --mod RocketLib -f
+```
+
+- `--tail N` - Only the last N lines
+- `--mod ID` - Only the lines the mod with this UMM `Id` logged, with their stack traces
+- `-f, --follow` - Keep printing new lines until Ctrl-C, across game restarts
+- `--profile NAME` - Read this r2modman profile's log instead
+
 ### compat-check
 
 Shows which published mods a fresh build of your library would break. It scans the published mods' DLLs for references into the library that your build no longer has, then repeats the scan against the published library, so the report separates mods this build breaks from mods that were already broken.
@@ -288,6 +342,8 @@ To run it with `make` in a repo that builds one solution, set `COMPAT_PROJECT :=
 
 A command that would prompt needs a terminal. Without one (stdin is a pipe or a file), it exits 1 and names the flag or argument that answers the prompt, so pass the project name, `-y`, or the flags it names. `bt changelog edit` and `bt config edit` don't open an editor then, so use `bt changelog add` and `bt config set` instead. Colors are off when stdout isn't a terminal or `NO_COLOR` is set.
 
+`--json` on `list`, `search`, `doctor`, `deps`, `unreleased` and `package` prints one JSON document on stdout, with everything else on stderr, and never prompts.
+
 ## Building Projects
 
 The build targets file (`BroforceModBuild.targets`) automatically:
@@ -296,7 +352,7 @@ The build targets file (`BroforceModBuild.targets`) automatically:
 - Installs to game directory on build
 - Optionally closes/launches Broforce
 
-Build in Visual Studio or with MSBuild.
+Build in Visual Studio or with MSBuild. On Windows, MSBuild run outside Visual Studio and `make` needs `-restore`, as in `msbuild -restore "<csproj>"`, or the build fails with MSB3644 and MSB3645. On Windows with only the .NET SDK installed, use `dotnet build "<csproj>"`, or `make <target> MSBUILD="dotnet msbuild -restore"`.
 
 ### Project Structure
 

@@ -4,8 +4,9 @@ version = "1.0.0"
 description = "Tool for creating Broforce mods and packaging for Thunderstore"
 requires-python = ">=3.9"
 dependencies = [
-    "typer[all]>=0.9.0",
+    "typer>=0.9.0",
     "questionary>=2.0.0",
+    "PyYAML>=5.1",
 ]
 
 [project.scripts]

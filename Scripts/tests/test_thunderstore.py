@@ -726,6 +726,7 @@ def packageable_bro(tmp_path, monkeypatch):
         encoding="utf-8",
     )
     (modcontent / "MyBro.dll").write_bytes(b"")
+    (project_dir / "MyBro.csproj").write_text("<Project/>", encoding="utf-8")
 
     releases = repos_parent / "TestRepo" / "Release"
     releases.mkdir(parents=True)

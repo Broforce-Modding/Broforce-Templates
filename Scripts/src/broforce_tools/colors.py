@@ -74,4 +74,5 @@ _unicode = _supports_unicode()
 
 CHECK = "✓" if _unicode else "[OK]"
 WARNING_ICON = "⚠️ " if _unicode else "[!] "
+CROSS = "✗" if _unicode else "[X]"
 ARROW = "→" if _unicode else "->"

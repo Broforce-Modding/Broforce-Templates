@@ -141,6 +141,11 @@ class TestLoadCommunityListing:
         assert json.loads(self.cache_file(isolated_cache).read_text(encoding="utf-8")) == packages
         assert not [f for f in os.listdir(isolated_cache) if f.endswith(".partial")]
 
+    def test_the_cache_file_gets_the_mode_a_plain_write_gives(self, monkeypatch, isolated_cache, umask_022):
+        serve(monkeypatch, b"[]")
+        load_community_listing()
+        assert self.cache_file(isolated_cache).stat().st_mode & 0o777 == 0o644
+
     def test_the_first_fetch_creates_the_cache_folder(self, monkeypatch, tmp_path):
         monkeypatch.setenv("BROFORCE_CACHE_DIR", str(tmp_path / "new" / "cache"))
         serve(monkeypatch, b"[]")
@@ -207,6 +212,12 @@ class TestDownloadPackage:
         with open(os.path.join(dest, "UMM", "Mods", "Mod", "Mod.dll"), "rb") as f:
             assert f.read() == b"dll"
         assert siblings(dest) == ["1.0.0"]
+
+    def test_the_folder_gets_the_mode_a_plain_mkdir_gives(self, monkeypatch, tmp_path, umask_022):
+        serve(monkeypatch, zip_bytes({"manifest.json": b"{}"}))
+        dest = self.dest(tmp_path)
+        download_package("https://example.test/mod", dest)
+        assert os.stat(dest).st_mode & 0o777 == 0o755
 
     def test_an_existing_folder_is_never_downloaded_again(self, monkeypatch, tmp_path):
         dest = self.dest(tmp_path)

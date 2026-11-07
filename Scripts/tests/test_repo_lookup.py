@@ -109,13 +109,35 @@ class TestCreateNextSteps:
         assert result.exit_code == 0, result.output
         assert "Next steps:" in result.output
         assert f"make step-mod in {bt_env}" in result.output
-        assert "Copy LocalBroforcePath.example.props to LocalBroforcePath.props" in result.output
+        assert f'bt init-repo "{bt_env}" --game-path' in result.output.split("Next steps:")[1]
         assert 'bt init-thunderstore "Step Mod"' in result.output
 
     def test_windows_names_visual_studio_and_msbuild(self, bt_env, monkeypatch):
         monkeypatch.setattr("broforce_tools.cli.is_windows", lambda: True)
         result = self._create("-t", "mod", "-n", "WinMod")
-        assert "open WinMod/WinMod.sln in Visual Studio, or run msbuild" in result.output
+        assert ('open WinMod/WinMod.sln in Visual Studio, or run msbuild -restore "WinMod/WinMod/WinMod.csproj"'
+                in result.output)
+
+    def test_windows_names_the_sdk_only_route(self, bt_env, monkeypatch):
+        monkeypatch.setattr("broforce_tools.cli.is_windows", lambda: True)
+        result = self._create("-t", "mod", "-n", "WinMod")
+        steps = result.output.split("Next steps:")[1]
+        assert ('With only the .NET SDK, build it with dotnet build "WinMod/WinMod/WinMod.csproj", '
+                f'or make winmod MSBUILD="dotnet msbuild -restore" in {bt_env}') in steps
+
+    def test_windows_without_a_makefile_names_dotnet_build_alone(self, bt_env, monkeypatch):
+        monkeypatch.setattr("broforce_tools.cli.is_windows", lambda: True)
+        (bt_env / "Scripts").mkdir()
+        (bt_env / "Scripts" / "BroforceModBuild.targets").write_text("<Project/>")
+        result = self._create("-t", "mod", "-n", "BareMod")
+        steps = result.output.split("Next steps:")[1]
+        assert f'build it with dotnet build "BareMod/BareMod/BareMod.csproj" in {bt_env}' in steps
+        assert "MSBUILD=" not in steps
+
+    def test_linux_does_not_name_the_sdk_only_route(self, bt_env, monkeypatch):
+        monkeypatch.setattr("broforce_tools.cli.is_windows", lambda: False)
+        result = self._create("-t", "mod", "-n", "LinMod")
+        assert "dotnet" not in result.output.split("Next steps:")[1]
 
     def test_linux_repo_without_a_makefile_names_msbuild(self, bt_env, monkeypatch):
         monkeypatch.setattr("broforce_tools.cli.is_windows", lambda: False)
@@ -127,8 +149,32 @@ class TestCreateNextSteps:
     def test_props_found_above_the_repo_drop_the_props_step(self, bt_env):
         (bt_env.parent / "BroforceGlobal.props").write_text("<Project/>")
         result = self._create("-t", "mod", "-n", "PropsMod")
-        assert "LocalBroforcePath.props" not in result.output.split("Next steps:")[1]
+        steps = result.output.split("Next steps:")[1]
+        assert "LocalBroforcePath.props" not in steps
+        assert "bt init-repo" not in steps
+
+    def test_local_props_in_the_repo_drop_the_props_step(self, bt_env):
+        (bt_env / "LocalBroforcePath.props").write_text(
+            "<Project><PropertyGroup><BroforcePath>/game</BroforcePath></PropertyGroup></Project>")
+        result = self._create("-t", "mod", "-n", "LocalMod")
+        assert result.exit_code == 0, result.output
+        steps = result.output.split("Next steps:")[1]
+        assert "LocalBroforcePath.props" not in steps
+        assert "bt init-repo" not in steps
+
+    def test_global_props_holding_only_a_target_drop_the_props_step(self, bt_env):
+        (bt_env.parent / "BroforceGlobal.props").write_text('<Project><Target Name="Guard" /></Project>')
+        result = self._create("-t", "mod", "-n", "TargetMod")
+        steps = result.output.split("Next steps:")[1]
+        assert "LocalBroforcePath.props" not in steps
+        assert "bt init-repo" not in steps
 
     def test_bro_names_the_bromakerlib_install(self, bt_env):
         result = self._create("-t", "bro", "-n", "StepBro")
-        assert "Install BroMaker through r2modman (BroMakerLibPath finds it under BroforcePath's Mods folder)" in result.output
+        steps = result.output.split("Next steps:")[1]
+        assert "Install BroMakerLib, which the bro builds against: bt install BroMaker-BroMaker" in steps
+        assert "BroMakerLibPath" not in steps
+
+    def test_mod_does_not_name_the_bromakerlib_install(self, bt_env):
+        result = self._create("-t", "mod", "-n", "StepMod")
+        assert "BroMaker" not in result.output.split("Next steps:")[1]

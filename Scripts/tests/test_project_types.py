@@ -1,8 +1,9 @@
 """Tests for project_types module - type registry and lookups."""
+import re
+
 from broforce_tools.project_types import (
     PROJECT_TYPES,
     get_all_metadata_patterns,
-    get_display_names,
     get_type_names,
 )
 
@@ -15,13 +16,8 @@ class TestProjectTypes:
         assert "wardrobe" in names
 
     def test_display_names(self):
-        names = get_display_names()
-        assert "Mod" in names
-        assert "Bro" in names
-        assert "Wardrobe" in names
-
-    def test_type_names_and_display_names_same_length(self):
-        assert len(get_type_names()) == len(get_display_names())
+        names = [t["display_name"] for t in PROJECT_TYPES.values()]
+        assert names == ["Mod", "Bro", "Wardrobe", "JSON Bro"]
 
     def test_metadata_patterns(self):
         patterns = get_all_metadata_patterns()
@@ -53,3 +49,13 @@ class TestProjectTypes:
 
     def test_wardrobe_depends_on_dressermod(self):
         assert "DresserMod" in PROJECT_TYPES["wardrobe"]["extra_dependencies"]
+
+    def test_code_types_record_min_library_versions(self):
+        for type_key, type_info in PROJECT_TYPES.items():
+            if not type_info["has_code"]:
+                continue
+            minimums = type_info["min_library_versions"]
+            assert minimums, type_key
+            for library, version in minimums.items():
+                assert library in ("BroMakerLib", "RocketLib"), f"{type_key}: {library}"
+                assert re.fullmatch(r"\d+\.\d+\.\d+", version), f"{type_key} {library}: {version}"

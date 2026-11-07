@@ -1,4 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- Revision: 1 -->
 <Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
 
   <!-- Locate the props files by walking up from this file, so builds work from a git worktree
@@ -26,8 +27,8 @@
     <FrameworkPathOverride Condition="'$(FrameworkPathOverride)' == '' AND '$(OS)' != 'Windows_NT'">$(MSBuildExtensionsPath)/../2.0-api</FrameworkPathOverride>
   </PropertyGroup>
 
-  <!-- Linux: Add .NET Framework 3.5 reference assemblies via NuGet (for .NET SDK MSBuild / Rider) -->
-  <ItemGroup Condition="'$(OS)' != 'Windows_NT'">
+  <!-- Supplies the .NET Framework 3.5 reference assemblies through NuGet -->
+  <ItemGroup>
     <PackageReference Include="Microsoft.NETFramework.ReferenceAssemblies.net35" Version="1.0.3" />
   </ItemGroup>
 
@@ -40,6 +41,8 @@
     <CopyXmlDocToModContent Condition="'$(CopyXmlDocToModContent)' == ''">false</CopyXmlDocToModContent>
     <SkipInstall Condition="'$(SkipInstall)' == ''">false</SkipInstall>
     <LaunchArgs Condition="'$(LaunchArgs)' == ''"></LaunchArgs>
+    <!-- A Developer PowerShell for VS sets the environment variable LIBPATH, which MSBuild reads as LibPath -->
+    <LibPath Condition="'$(LibPath)' != '' AND '$(LibPath)' == '$([System.Environment]::GetEnvironmentVariable(`LIBPATH`))'"></LibPath>
     <_LibPathUserSet Condition="'$(LibPath)' != ''">true</_LibPathUserSet>
     <LibPath Condition="'$(LibPath)' == ''">$(BroforceReposRoot)/BroforceMods/libs</LibPath>
     <_BroMakerLibPathUserSet Condition="'$(BroMakerLibPath)' != ''">true</_BroMakerLibPathUserSet>
@@ -50,6 +53,14 @@
     <UseSharedCompilation Condition="'$(UseSharedCompilation)' == '' AND '$(MSBuildRuntimeType)' == 'Mono'">false</UseSharedCompilation>
   </PropertyGroup>
 
+  <!-- Generates the XML doc file a library ships in _ModContent -->
+  <PropertyGroup Condition="'$(CopyXmlDocToModContent)' == 'true' AND '$(DocumentationFile)' == ''">
+    <DocumentationFile>$(OutputPath)$(AssemblyName).xml</DocumentationFile>
+    <NoWarn>$(NoWarn);1591</NoWarn>
+    <!-- Microsoft.Common computes this before this import, while DocumentationFile was still empty -->
+    <_DocumentationFileProduced>true</_DocumentationFileProduced>
+  </PropertyGroup>
+
   <PropertyGroup>
     <BroforceInstallBackupRoot Condition="'$(BroforceInstallBackupRoot)' == ''">$(HOME)/.local/share/broforce-install-backup</BroforceInstallBackupRoot>
     <BroforceInstallRoot Condition="'$(BroforceInstallRoot)' == ''">$(BroforcePath)</BroforceInstallRoot>
@@ -57,14 +68,17 @@
     <InstallTarget Condition="'$(InstallTarget)' == ''">custom</InstallTarget>
   </PropertyGroup>
 
+  <!-- A Thunderstore install keeps the zip's inner folder, so its probe takes the first DLL one folder below
+       Mods/<Author>-<Name>/; GetFiles joins its results with ';' -->
   <PropertyGroup>
-    <BroMakerLibPath Condition="'$(BroMakerLibPath)' == '' AND Exists('$(BroforcePath)/Mods/BroMakerLib/BroMakerLib.dll')">$(BroforcePath)/Mods/BroMakerLib/BroMakerLib.dll</BroMakerLibPath>
-    <BroMakerLibPath Condition="'$(BroMakerLibPath)' == '' AND Exists('$(BroforcePath)/Mods/BroMaker-BroMaker/BroMakerLib/BroMakerLib.dll')">$(BroforcePath)/Mods/BroMaker-BroMaker/BroMakerLib/BroMakerLib.dll</BroMakerLibPath>
     <BroMakerLibPath Condition="'$(BroMakerLibPath)' == '' AND Exists('$(BroforcePath)/Mods/BroMaker/BroMakerLib.dll')">$(BroforcePath)/Mods/BroMaker/BroMakerLib.dll</BroMakerLibPath>
-    <BroMakerLibPath Condition="'$(BroMakerLibPath)' == ''">$(BroforcePath)/Mods/BroMakerLib/BroMakerLib.dll</BroMakerLibPath>
+    <_BroMakerLibStoreFiles Condition="'$(BroMakerLibPath)' == '' AND Exists('$(BroforcePath)/Mods/BroMaker-BroMaker')">$([System.IO.Directory]::GetFiles('$(BroforcePath)/Mods/BroMaker-BroMaker', 'BroMakerLib.dll', System.IO.SearchOption.AllDirectories))</_BroMakerLibStoreFiles>
+    <BroMakerLibPath Condition="'$(BroMakerLibPath)' == ''">$([System.Text.RegularExpressions.Regex]::Match('$(_BroMakerLibStoreFiles)', '(?&lt;=^|;)[^;]*[\\/]BroMaker-BroMaker[\\/][^;\\/]+[\\/]BroMakerLib\.dll(?=;|$)'))</BroMakerLibPath>
+    <BroMakerLibPath Condition="'$(BroMakerLibPath)' == ''">$(BroforcePath)/Mods/BroMaker/BroMakerLib.dll</BroMakerLibPath>
 
     <RocketLibPath Condition="'$(RocketLibPath)' == '' AND Exists('$(BroforcePath)/Mods/RocketLib/RocketLib.dll')">$(BroforcePath)/Mods/RocketLib/RocketLib.dll</RocketLibPath>
-    <RocketLibPath Condition="'$(RocketLibPath)' == '' AND Exists('$(BroforcePath)/Mods/RocketLib-RocketLib/RocketLib/RocketLib.dll')">$(BroforcePath)/Mods/RocketLib-RocketLib/RocketLib/RocketLib.dll</RocketLibPath>
+    <_RocketLibStoreFiles Condition="'$(RocketLibPath)' == '' AND Exists('$(BroforcePath)/Mods/RocketLib-RocketLib')">$([System.IO.Directory]::GetFiles('$(BroforcePath)/Mods/RocketLib-RocketLib', 'RocketLib.dll', System.IO.SearchOption.AllDirectories))</_RocketLibStoreFiles>
+    <RocketLibPath Condition="'$(RocketLibPath)' == ''">$([System.Text.RegularExpressions.Regex]::Match('$(_RocketLibStoreFiles)', '(?&lt;=^|;)[^;]*[\\/]RocketLib-RocketLib[\\/][^;\\/]+[\\/]RocketLib\.dll(?=;|$)'))</RocketLibPath>
     <RocketLibPath Condition="'$(RocketLibPath)' == ''">$(BroforcePath)/Mods/RocketLib/RocketLib.dll</RocketLibPath>
   </PropertyGroup>
 
@@ -200,7 +214,7 @@ Kept = kept.ToArray();
 
     <Warning Code="BRO0001"
              Condition="'@(_BroMakerLibReference)' != '' AND !Exists('$(BroMakerLibPath)') AND '$(_BroMakerLibPathUserSet)' != 'true'"
-             Text="BroMakerLibPath does not exist: $(BroMakerLibPath). None of $(BroforcePath)/Mods/BroMakerLib/BroMakerLib.dll, $(BroforcePath)/Mods/BroMaker-BroMaker/BroMakerLib/BroMakerLib.dll and $(BroforcePath)/Mods/BroMaker/BroMakerLib.dll was found. Install BroMaker into that Broforce profile, or set BroMakerLibPath in BroforceGlobal.props or LocalBroforcePath.props." />
+             Text="BroMakerLibPath does not exist: $(BroMakerLibPath). Neither $(BroforcePath)/Mods/BroMaker/BroMakerLib.dll nor a BroMakerLib.dll in a folder directly under $(BroforcePath)/Mods/BroMaker-BroMaker/ was found. Install BroMaker into that Broforce profile, or set BroMakerLibPath in BroforceGlobal.props or LocalBroforcePath.props." />
 
     <Warning Code="BRO0002"
              Condition="'@(_RocketLibReference)' != '' AND !Exists('$(RocketLibPath)') AND '$(_RocketLibPathUserSet)' == 'true'"
@@ -208,7 +222,7 @@ Kept = kept.ToArray();
 
     <Warning Code="BRO0002"
              Condition="'@(_RocketLibReference)' != '' AND !Exists('$(RocketLibPath)') AND '$(_RocketLibPathUserSet)' != 'true'"
-             Text="RocketLibPath does not exist: $(RocketLibPath). Neither $(BroforcePath)/Mods/RocketLib/RocketLib.dll nor $(BroforcePath)/Mods/RocketLib-RocketLib/RocketLib/RocketLib.dll was found. Install RocketLib into that Broforce profile, or set RocketLibPath in BroforceGlobal.props or LocalBroforcePath.props." />
+             Text="RocketLibPath does not exist: $(RocketLibPath). Neither $(BroforcePath)/Mods/RocketLib/RocketLib.dll nor a RocketLib.dll in a folder directly under $(BroforcePath)/Mods/RocketLib-RocketLib/ was found. Install RocketLib into that Broforce profile, or set RocketLibPath in BroforceGlobal.props or LocalBroforcePath.props." />
 
     <Warning Code="BRO0003"
              Condition="!Exists('$(LibPath)') AND '$(_LibPathUserSet)' == 'true'"

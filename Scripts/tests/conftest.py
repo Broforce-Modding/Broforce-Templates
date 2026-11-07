@@ -30,6 +30,17 @@ def png_bytes(width: int = 256, height: int = 256) -> bytes:
     return b"\x89PNG\r\n\x1a\n" + struct.pack(">I", 13) + b"IHDR" + ihdr + b"\x00\x00\x00\x00"
 
 
+@pytest.fixture
+def umask_022():
+    if sys.platform == "win32":
+        pytest.skip("POSIX file modes")
+    old = os.umask(0o022)
+    try:
+        yield
+    finally:
+        os.umask(old)
+
+
 def _refuse_network(*args, **kwargs):
     raise OSError("tests never reach the network")
 
@@ -54,6 +65,18 @@ def isolated_cache(tmp_path, monkeypatch):
         "fallbacks": [],
     }), encoding="utf-8")
     return cache_dir
+
+
+@pytest.fixture
+def isolated_home(tmp_path, monkeypatch):
+    """HOME and APPDATA under tmp_path and XDG_CONFIG_HOME unset, so bt finds no real r2modman profile."""
+    home = tmp_path / "isolated-home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setenv("APPDATA", str(tmp_path / "appdata"))
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    return home
 
 
 @pytest.fixture
@@ -99,15 +122,18 @@ def isolated_config(tmp_path, monkeypatch):
     return tmp_path
 
 
-def run_bt(args: list[str], cwd, timeout: float = 20, env: dict = None) -> subprocess.CompletedProcess:
+def run_bt(args: list[str], cwd, timeout: float = 20, env: dict = None,
+           separate_stderr: bool = False) -> subprocess.CompletedProcess:
     """Run bt in a subprocess whose stdin is a pipe held open and never written, as an agent's shell holds it.
 
-    Fails the test when bt is still running after timeout, i.e. when it waits on stdin.
+    stderr joins stdout unless separate_stderr. Fails the test when bt is still running after timeout,
+    i.e. when it waits on stdin.
     """
     run_env = dict(os.environ, PYTHONPATH=str(SRC_DIR), COLUMNS="80", **(env or {}))
-    with tempfile.TemporaryFile(mode="w+") as out:
+    with tempfile.TemporaryFile(mode="w+") as out, tempfile.TemporaryFile(mode="w+") as err:
         proc = subprocess.Popen([sys.executable, "-m", "broforce_tools", *args], cwd=str(cwd), env=run_env,
-                                stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT, text=True)
+                                stdin=subprocess.PIPE, stdout=out,
+                                stderr=err if separate_stderr else subprocess.STDOUT, text=True)
         try:
             proc.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
@@ -118,7 +144,9 @@ def run_bt(args: list[str], cwd, timeout: float = 20, env: dict = None) -> subpr
         finally:
             proc.stdin.close()
         out.seek(0)
-        return subprocess.CompletedProcess(proc.args, proc.returncode, out.read(), None)
+        err.seek(0)
+        return subprocess.CompletedProcess(proc.args, proc.returncode, out.read(),
+                                           err.read() if separate_stderr else None)
 
 
 def make_release(releases: Path, package_name: str, changelog: str = "## v1.0.0 (unreleased)\n- Initial\n",
@@ -149,7 +177,7 @@ def make_mod(repo: Path, name: str, changelog: str = "## v1.0.0 (unreleased)\n- 
 
 
 @pytest.fixture
-def bt_env(tmp_path, monkeypatch):
+def bt_env(tmp_path, monkeypatch, isolated_home):
     """repos_parent/TestRepo with no projects yet, configured as bt's only repo; returns the repo path."""
     repos_parent = tmp_path / "repos"
     repo = repos_parent / "TestRepo"

@@ -46,9 +46,7 @@
 
     <!-- BroMakerLibPath and RocketLibPath (uncomment only to override - by default the build looks
          under BroforcePath/Mods for both the source-built and the Thunderstore layout) -->
-    <!-- <BroMakerLibPath>$(BroforcePath)/Mods/BroMaker-BroMaker/BroMakerLib/BroMakerLib.dll</BroMakerLibPath> -->
-    <!-- <RocketLibPath>$(BroforcePath)/Mods/RocketLib-RocketLib/RocketLib/RocketLib.dll</RocketLibPath> -->
-    <!-- If building from source repos: -->
+    <!-- To use a specific build instead, e.g. one built from source: -->
     <!-- <BroMakerLibPath>$(MSBuildThisFileDirectory)Bro-Maker/BroMakerLib/_ModContent/BroMakerLib.dll</BroMakerLibPath> -->
     <!-- <RocketLibPath>$(MSBuildThisFileDirectory)RocketLib/RocketLib/_ModContent/RocketLib.dll</RocketLibPath> -->
 

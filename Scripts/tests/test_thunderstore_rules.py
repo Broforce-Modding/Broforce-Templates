@@ -86,6 +86,7 @@ def _bro(repo, name, declared, deps):
     (content / f"{name}.mod.json").write_text(json.dumps({"Name": name, "Version": "1.0.0",
                                                           "BroMakerVersion": declared}))
     (content / f"{name}.dll").write_bytes(b"")
+    (repo / name / f"{name}.csproj").write_text("<Project/>")
     return make_release(repo / "Releases" / name, name, deps=deps)
 
 

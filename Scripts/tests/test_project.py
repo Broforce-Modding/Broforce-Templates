@@ -472,6 +472,19 @@ class TestDetectCurrentRepo:
         result = detect_current_repo(str(tmp_path))
         assert result == "MyRepo"
 
+    def test_sibling_folder_sharing_the_prefix_is_outside(self, isolated_config, tmp_path, monkeypatch):
+        (tmp_path / "repos" / "2").mkdir(parents=True)
+        sibling = tmp_path / "repos2" / "Foo"
+        sibling.mkdir(parents=True)
+        monkeypatch.chdir(str(sibling))
+        assert detect_current_repo(str(tmp_path / "repos")) is None
+
+    def test_repo_named_like_the_sibling_remainder_is_still_detected(self, isolated_config, tmp_path, monkeypatch):
+        inside = tmp_path / "repos" / "2" / "Foo"
+        inside.mkdir(parents=True)
+        monkeypatch.chdir(str(inside))
+        assert detect_current_repo(str(tmp_path / "repos")) == "2"
+
 
 class TestGetReposToSearch:
     def test_all_repos(self, isolated_config):

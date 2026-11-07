@@ -1,0 +1,610 @@
+"""bt doctor: read-only checks of the current repo, each warning or failure printing its fix."""
+import json
+import os
+import shutil
+import sys
+from pathlib import Path
+
+import pytest
+
+from broforce_tools import cli
+from broforce_tools.colors import ARROW
+from broforce_tools.sync import SYNCED_FILES
+
+TARGETS = "Scripts/BroforceModBuild.targets"
+BUNDLE_REVISION = 5
+MSBUILD_VSWHERE_FIND = r"MSBuild\**\Bin\MSBuild.exe"
+
+
+def revision_text(revision, body="source"):
+    header = f"# Revision: {revision}\n" if revision is not None else ""
+    return f"{header}{body}\n"
+
+
+def stand_in(path: Path, script: str) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f"#!/bin/sh\n{script}\n")
+    path.chmod(0o755)
+    return path
+
+
+def library(mods: Path, folder: str, name: str, version):
+    """A published library layout: <Mods>/<folder>/<name>/<name>.dll beside its Info.json."""
+    lib_dir = mods / folder / name
+    lib_dir.mkdir(parents=True, exist_ok=True)
+    (lib_dir / f"{name}.dll").write_bytes(b"")
+    if version is not None:
+        (lib_dir / "Info.json").write_text(json.dumps({"Id": name, "Version": version}))
+    return lib_dir / f"{name}.dll"
+
+
+class World:
+    """A repo that passes every check: registered under repos_parent, props naming an r2modman profile holding
+    BroMakerLib 2.6.2 and RocketLib 2.4.3, a bro referencing both, BroforceMods/libs beside it, a stand-in msbuild
+    alone on PATH, and the shared build files matching bt's bundle."""
+
+    def __init__(self, tmp: Path, monkeypatch):
+        self.tmp = tmp
+        self.monkeypatch = monkeypatch
+        self.root = tmp / "repos"
+        self.repo = self.root / "TestRepo"
+        self.bundle = tmp / "bundle"
+        self.config = tmp / "config"
+        self.bin = tmp / "bin"
+        self.xdg = tmp / "xdg"
+        self.profile = self.xdg / "r2modmanPlus-local" / "Broforce" / "profiles" / "Default" / "UMM"
+        self.mods = self.profile / "Mods"
+
+        for folder in ("home", "xdg", "appdata", "localappdata"):
+            (tmp / folder).mkdir()
+        monkeypatch.setenv("HOME", str(tmp / "home"))
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(self.xdg))
+        monkeypatch.setenv("APPDATA", str(tmp / "appdata"))
+        monkeypatch.setenv("LOCALAPPDATA", str(tmp / "localappdata"))
+        monkeypatch.setenv("BROFORCE_CONFIG_DIR", str(self.config))
+        monkeypatch.setenv("BROFORCE_REPOS_PARENT", str(self.root))
+        monkeypatch.setenv("BROFORCE_TEMPLATES_DIR", str(self.bundle))
+        monkeypatch.setenv("PATH", str(self.bin))
+        self.proc_version = tmp / "proc_version"
+        self.proc_version.write_text("Linux version 6.18.59 (nixbld@localhost)\n")
+        monkeypatch.setattr("broforce_tools.doctor.PROC_VERSION", str(self.proc_version))
+        monkeypatch.delenv("NO_COLOR", raising=False)
+        monkeypatch.delenv("MSBUILD", raising=False)
+        for key in list(os.environ):
+            if key.lower() in ("libpath", "broforcepath", "bromakerlibpath", "rocketlibpath"):
+                monkeypatch.delenv(key)
+
+        self.config.mkdir()
+        self.set_repos(["TestRepo"])
+        (self.root / "BroforceMods" / "libs").mkdir(parents=True)
+        self.repo.mkdir()
+        self.write_props(BroforcePath=str(self.profile))
+        library(self.mods, "BroMaker-BroMaker", "BroMakerLib", "2.6.2")
+        library(self.mods, "RocketLib-RocketLib", "RocketLib", "2.4.3")
+        self.project("MyBro", ["BroMakerLib", "RocketLib"])
+        stand_in(self.bin / "msbuild", "exit 0")
+
+        for f in SYNCED_FILES:
+            source = self.bundle / f.templates
+            source.parent.mkdir(parents=True, exist_ok=True)
+            source.write_text(revision_text(BUNDLE_REVISION, f"bundle {f.consumer}"))
+            self.write_build_file(f.consumer, source.read_text())
+        monkeypatch.chdir(self.repo)
+
+    def set_repos(self, repos):
+        (self.config / "config.json").write_text(json.dumps({"repos": repos}))
+
+    def write_props(self, **properties):
+        lines = "".join(f"    <{k}>{v}</{k}>\n" for k, v in properties.items())
+        (self.repo / "LocalBroforcePath.props").write_text(
+            f"<Project>\n  <PropertyGroup>\n{lines}  </PropertyGroup>\n</Project>\n")
+
+    def project(self, name, references):
+        source = self.repo / name / name
+        (source / "_ModContent").mkdir(parents=True)
+        (source / "_ModContent" / "Info.json").write_text(json.dumps({"Id": name, "Version": "1.0.0"}))
+        refs = "".join(f'    <Reference Include="{r}"><HintPath>$({r}Path)</HintPath></Reference>\n'
+                       for r in references)
+        (source / f"{name}.csproj").write_text(f"<Project>\n  <ItemGroup>\n{refs}  </ItemGroup>\n</Project>\n")
+
+    def write_build_file(self, consumer, text):
+        path = self.repo / consumer
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+
+    def snapshot(self):
+        return {str(p): p.read_bytes() for p in sorted(self.tmp.rglob("*")) if p.is_file()}
+
+
+@pytest.fixture
+def world(tmp_path, monkeypatch):
+    return World(tmp_path, monkeypatch)
+
+
+def run_doctor(monkeypatch, capfd, *args):
+    """bt doctor in process, so the platform check can be faked; returns (exit code, stdout, stderr)."""
+    monkeypatch.setattr(sys, "argv", ["bt", "doctor", *args])
+    with pytest.raises(SystemExit) as exit_info:
+        cli.run()
+    out, err = capfd.readouterr()
+    return exit_info.value.code, out, err
+
+
+def checks_of(monkeypatch, capfd):
+    code, out, err = run_doctor(monkeypatch, capfd, "--json")
+    document = json.loads(out)
+    return code, document, {c["name"]: c for c in document["checks"]}
+
+
+def failing(document):
+    return [c["name"] for c in document["checks"] if c["status"] != "pass"]
+
+
+def fix_line(fix):
+    return f"    {ARROW} {fix}\n"
+
+
+def fake_windows(monkeypatch):
+    monkeypatch.setattr("broforce_tools.doctor.is_windows", lambda: True)
+    program_files = Path(os.environ["HOME"]).parent / "programfiles86"
+    monkeypatch.setenv("ProgramFiles(x86)", str(program_files))
+    return program_files
+
+
+class TestCompleteFixture:
+    def test_every_check_passes_with_exit_0(self, world, monkeypatch, capfd):
+        before = world.snapshot()
+
+        code, out, err = run_doctor(monkeypatch, capfd)
+
+        assert code == 0, out + err
+        names = [line.split(":", 1)[0].split(" ", 1)[1] for line in out.splitlines()]
+        assert names == ["config", "repo", "LibPath", "BroforcePath", "props", "RocketLib", "BroMakerLib", "toolchain",
+                         *[f.consumer for f in SYNCED_FILES]]
+        assert ARROW not in out
+        assert world.snapshot() == before
+
+    def test_json_gives_the_documented_shape_on_pass(self, world, monkeypatch, capfd):
+        code, out, err = run_doctor(monkeypatch, capfd, "--json")
+
+        assert code == 0, err
+        document = json.loads(out)
+        assert set(document) == {"ok", "checks"}
+        assert document["ok"] is True
+        for check in document["checks"]:
+            assert set(check) == {"name", "status", "message", "fix"}
+            assert check["status"] == "pass" and check["fix"] is None
+        assert "config: repos_parent" in err
+        assert "\033[" not in out + err
+
+
+class TestEachCheckFailingAlone:
+    def assert_fails_alone(self, monkeypatch, capfd, name, fix):
+        code, out, err = run_doctor(monkeypatch, capfd)
+        assert code == 1, out + err
+        assert fix_line(fix) in out
+        _, document, checks = checks_of(monkeypatch, capfd)
+        assert failing(document) == [name]
+        assert checks[name]["status"] == "fail" and checks[name]["fix"] == fix
+        return checks[name]
+
+    def test_an_unreadable_config_file(self, world, monkeypatch, capfd):
+        (world.config / "config.nix.json").write_text("{not json")
+
+        check = self.assert_fails_alone(monkeypatch, capfd, "config", "fix the JSON in the file named, or remove it")
+        assert "config.nix.json cannot be read" in check["message"]
+
+    def test_repos_parent_not_a_folder(self, world, monkeypatch, capfd):
+        monkeypatch.setenv("BROFORCE_REPOS_PARENT", str(world.tmp / "missing"))
+        world.set_repos([str(world.repo)])
+
+        check = self.assert_fails_alone(monkeypatch, capfd, "config", "bt config set repos_parent <path>")
+        assert "is not an existing folder" in check["message"]
+
+    def test_an_unregistered_repo(self, world, monkeypatch, capfd):
+        world.set_repos([])
+
+        self.assert_fails_alone(monkeypatch, capfd, "repo", f"bt config add-repo {world.repo}")
+
+    def test_a_missing_default_libpath_gives_bro0003s_text(self, world, monkeypatch, capfd):
+        (world.root / "BroforceMods" / "libs").rmdir()
+        lib_path = world.root / "BroforceMods" / "libs"
+
+        self.assert_fails_alone(
+            monkeypatch, capfd, "LibPath",
+            f"LibPath does not exist: {lib_path}. Clone BroforceMods beside this repo, or set LibPath in "
+            f"LocalBroforcePath.props to the libs folder of a BroforceMods or Broforce-Templates clone.")
+
+    def test_a_missing_libpath_the_props_set_gives_bro0003s_text(self, world, monkeypatch, capfd):
+        missing = world.tmp / "nolibs"
+        world.write_props(BroforcePath=str(world.profile), LibPath=str(missing))
+
+        self.assert_fails_alone(
+            monkeypatch, capfd, "LibPath",
+            f"LibPath is set to {missing} but that directory does not exist. Set LibPath in "
+            f"LocalBroforcePath.props or BroforceGlobal.props to the libs folder of a BroforceMods or "
+            f"Broforce-Templates clone.")
+
+    def test_the_environments_libpath_is_not_libpath(self, world, monkeypatch, capfd):
+        framework = world.tmp / "Framework" / "v4.0.30319"
+        framework.mkdir(parents=True)
+        monkeypatch.setenv("LIBPATH", str(framework))
+
+        code, document, checks = checks_of(monkeypatch, capfd)
+
+        assert code == 0, document
+        assert checks["LibPath"]["message"] == str(world.root / "BroforceMods" / "libs")
+
+    def test_a_missing_default_libpath_with_the_environments_libpath_gives_the_default_text(self, world, monkeypatch,
+                                                                                            capfd):
+        (world.root / "BroforceMods" / "libs").rmdir()
+        framework = world.tmp / "Framework"
+        framework.mkdir()
+        monkeypatch.setenv("LIBPATH", str(framework))
+
+        self.assert_fails_alone(
+            monkeypatch, capfd, "LibPath",
+            f"LibPath does not exist: {world.root / 'BroforceMods' / 'libs'}. Clone BroforceMods beside this repo, "
+            f"or set LibPath in LocalBroforcePath.props to the libs folder of a BroforceMods or Broforce-Templates "
+            f"clone.")
+
+    def test_a_libpath_the_props_set_wins_over_the_environments_libpath(self, world, monkeypatch, capfd):
+        missing = world.tmp / "nolibs"
+        world.write_props(BroforcePath=str(world.profile), LibPath=str(missing))
+        monkeypatch.setenv("LIBPATH", str(world.tmp))
+
+        self.assert_fails_alone(
+            monkeypatch, capfd, "LibPath",
+            f"LibPath is set to {missing} but that directory does not exist. Set LibPath in "
+            f"LocalBroforcePath.props or BroforceGlobal.props to the libs folder of a BroforceMods or "
+            f"Broforce-Templates clone.")
+
+    def test_no_props_file_names_init_repo(self, world, monkeypatch, capfd):
+        (world.repo / "LocalBroforcePath.props").unlink()
+        steam = Path(os.environ["HOME"]) / ".steam/steam/steamapps/common/Broforce"
+        library(steam / "Mods", "BroMaker-BroMaker", "BroMakerLib", "2.6.2")
+        library(steam / "Mods", "", "RocketLib", "2.4.3")
+
+        self.assert_fails_alone(monkeypatch, capfd, "BroforcePath", "bt init-repo")
+
+    def test_a_missing_profile_names_installing_umm(self, world, monkeypatch, capfd):
+        other = world.profile.parent.parent / "Other" / "UMM"
+        world.write_props(BroforcePath=str(other),
+                          BroMakerLibPath=str(world.mods / "BroMaker-BroMaker/BroMakerLib/BroMakerLib.dll"),
+                          RocketLibPath=str(world.mods / "RocketLib-RocketLib/RocketLib/RocketLib.dll"))
+
+        check = self.assert_fails_alone(monkeypatch, capfd, "BroforcePath", "bt install UMM-UMM")
+        assert check["message"] == f"{other} is not an existing folder"
+
+    def test_a_missing_game_folder_in_the_repos_props_names_the_file(self, world, monkeypatch, capfd):
+        world.write_props(BroforcePath=str(world.tmp / "nogame"),
+                          BroMakerLibPath=str(world.mods / "BroMaker-BroMaker/BroMakerLib/BroMakerLib.dll"),
+                          RocketLibPath=str(world.mods / "RocketLib-RocketLib/RocketLib/RocketLib.dll"))
+
+        self.assert_fails_alone(
+            monkeypatch, capfd, "BroforcePath",
+            f"set BroforcePath in {world.repo / 'LocalBroforcePath.props'} to the Broforce folder, or to an "
+            f"r2modman profile's UMM folder")
+
+    @pytest.mark.parametrize("folder,name,package", [
+        ("BroMaker-BroMaker", "BroMakerLib", "BroMaker-BroMaker"),
+        ("RocketLib-RocketLib", "RocketLib", "RocketLib-RocketLib"),
+    ])
+    def test_a_library_below_its_types_minimum(self, world, monkeypatch, capfd, folder, name, package):
+        library(world.mods, folder, name, "2.4.2")
+
+        check = self.assert_fails_alone(monkeypatch, capfd, name, f"bt install {package}")
+        assert "2.4.2" in check["message"] and "below the minimum" in check["message"]
+
+    def test_a_missing_library_dll(self, world, monkeypatch, capfd):
+        (world.mods / "RocketLib-RocketLib" / "RocketLib" / "RocketLib.dll").unlink()
+
+        check = self.assert_fails_alone(monkeypatch, capfd, "RocketLib", "bt install RocketLib-RocketLib")
+        assert "referenced by MyBro" in check["message"]
+
+    def test_a_library_with_no_info_json(self, world, monkeypatch, capfd):
+        (world.mods / "BroMaker-BroMaker" / "BroMakerLib" / "Info.json").unlink()
+
+        check = self.assert_fails_alone(monkeypatch, capfd, "BroMakerLib", "bt install BroMaker-BroMaker")
+        assert "no Info.json" in check["message"]
+
+    def test_no_msbuild_on_path(self, world, monkeypatch, capfd):
+        (world.bin / "msbuild").unlink()
+
+        self.assert_fails_alone(
+            monkeypatch, capfd, "toolchain",
+            "install mono's msbuild, or set MSBUILD to a build command on PATH, such as "
+            "MSBUILD=\"dotnet msbuild -restore\"")
+
+    def test_a_behind_build_file(self, world, monkeypatch, capfd):
+        world.write_build_file("Scripts/Makefile.common", revision_text(3))
+
+        check = self.assert_fails_alone(monkeypatch, capfd, "Scripts/Makefile.common", "bt update-build-files")
+        assert check["message"].startswith("revision 3, behind")
+
+    def test_a_build_file_with_no_revision_comment(self, world, monkeypatch, capfd):
+        world.write_build_file(".editorconfig", revision_text(None))
+
+        check = self.assert_fails_alone(monkeypatch, capfd, ".editorconfig", "bt update-build-files")
+        assert check["message"].startswith("no Revision: comment")
+
+    def test_an_edited_build_file_names_overwrite(self, world, monkeypatch, capfd):
+        world.write_build_file(TARGETS, revision_text(BUNDLE_REVISION, "edited"))
+
+        self.assert_fails_alone(monkeypatch, capfd, TARGETS, "bt update-build-files --overwrite")
+
+    def test_a_higher_revision_build_file_than_the_bundle_names_reinstalling_bt(self, world, monkeypatch, capfd):
+        world.write_build_file(TARGETS, revision_text(BUNDLE_REVISION + 2, "newer"))
+
+        self.assert_fails_alone(monkeypatch, capfd, TARGETS, "reinstall bt")
+
+    def test_no_targets_names_init_repo(self, world, monkeypatch, capfd):
+        (world.repo / TARGETS).unlink()
+
+        self.assert_fails_alone(monkeypatch, capfd, TARGETS, "bt init-repo")
+
+    def test_json_gives_the_documented_shape_on_fail_and_exits_1(self, world, monkeypatch, capfd):
+        world.set_repos([])
+
+        code, out, err = run_doctor(monkeypatch, capfd, "--json")
+
+        assert code == 1
+        document = json.loads(out)
+        assert document["ok"] is False
+        assert {"name": "repo", "status": "fail", "message": f"{world.repo} is not registered",
+                "fix": f"bt config add-repo {world.repo}"} in document["checks"]
+        assert "error" not in document
+        assert fix_line(f"bt config add-repo {world.repo}") in err
+
+
+class TestProps:
+    MALFORMED = "<Project>\n  <PropertyGroup>\n    <BroforcePath>x</BroforcePath>\n"
+
+    def test_a_malformed_local_props_fails_alone_where_a_global_props_would_pass(self, world, monkeypatch, capfd):
+        (world.root / "BroforceGlobal.props").write_text(
+            f"<Project>\n  <PropertyGroup>\n    <BroforcePath>{world.profile}</BroforcePath>\n"
+            f"  </PropertyGroup>\n</Project>\n")
+        local = world.repo / "LocalBroforcePath.props"
+        local.write_text(self.MALFORMED)
+
+        code, out, err = run_doctor(monkeypatch, capfd)
+
+        assert code == 1, out + err
+        assert fix_line(f"fix the XML in {local}") in out
+        _, document, checks = checks_of(monkeypatch, capfd)
+        assert failing(document) == ["props"]
+        assert checks["props"]["message"].startswith(f"{local} cannot be parsed: ")
+        assert not {"LibPath", "BroforcePath", "RocketLib", "BroMakerLib"} & set(checks)
+
+    def test_a_malformed_local_props_alone_fails_only_the_props_check(self, world, monkeypatch, capfd):
+        local = world.repo / "LocalBroforcePath.props"
+        local.write_text(self.MALFORMED)
+
+        code, document, checks = checks_of(monkeypatch, capfd)
+
+        assert code == 1
+        assert failing(document) == ["props"]
+        assert checks["props"]["fix"] == f"fix the XML in {local}"
+
+    def test_a_property_skipped_for_its_condition_warns_naming_it(self, world, monkeypatch, capfd):
+        props = world.repo / "LocalBroforcePath.props"
+        props.write_text(props.read_text().replace(
+            "  </PropertyGroup>", "    <Extra Condition=\"'$(OS)'.StartsWith('W')\">1</Extra>\n  </PropertyGroup>"))
+
+        code, out, err = run_doctor(monkeypatch, capfd)
+
+        assert code == 0, out + err
+        _, document, checks = checks_of(monkeypatch, capfd)
+        assert failing(document) == ["props"]
+        assert checks["props"]["status"] == "warn"
+        assert checks["props"]["message"].startswith(f"{props}: Extra skipped: its Condition ")
+        assert fix_line(checks["props"]["fix"]) in out
+
+
+class TestLibraries:
+    def test_only_libraries_a_project_references_are_checked(self, world, monkeypatch, capfd):
+        for csproj in world.repo.rglob("*.csproj"):
+            csproj.write_text(csproj.read_text().replace('Include="BroMakerLib"', 'Include="Other"'))
+        (world.mods / "BroMaker-BroMaker" / "BroMakerLib" / "BroMakerLib.dll").unlink()
+
+        code, document, checks = checks_of(monkeypatch, capfd)
+
+        assert code == 0, document
+        assert "BroMakerLib" not in checks
+        assert checks["RocketLib"]["status"] == "pass"
+
+    @pytest.mark.parametrize("folder", ["BroMaker", "BroMaker-BroMaker/BroMakerLib", "BroMaker-BroMaker/BroMaker"])
+    def test_bromakerlib_passes_from_a_source_build_or_any_thunderstore_folder(self, world, monkeypatch, capfd,
+                                                                               folder):
+        shutil.rmtree(world.mods / "BroMaker-BroMaker")
+        lib_dir = world.mods / folder
+        lib_dir.mkdir(parents=True)
+        (lib_dir / "BroMakerLib.dll").write_bytes(b"")
+        (lib_dir / "Info.json").write_text(json.dumps({"Id": "BroMakerLib", "Version": "2.6.2"}))
+
+        code, document, checks = checks_of(monkeypatch, capfd)
+
+        assert code == 0, document
+        assert checks["BroMakerLib"]["message"] == f"2.6.2 at {lib_dir / 'BroMakerLib.dll'}"
+
+    def test_no_bromakerlib_installed_names_the_source_build_path(self, world, monkeypatch, capfd):
+        shutil.rmtree(world.mods / "BroMaker-BroMaker")
+
+        _, _, checks = checks_of(monkeypatch, capfd)
+
+        assert checks["BroMakerLib"]["status"] == "fail"
+        fallback = world.mods / "BroMaker" / "BroMakerLib.dll"
+        assert checks["BroMakerLib"]["message"].startswith(f"{fallback} does not exist")
+
+
+class TestProfileWithoutMods:
+    def test_warns_and_exits_0(self, world, monkeypatch, capfd):
+        empty = world.profile.parent.parent / "Empty" / "UMM"
+        empty.mkdir(parents=True)
+        world.write_props(BroforcePath=str(empty),
+                          BroMakerLibPath=str(world.mods / "BroMaker-BroMaker/BroMakerLib/BroMakerLib.dll"),
+                          RocketLibPath=str(world.mods / "RocketLib-RocketLib/RocketLib/RocketLib.dll"))
+
+        code, out, err = run_doctor(monkeypatch, capfd)
+
+        assert code == 0, out + err
+        assert fix_line("bt install a library, or launch the game once through r2modman") in out
+        _, document, checks = checks_of(monkeypatch, capfd)
+        assert document["ok"] is True
+        assert failing(document) == ["BroforcePath"]
+        assert checks["BroforcePath"]["status"] == "warn"
+
+
+class TestToolchain:
+    def test_a_stand_in_msbuild_on_path(self, world, monkeypatch, capfd):
+        code, document, checks = checks_of(monkeypatch, capfd)
+
+        assert checks["toolchain"] == {"name": "toolchain", "status": "pass",
+                                       "message": f"msbuild ({world.bin / 'msbuild'})", "fix": None}
+
+    def test_msbuild_naming_another_command_on_linux(self, world, monkeypatch, capfd):
+        (world.bin / "msbuild").unlink()
+        stand_in(world.bin / "xbuild-wrapper", "exit 0")
+        monkeypatch.setenv("MSBUILD", "xbuild-wrapper -restore")
+
+        code, document, checks = checks_of(monkeypatch, capfd)
+
+        assert code == 0, document
+        assert checks["toolchain"]["status"] == "pass"
+        assert checks["toolchain"]["message"] == f"MSBUILD xbuild-wrapper -restore ({world.bin / 'xbuild-wrapper'})"
+
+    def test_msbuild_naming_a_missing_command_on_linux_fails(self, world, monkeypatch, capfd):
+        monkeypatch.setenv("MSBUILD", "nothere -restore")
+
+        code, document, checks = checks_of(monkeypatch, capfd)
+
+        assert code == 1
+        assert checks["toolchain"]["message"] == "nothere is not on PATH (from MSBUILD)"
+
+    def test_msbuild_on_path_on_windows(self, world, monkeypatch, capfd):
+        fake_windows(monkeypatch)
+
+        code, document, checks = checks_of(monkeypatch, capfd)
+
+        assert code == 0, document
+        assert checks["toolchain"]["message"] == f"msbuild {world.bin / 'msbuild'}"
+
+    def test_a_stand_in_vswhere_finding_msbuild_on_windows(self, world, monkeypatch, capfd):
+        (world.bin / "msbuild").unlink()
+        program_files = fake_windows(monkeypatch)
+        found = r"C:\BuildTools\MSBuild\Current\Bin\MSBuild.exe"
+        stand_in(program_files / "Microsoft Visual Studio" / "Installer" / "vswhere.exe",
+                 f"echo 'noise on stderr' >&2\n"
+                 f"[ \"$*\" = '-latest -products * -requires Microsoft.Component.MSBuild -find {MSBUILD_VSWHERE_FIND}' ] "
+                 f"&& echo '{found}'")
+
+        code, out, err = run_doctor(monkeypatch, capfd, "--json")
+
+        assert code == 0, err
+        checks = {c["name"]: c for c in json.loads(out)["checks"]}
+        assert checks["toolchain"]["status"] == "pass"
+        assert checks["toolchain"]["message"].startswith(f"Visual Studio's MSBuild {found};")
+        assert "noise" not in out + err
+
+    def test_a_stand_in_dotnet_with_an_sdk_on_windows(self, world, monkeypatch, capfd):
+        (world.bin / "msbuild").unlink()
+        fake_windows(monkeypatch)
+        stand_in(world.bin / "dotnet",
+                 "[ \"$1\" = --list-sdks ] && printf '9.0.320 [C:\\dotnet\\sdk]\\n10.0.403 [C:\\dotnet\\sdk]\\n'\n"
+                 "[ \"$1\" = --version ] && echo 10.0.403")
+
+        code, out, err = run_doctor(monkeypatch, capfd, "--json")
+
+        assert code == 0, err
+        checks = {c["name"]: c for c in json.loads(out)["checks"]}
+        assert checks["toolchain"]["status"] == "pass"
+        assert checks["toolchain"]["message"].startswith("the .NET SDK 10.0.403 ")
+        assert "9.0.320" not in checks["toolchain"]["message"]
+        assert 'MSBUILD="dotnet msbuild -restore"' in checks["toolchain"]["message"]
+
+    def test_dotnet_without_an_sdk_and_no_msbuild_fails_on_windows(self, world, monkeypatch, capfd):
+        (world.bin / "msbuild").unlink()
+        fake_windows(monkeypatch)
+        stand_in(world.bin / "dotnet", "echo 'No .NET SDKs were found.' >&2\nexit 145")
+
+        code, document, checks = checks_of(monkeypatch, capfd)
+
+        assert code == 1
+        assert failing(document) == ["toolchain"]
+        assert 'MSBUILD="dotnet msbuild -restore"' in checks["toolchain"]["fix"]
+
+
+class TestWslToolchain:
+    def wsl(self, world, msbuild_path):
+        world.proc_version.write_text("Linux version 5.15.167.4-microsoft-standard-WSL2\n")
+        makefile = revision_text(BUNDLE_REVISION, f"ifdef IS_WSL\n    MSBUILD ?= {msbuild_path}\nelse\n"
+                                                  f"    MSBUILD ?= msbuild\nendif")
+        (world.bundle / "Scripts" / "Makefile.common").write_text(makefile)
+        world.write_build_file("Scripts/Makefile.common", makefile)
+
+    def test_passes_with_makefile_commons_wsl_default_present(self, world, monkeypatch, capfd):
+        msbuild = world.tmp / "Program Files" / "MSBuild.exe"
+        msbuild.parent.mkdir()
+        msbuild.write_bytes(b"")
+        (world.bin / "msbuild").unlink()
+        self.wsl(world, msbuild)
+
+        code, document, checks = checks_of(monkeypatch, capfd)
+
+        assert code == 0, document
+        assert checks["toolchain"]["message"] == f"Makefile.common's WSL default MSBUILD {msbuild}"
+
+    def test_fails_with_makefile_commons_wsl_default_absent_even_with_msbuild_on_path(self, world, monkeypatch,
+                                                                                      capfd):
+        missing = world.tmp / "Program Files" / "MSBuild.exe"
+        self.wsl(world, missing)
+
+        code, document, checks = checks_of(monkeypatch, capfd)
+
+        assert code == 1
+        assert failing(document) == ["toolchain"]
+        assert checks["toolchain"]["message"] == f"{missing}, Makefile.common's WSL default MSBUILD, does not exist"
+        assert checks["toolchain"]["fix"] == ("install Visual Studio 2022, or set MSBUILD to your Visual Studio's "
+                                              "MSBuild.exe")
+
+    def test_msbuild_set_overrides_the_wsl_default(self, world, monkeypatch, capfd):
+        self.wsl(world, world.tmp / "missing.exe")
+        monkeypatch.setenv("MSBUILD", "msbuild")
+
+        code, document, checks = checks_of(monkeypatch, capfd)
+
+        assert code == 0, document
+        assert checks["toolchain"]["status"] == "pass"
+
+
+class TestOneSource:
+    def test_compares_against_a_newer_templates_checkout_under_repos_parent(self, world, monkeypatch, capfd):
+        checkout = world.root / "Broforce-Templates"
+        for f in SYNCED_FILES:
+            path = checkout / f.templates
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(revision_text(BUNDLE_REVISION + 1, f"checkout {f.consumer}"))
+
+        code, document, checks = checks_of(monkeypatch, capfd)
+
+        assert code == 1
+        assert failing(document) == [f.consumer for f in SYNCED_FILES]
+        for f in SYNCED_FILES:
+            check = checks[f.consumer]
+            assert check["message"] == (f"revision {BUNDLE_REVISION}, behind {checkout / f.templates} at revision "
+                                        f"{BUNDLE_REVISION + 1}")
+            assert check["fix"] == "bt update-build-files"
+
+    def test_a_higher_revision_copy_than_the_checkout_names_updating_it(self, world, monkeypatch, capfd):
+        checkout = world.root / "Broforce-Templates"
+        for f in SYNCED_FILES:
+            path = checkout / f.templates
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text((world.repo / f.consumer).read_text())
+        world.write_build_file(TARGETS, revision_text(BUNDLE_REVISION + 3, "newer"))
+
+        code, document, checks = checks_of(monkeypatch, capfd)
+
+        assert code == 1
+        assert failing(document) == [TARGETS]
+        assert checks[TARGETS]["fix"] == "update the Broforce-Templates checkout"

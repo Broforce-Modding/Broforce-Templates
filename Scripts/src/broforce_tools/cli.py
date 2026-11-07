@@ -1,5 +1,5 @@
 """CLI application using Typer."""
-import filecmp
+import contextlib
 import json
 import os
 import re
@@ -8,12 +8,14 @@ import shutil
 import subprocess
 import sys
 import time
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from typing import Optional
 
 import typer
 
-from . import __version__, prompts
-from .colors import Colors, init_colors
+from . import __version__, doctor, output, prompts, r2modman, sync, umm_log
+from .colors import ARROW, CHECK, Colors, init_colors
 from .compat import do_compat_check
 from .paths import TemplatesDirNotFound
 from .config import (
@@ -27,7 +29,7 @@ from .config import (
     save_config,
 )
 from .paths import get_repos_parent, get_templates_dir, get_config_dir, is_windows
-from .project_types import PROJECT_TYPES, get_type_names, get_display_names
+from .project_types import DECLARES_BROMAKER_VERSION, PROJECT_TYPES, get_required_anchors, get_type_names
 from .project import (
     Project,
     count_projects_in_repo,
@@ -42,13 +44,18 @@ from .project import (
 )
 from .templates import (
     LOCAL_PROPS_NAME,
+    TemplateAnchorError,
+    add_rocketlib_reference,
     copy_file,
     copyanything,
     ensure_local_props_ignored,
-    find_props_file,
     find_replace,
+    missing_anchors,
     regenerate_guids,
     rename_files,
+    local_props_text,
+    resolve_build_props,
+    sibling_libs_repo,
     write_default_gitignore,
 )
 from .thunderstore import (
@@ -58,9 +65,12 @@ from .thunderstore import (
     PromptCancelled,
     add_changelog_entry,
     check_missing_required,
+    check_package,
+    check_readme_anchors,
     clear_cache,
     exit_on_os_error,
     fail_dependency_versions,
+    fail_on_missing_anchors,
     do_init_thunderstore,
     do_package,
     format_age,
@@ -70,6 +80,18 @@ from .thunderstore import (
     get_unreleased_entries,
     has_unreleased_version,
     next_unreleased_header,
+)
+from .thunderstore import (
+    CommunityListingUnavailable,
+    PackageDownloadFailed,
+    PackageInputError,
+    fetch_community_listing,
+    find_changelog,
+    find_csproj_files,
+    get_version_from_changelog,
+    latest_version,
+    read_json_file,
+    read_version_metadata,
 )
 
 app = typer.Typer(
@@ -274,15 +296,6 @@ _MAKEFILE_COMMON_TARGETS = frozenset({
     'build', 'build-no-launch', 'clean', 'rebuild', 'cleanup', 'cleanup-changed', 'compat-check', 'help',
 })
 
-SHARED_BUILD_FILES = (
-    ('Scripts/BroforceModBuild.targets', 'Scripts/BroforceModBuild.targets'),
-    ('Scripts/Makefile.common', 'Scripts/Makefile.common'),
-    ('Scripts/BroforceMods.DotSettings', 'Scripts/BroforceMods.DotSettings'),
-    ('LocalBroforcePath.example.props', 'Scripts/LocalBroforcePath.example.props'),
-    ('.editorconfig', '.editorconfig'),
-)
-
-
 def _make_target_name(name: str) -> str:
     return name.lower().replace(' ', '-')
 
@@ -300,67 +313,198 @@ def _makefile_uses_projects_list(repo_path: str) -> bool:
         return False
 
 
-def _shared_build_file_source(canonical_rel: str, template_dir: str, repos_parent: str) -> Optional[str]:
-    for root in (os.path.join(repos_parent, 'Broforce-Templates'), template_dir):
+def _shared_build_file_source(canonical_rel: str, template_dir: Optional[str],
+                              repos_parent: Optional[str]) -> Optional[str]:
+    checkout = os.path.join(repos_parent, 'Broforce-Templates') if repos_parent else None
+    for root in (checkout, template_dir):
+        if not root:
+            continue
         path = os.path.join(root, *canonical_rel.split('/'))
         if os.path.isfile(path):
             return path
     return None
 
 
-def _seed_build_system(repo_path: str, repo_name: str, template_dir: str, repos_parent: str) -> None:
+def _newer_copy_hint(source: str, canonical_rel: str, repos_parent: Optional[str]) -> str:
+    """What brings source up to a repo copy at a higher revision than source's."""
+    checkout = os.path.join(repos_parent, 'Broforce-Templates', *canonical_rel.split('/')) if repos_parent else None
+    return "update the Broforce-Templates checkout" if source == checkout else "reinstall bt"
+
+
+def _shared_build_files(repo_path: str, template_dir: Optional[str],
+                        repos_parent: Optional[str]) -> list[doctor.SharedBuildFile]:
+    return doctor.shared_build_files(repo_path, template_dir, repos_parent, _shared_build_file_source,
+                                     _newer_copy_hint)
+
+
+def _warn_build_file_drift(repo_path: str, template_dir: str, repos_parent: str) -> None:
+    """Warn for each shared build file the repo has that differs from its source, naming the fix."""
+    files = [f for f in _shared_build_files(repo_path, template_dir, repos_parent) if f.present]
+    for f in files:
+        if f.source is None:
+            print(f"{Colors.WARNING}Warning: {f.file.templates} not found in Broforce-Templates or bt's templates, "
+                  f"so {f.target} was not compared{Colors.ENDC}")
+        elif f.differs:
+            fix = f.fix if f.status == sync.NEWER else f"{f.fix} (run in {repo_path})"
+            print(f"{Colors.WARNING}Warning: {f.target} differs and was left unchanged: {f.message}{Colors.ENDC}")
+            print(f"{Colors.CYAN}    {ARROW} {fix}{Colors.ENDC}")
+    if all(f.status == sync.UNCHANGED for f in files):
+        print(f"{Colors.BLUE}Shared build files already up-to-date{Colors.ENDC}")
+
+
+@dataclass
+class SeedResult:
+    """The repo-relative files _seed_build_system wrote, and those it left because they existed."""
+    written: list[str] = field(default_factory=list)
+    kept: list[str] = field(default_factory=list)
+
+
+def _normalize_game_path(path: str) -> str:
+    return os.path.abspath(os.path.expanduser(path)).replace('\\', '/')
+
+
+def _default_profile_game_path() -> Optional[str]:
+    umm = r2modman.standard_root() / 'profiles' / r2modman.DEFAULT_PROFILE / 'UMM'
+    return umm.as_posix() if umm.is_dir() else None
+
+
+def _game_path_for_props(game_path: Optional[str], ask: bool) -> Optional[str]:
+    """BroforcePath for a new LocalBroforcePath.props: game_path, else the Default profile's UMM folder,
+    else with ask the user's answer, else None."""
+    if game_path:
+        return _normalize_game_path(game_path)
+    found = _default_profile_game_path()
+    if found or not ask:
+        return found
+    answer = prompts.text(
+        "Broforce game folder for BroforcePath (an r2modman profile's UMM folder):",
+        "Run bt install UMM-UMM to create r2modman's Default profile, or pass --game-path <the game's UMM folder>.")
+    if answer is None:
+        raise typer.Exit()
+    if not answer.strip():
+        print(f"{Colors.FAIL}Error: The game folder cannot be empty.{Colors.ENDC}")
+        raise typer.Exit(1)
+    return _normalize_game_path(answer.strip())
+
+
+def _local_props_text(repo_path: str, broforce_path: str, template_dir: str, repos_parent: str) -> str:
+    """The LocalBroforcePath.props to write, made from the synced example; exits 1 when the example is unusable."""
+    example_rel = next(f.templates for f in sync.SYNCED_FILES if f.consumer == 'LocalBroforcePath.example.props')
+    source = _shared_build_file_source(example_rel, template_dir, repos_parent)
+    if source is None:
+        print(f"{Colors.FAIL}Error: {example_rel} not found in Broforce-Templates or bt's templates, "
+              f"so {LOCAL_PROPS_NAME} can't be written{Colors.ENDC}")
+        raise typer.Exit(1)
+    with open(source, encoding='utf-8-sig') as f:
+        example = f.read()
+    try:
+        return local_props_text(example, broforce_path, sibling_libs_repo(repo_path))
+    except TemplateAnchorError as e:
+        print(f"{Colors.FAIL}Error: {source} has no {e.anchor} line to set, so {LOCAL_PROPS_NAME} "
+              f"can't be written{Colors.ENDC}")
+        raise typer.Exit(1)
+
+
+def _seed_build_system(repo_path: str, repo_name: str, template_dir: str, repos_parent: str,
+                       game_path: Optional[str] = None, ask_game_path: bool = False) -> SeedResult:
+    """Seed a repo with the synced files, a Makefile, the default .gitignore lines and LocalBroforcePath.props.
+
+    The props are written only when a BroforcePath is found: game_path, the Default profile, or with
+    ask_game_path the user's answer. No existing file is overwritten.
+    """
+    result = SeedResult()
+    props_path = os.path.join(repo_path, LOCAL_PROPS_NAME)
+    broforce_path = None if os.path.exists(props_path) else _game_path_for_props(game_path, ask_game_path)
+    props_text = None
+    if broforce_path:
+        props_text = _local_props_text(repo_path, broforce_path, template_dir, repos_parent)
+
     scripts_dir = os.path.join(repo_path, 'Scripts')
     if not os.path.exists(scripts_dir):
         os.makedirs(scripts_dir)
         print(f"{Colors.GREEN}Created Scripts directory: {scripts_dir}{Colors.ENDC}")
 
-    for dest_rel, canonical_rel in SHARED_BUILD_FILES:
-        dest = os.path.join(repo_path, *dest_rel.split('/'))
+    for synced in sync.SYNCED_FILES:
+        dest = os.path.join(repo_path, *synced.consumer.split('/'))
         if os.path.exists(dest):
+            result.kept.append(synced.consumer)
             continue
-        source = _shared_build_file_source(canonical_rel, template_dir, repos_parent)
+        source = _shared_build_file_source(synced.templates, template_dir, repos_parent)
         if source is None:
-            print(f"{Colors.WARNING}Warning: {canonical_rel} not found in template repo{Colors.ENDC}")
+            print(f"{Colors.WARNING}Warning: {synced.templates} not found in template repo{Colors.ENDC}")
             continue
         copy_file(source, dest)
-        print(f"{Colors.GREEN}Copied {dest_rel} to output repository{Colors.ENDC}")
+        result.written.append(synced.consumer)
+        print(f"{Colors.GREEN}Copied {synced.consumer} to output repository{Colors.ENDC}")
 
     makefile = os.path.join(repo_path, 'Makefile')
-    if not os.path.exists(makefile):
+    if os.path.exists(makefile):
+        result.kept.append('Makefile')
+    else:
         with open(makefile, 'w', encoding='utf-8') as f:
             f.write(f"PROJECT_NAME := {repo_name}\nAUTO_DISCOVER := 1\n\ninclude Scripts/Makefile.common\n")
+        result.written.append('Makefile')
         print(f"{Colors.GREEN}Created Makefile (auto-discover mode){Colors.ENDC}")
 
-    if write_default_gitignore(repo_path):
+    gitignore_existed = os.path.exists(os.path.join(repo_path, '.gitignore'))
+    added = write_default_gitignore(repo_path)
+    if not gitignore_existed:
+        result.written.append('.gitignore')
         print(f"{Colors.GREEN}Created .gitignore{Colors.ENDC}")
+    elif added:
+        result.written.append(f".gitignore (added {', '.join(added)})")
+        print(f"{Colors.GREEN}Added {', '.join(added)} to .gitignore{Colors.ENDC}")
+    else:
+        result.kept.append('.gitignore')
 
-    print(f"{Colors.CYAN}Add {repo_name} to SYNCED_REPOS in Broforce-Templates/Scripts/sync-targets.sh "
-          f"so sync-targets.sh keeps these files current.{Colors.ENDC}")
+    if os.path.exists(props_path):
+        result.kept.append(LOCAL_PROPS_NAME)
+    elif props_text:
+        with open(props_path, 'x', encoding='utf-8', newline='\n') as f:
+            f.write(props_text)
+        result.written.append(LOCAL_PROPS_NAME)
+        print(f"{Colors.GREEN}Wrote {LOCAL_PROPS_NAME} with BroforcePath {broforce_path}{Colors.ENDC}")
+        lib_path = resolve_build_props(scripts_dir).get('LibPath')
+        if not lib_path or not os.path.isdir(lib_path):
+            print(f"{Colors.WARNING}Warning: LibPath {lib_path} does not exist, so the build will warn BRO0003. "
+                  f"Clone BroforceMods beside this repo, or set LibPath in {LOCAL_PROPS_NAME} to the libs folder "
+                  f"of a BroforceMods or Broforce-Templates clone.{Colors.ENDC}")
+
+    print(f"{Colors.CYAN}Run bt doctor in {repo_path} to check that it is set up to build.{Colors.ENDC}")
+    checkout = os.path.join(repos_parent, 'Broforce-Templates')
+    if (sync.SYNCED_FILES[0].consumer in result.written and repo_name not in sync.SYNCED_REPOS
+            and os.path.isdir(checkout)):
+        consumers = os.path.join(checkout, 'Scripts', 'src', 'broforce_tools', 'sync.py')
+        print(f"{Colors.CYAN}Add {repo_name} to SYNCED_REPOS in {consumers} "
+              f"so sync.py keeps these files current.{Colors.ENDC}")
+    return result
 
 
 def _print_next_steps(output_repo_path: str, name: str, template_type: str, type_info: dict,
                       thunderstore_done: bool) -> None:
     steps = []
     if type_info["has_code"]:
-        scripts_dir = os.path.join(output_repo_path, 'Scripts')
-        if not (find_props_file(scripts_dir, LOCAL_PROPS_NAME) or find_props_file(scripts_dir, 'BroforceGlobal.props')):
-            if os.path.isfile(os.path.join(output_repo_path, 'LocalBroforcePath.example.props')):
-                steps.append(f"Copy LocalBroforcePath.example.props to {LOCAL_PROPS_NAME} in {output_repo_path} "
-                             f"and set BroforcePath in it to your game's UMM folder")
-            else:
-                steps.append(f"Create {LOCAL_PROPS_NAME} in {output_repo_path} setting BroforcePath to your game's "
-                             f"UMM folder (Broforce-Templates/Scripts/LocalBroforcePath.example.props shows the format)")
+        if not resolve_build_props(os.path.join(output_repo_path, 'Scripts')).props_files:
+            steps.append(f'Write {LOCAL_PROPS_NAME}: bt init-repo "{output_repo_path}" --game-path <the game\'s UMM folder>, '
+                         f'or run bt install UMM-UMM first and bt init-repo finds its profile')
         if template_type == "bro":
-            steps.append("Install BroMaker through r2modman (BroMakerLibPath finds it under BroforcePath's Mods folder), "
-                         "or set BroMakerLibPath in " + LOCAL_PROPS_NAME)
+            steps.append("Install BroMakerLib, which the bro builds against: bt install BroMaker-BroMaker")
         csproj = '/'.join([name, name, f"{name}.csproj"])
+        has_makefile = os.path.isfile(os.path.join(output_repo_path, 'Makefile'))
         if is_windows():
-            steps.append(f'Build it: open {name}/{name}.sln in Visual Studio, or run msbuild "{csproj}" in {output_repo_path}')
-        elif os.path.isfile(os.path.join(output_repo_path, 'Makefile')):
+            steps.append(f'Build it: open {name}/{name}.sln in Visual Studio, or run msbuild -restore "{csproj}" in {output_repo_path}')
+            make = f', or make {_make_target_name(name)} MSBUILD="dotnet msbuild -restore"' if has_makefile else ''
+            steps.append(f'With only the .NET SDK, build it with dotnet build "{csproj}"{make} in {output_repo_path}')
+        elif has_makefile:
             steps.append(f"Build it: make {_make_target_name(name)} in {output_repo_path}")
         else:
             steps.append(f'Build it: msbuild "{csproj}" in {output_repo_path}')
         steps.append(f"The build installs it into BroforcePath; launch Broforce to test your {template_type}")
+    elif template_type == "json-bro":
+        pngs = ", ".join(type_info["placeholder_files"])
+        steps.append(f"Edit {_csharp_identifier(name, '')}.json to set the bro's preset, parameters and cutscene")
+        steps.append(f"Replace the placeholder sprites ({pngs}) with your own")
+        steps.append("There is nothing to build. Install BroMakerLib, which loads the bro: bt install BroMaker-BroMaker")
     else:
         steps.append("Edit the .fa.json file to set the Wearer and sprite")
         steps.append("Replace placeholder.png with your sprite")
@@ -381,6 +525,7 @@ def do_create_project(
     non_interactive: bool = False,
     no_thunderstore: bool = False,
     with_rocketlib: bool = False,
+    game_path: Optional[str] = None,
 ) -> None:
     """Create a new project from templates."""
     template_dir = get_templates_dir()
@@ -444,11 +589,11 @@ def do_create_project(
     else:
         type_choices = [
             prompts.Choice(
-                title=display,
-                value=display.lower(),
-                shortcut_key=display[0].lower(),
+                title=info["display_name"],
+                value=type_key,
+                shortcut_key=info["display_name"][0].lower(),
             )
-            for display in get_display_names()
+            for type_key, info in PROJECT_TYPES.items()
         ]
         choice = prompts.select("What would you like to create?", type_choices,
                                 f"Pass -t/--type ({', '.join(get_type_names())}).", use_shortcuts=True)
@@ -473,7 +618,8 @@ def do_create_project(
 
     if not os.path.exists(output_repo_path):
         print(f"{Colors.FAIL}Error: Output repository does not exist: {output_repo_path}{Colors.ENDC}")
-        print(f"{Colors.WARNING}Please ensure the repository '{output_repo_name}' exists in: {repos_parent}{Colors.ENDC}")
+        print(f"{Colors.WARNING}Create it with bt init-repo \"{output_repo_path}\", "
+              f"or pass -o an existing repo's name or path.{Colors.ENDC}")
         raise typer.Exit(1)
 
     def release_folder_for(candidate: str) -> str:
@@ -481,7 +627,7 @@ def do_create_project(
 
     if not os.path.exists(templatePath):
         print(f"{Colors.FAIL}Error: Template directory not found: {templatePath}{Colors.ENDC}")
-        print(f"Please ensure the '{source_template_name}' directory exists in your repository.")
+        print(f"Update the Broforce-Templates checkout at {template_dir}, or reinstall bt.")
         raise typer.Exit(1)
 
     projects_list_mode = _makefile_uses_projects_list(output_repo_path)
@@ -568,7 +714,7 @@ def do_create_project(
     check_missing_required(missing)
 
     bromaker_version = None
-    if template_type == "bro":
+    if template_type in DECLARES_BROMAKER_VERSION:
         try:
             bromaker_version = get_dependency_versions()['BroMaker']
         except DependencyVersionsUnavailable as e:
@@ -591,23 +737,32 @@ def do_create_project(
     newReleaseFolder = release_folder_for(newName)
     newRepoPath = os.path.join(output_repo_path, newName)
 
-    if type_info and type_info["has_code"] and os.path.realpath(output_repo_path) != os.path.realpath(template_dir):
-        targets_dest = os.path.join(output_repo_path, 'Scripts', 'BroforceModBuild.targets')
-        targets_source = _shared_build_file_source('Scripts/BroforceModBuild.targets', str(template_dir), repos_parent)
+    if type_info:
+        absent = missing_anchors(templatePath, get_required_anchors(type_info, with_rocketlib),
+                                 type_info["file_patterns"])
+        if absent:
+            fail_on_missing_anchors(source_template_name, absent)
+    if setup_thunderstore:
+        check_readme_anchors(template_dir)
 
-        if not os.path.exists(targets_dest):
+    seeded = False
+    if type_info and type_info["has_code"] and os.path.realpath(output_repo_path) != os.path.realpath(template_dir):
+        if not os.path.exists(os.path.join(output_repo_path, 'Scripts', 'BroforceModBuild.targets')):
             _seed_build_system(output_repo_path, os.path.basename(repo_name_of(output_repo_name)),
-                               str(template_dir), repos_parent)
-        elif targets_source is None:
-            print(f"{Colors.WARNING}Warning: BroforceModBuild.targets not found in template repo{Colors.ENDC}")
-        elif filecmp.cmp(targets_source, targets_dest, shallow=False):
-            print(f"{Colors.BLUE}BroforceModBuild.targets already up-to-date{Colors.ENDC}")
+                               str(template_dir), repos_parent, game_path)
+            seeded = True
         else:
-            print(f"{Colors.WARNING}Warning: {targets_dest} differs from {targets_source} and was left unchanged{Colors.ENDC}")
-            print(f"{Colors.CYAN}Broforce-Templates/Scripts/sync-targets.sh --dry-run compares it with the canonical copy.{Colors.ENDC}")
+            _warn_build_file_drift(output_repo_path, str(template_dir), repos_parent)
 
         if ensure_local_props_ignored(output_repo_path):
             print(f"{Colors.GREEN}Added {LOCAL_PROPS_NAME} to {os.path.join(output_repo_path, '.gitignore')}{Colors.ENDC}")
+
+    if game_path and not seeded:
+        print(f"{Colors.WARNING}Note: --game-path applies only to a repo new to the build system, so it was "
+              f"not used here.{Colors.ENDC}")
+        if not resolve_build_props(os.path.join(output_repo_path, 'Scripts')).props_files:
+            print(f'{Colors.CYAN}To write {LOCAL_PROPS_NAME} here: bt init-repo "{output_repo_path}" '
+                  f'--game-path <the game\'s UMM folder>{Colors.ENDC}')
 
     try:
         os.makedirs(newReleaseFolder, exist_ok=True)
@@ -624,10 +779,8 @@ def do_create_project(
             find_replace(newRepoPath, type_info["class_prefix"], newNameNoSpaces, fileType)
 
             find_replace(newRepoPath, "AUTHOR_NAME", json.dumps(authorName, ensure_ascii=False)[1:-1], fileType)
-            find_replace(newRepoPath, "REPO_NAME", os.path.basename(repo_name_of(output_repo_name)), fileType)
 
-        if template_type == "bro":
-            find_replace(newRepoPath, "BroTemplate.cs", f"{newNameNoSpaces}.cs", "*.csproj")
+        if template_type in DECLARES_BROMAKER_VERSION:
             find_replace(newRepoPath, "BROMAKER_VERSION", bromaker_version, "*.json")
 
         if type_info["has_code"]:
@@ -643,21 +796,10 @@ def do_create_project(
                 if csproj_path:
                     break
             if csproj_path:
-                with open(csproj_path, 'r', encoding='utf-8') as f:
-                    content = f.read()
-                rocketlib_ref = (
-                    '    <Reference Include="RocketLib">\n'
-                    '      <HintPath>$(RocketLibPath)</HintPath>\n'
-                    '    </Reference>\n'
-                )
-                # Insert before the closing </ItemGroup> of the Reference block
-                content = content.replace(
-                    '    <Reference Include="UnityModManager">',
-                    rocketlib_ref + '    <Reference Include="UnityModManager">',
-                )
-                with open(csproj_path, 'w', encoding='utf-8') as f:
-                    f.write(content)
-                print(f"{Colors.GREEN}Added RocketLib reference{Colors.ENDC}")
+                if add_rocketlib_reference(csproj_path):
+                    print(f"{Colors.GREEN}Added RocketLib reference{Colors.ENDC}")
+                else:
+                    print(f"{Colors.BLUE}The csproj already references RocketLib, so none was added{Colors.ENDC}")
 
         changelogPath = os.path.join(newReleaseFolder, 'Changelog.md')
         changelogContent = '''## v1.0.0 (unreleased)
@@ -702,6 +844,8 @@ def do_create_project(
             shutil.rmtree(newRepoPath)
         if isinstance(e, OSError):
             raise
+        if isinstance(e, TemplateAnchorError):
+            fail_on_missing_anchors(source_template_name, [e.anchor])
         print(f"{Colors.FAIL}Error: Failed during file processing: {_error_text(e)}{Colors.ENDC}")
         import traceback
         traceback.print_exc()
@@ -830,13 +974,20 @@ def main_callback(
     choice = prompts.select(
         "What would you like to do?",
         [
+            prompts.Choice(title="Init repo   set up a repo for the build system", value="init-repo", shortcut_key="r"),
+            prompts.Choice(title="Doctor      check the repo is set up to build", value="doctor", shortcut_key="o"),
+            prompts.Choice(title="Build files update the repo's shared build files", value="update-build-files", shortcut_key="b"),
             prompts.Choice(title=f"Create      new {types_label} project", value="create", shortcut_key="c"),
+            prompts.Choice(title="List        list every project", value="list", shortcut_key="t"),
             prompts.Choice(title="Init        set up Thunderstore metadata", value="init", shortcut_key="i"),
             prompts.Choice(title="Package     build Thunderstore ZIP", value="package", shortcut_key="p"),
             prompts.Choice(title="Unreleased  list/package unreleased projects", value="unreleased", shortcut_key="u"),
             prompts.Choice(title="Changelog   add/show/edit changelog entries", value="changelog", shortcut_key="l"),
-            prompts.Choice(title="Config      view or edit configuration", value="config", shortcut_key="g"),
+            prompts.Choice(title="Search      find Broforce packages on Thunderstore", value="search", shortcut_key="s"),
+            prompts.Choice(title="Install     install a package into an r2modman profile", value="install", shortcut_key="n"),
             prompts.Choice(title="Deps        show dependency versions", value="deps", shortcut_key="d"),
+            prompts.Choice(title="Log         show or follow the UMM log", value="log", shortcut_key="v"),
+            prompts.Choice(title="Config      view or edit configuration", value="config", shortcut_key="g"),
             prompts.Choice(title="Help", value="help", shortcut_key="h"),
         ],
         menu_hint,
@@ -849,8 +1000,16 @@ def main_callback(
     if choice == "help":
         print(ctx.get_help())
         raise typer.Exit()
+    elif choice == "init-repo":
+        _menu_init_repo()
+    elif choice == "doctor":
+        doctor_cmd(json_output=False)
+    elif choice == "update-build-files":
+        _menu_update_build_files()
     elif choice == "create":
         do_create_project(None, None, None, None)
+    elif choice == "list":
+        list_projects(all_repos=False, json_output=False)
     elif choice == "init":
         selected = select_projects_interactive(repos_parent, 'init', use_all_repos=False)
         if not selected:
@@ -864,7 +1023,7 @@ def main_callback(
     elif choice == "unreleased":
         unreleased(all_repos=False, non_interactive=False, package_all=False, package=None,
                    allow_outdated_changelog=False, overwrite=False, update_deps=None,
-                   add_missing_deps=None, keep_unreleased=False)
+                   add_missing_deps=None, keep_unreleased=False, json_output=False)
     elif choice == "changelog":
         sub = prompts.select(
             "Changelog action:",
@@ -887,10 +1046,57 @@ def main_callback(
             changelog_show(project_name=None, all_repos=False, non_interactive=False)
         elif sub == "edit":
             changelog_edit(project_name=None, all_repos=False, non_interactive=False)
+    elif choice == "search":
+        _menu_search()
+    elif choice == "install":
+        _menu_install()
+    elif choice == "deps":
+        deps(refresh=False, json_output=False)
+    elif choice == "log":
+        _menu_log()
     elif choice == "config":
         _interactive_config(repos_parent)
-    elif choice == "deps":
-        deps(refresh=False)
+
+
+def _ask(answer):
+    """The answer of a prompt, exiting when it was cancelled."""
+    if answer is None:
+        raise typer.Exit()
+    return answer
+
+
+def _menu_init_repo() -> None:
+    path = _ask(prompts.text("Repo folder:", "Run: bt init-repo [<path>].", default=os.getcwd()))
+    init_repo(path=path.strip() or None, game_path=None)
+
+
+def _menu_update_build_files() -> None:
+    if _ask(prompts.confirm("Show what would change first (dry run)?",
+                            "Run: bt update-build-files --dry-run.", default=True)):
+        update_build_files(dry_run=True, force=False, overwrite=False)
+    if _ask(prompts.confirm("Update the build files?", "Run: bt update-build-files.", default=True)):
+        update_build_files(dry_run=False, force=False, overwrite=False)
+
+
+def _menu_search() -> None:
+    text = _ask(prompts.text("Search text (empty lists every package):", 'Run: bt search ["<text>"].'))
+    search(text=text.strip() or None, json_output=False)
+
+
+def _menu_install() -> None:
+    names = [entry["name"] for entry in _search_entries(None) if entry["name"]]
+    name = _ask(prompts.autocomplete("Package to install (Owner-Name):", names, "Run: bt install <Owner-Name>."))
+    if not name.strip():
+        raise typer.Exit()
+    install(package_name=name.strip(), version=None, profile=None)
+
+
+def _menu_log() -> None:
+    follow = _ask(prompts.confirm("Follow the log until Ctrl-C?", "Run: bt log, or bt log -f to follow.",
+                                  default=False))
+    mod = _ask(prompts.text("Mod Id to show (empty for every line):",
+                            "Run: bt log --mod <Id>, or without --mod for every line."))
+    log_cmd(profile=None, tail=None, mod=mod.strip() or None, follow=follow)
 
 
 @app.command("__complete", hidden=True)
@@ -911,10 +1117,11 @@ def create(
     non_interactive: bool = typer.Option(False, "-y", "--non-interactive", help="Fail instead of prompting for input"),
     no_thunderstore: bool = typer.Option(False, "--no-thunderstore", help="Skip Thunderstore metadata setup"),
     with_rocketlib: bool = typer.Option(False, "--with-rocketlib", "-r", help="Add RocketLib dependency"),
+    game_path: Optional[str] = typer.Option(None, "--game-path", help="BroforcePath for the LocalBroforcePath.props a repo new to the build system gets: the game's UMM folder (default: r2modman's Default profile, when it exists)"),
 ):
     """Create a new project from templates."""
     init_colors()
-    do_create_project(type, name, author, output_repo, non_interactive, no_thunderstore, with_rocketlib)
+    do_create_project(type, name, author, output_repo, non_interactive, no_thunderstore, with_rocketlib, game_path)
 
 
 @app.command("init-thunderstore")
@@ -972,44 +1179,87 @@ def package(
     update_deps: Optional[bool] = typer.Option(None, "--update-deps/--no-update-deps", help="Update outdated dependencies (default: yes in non-interactive)"),
     add_missing_deps: Optional[bool] = typer.Option(None, "--add-missing-deps/--no-add-missing-deps", help="Add missing dependencies (default: yes in non-interactive)"),
     keep_unreleased: bool = typer.Option(False, "--keep-unreleased", help="Don't strip '(unreleased)' tag from source changelog (for test packaging)"),
+    check: bool = typer.Option(False, "--check", help="Run the checks only: never prompt, write nothing, exit 1 when a check fails"),
+    json_output: bool = typer.Option(False, output.JSON_FLAG, help="Print one JSON document on stdout: the packages written, or with --check each project's failures and warnings"),
 ):
     """Create a Thunderstore-ready ZIP package."""
     init_colors()
     repos_parent = _repos_parent()
+
+    if check:
+        _check_packages(repos_parent, project_name, all_repos, json_output, version_override=version,
+                        allow_outdated_changelog=allow_outdated_changelog,
+                        update_deps=update_deps, add_missing_deps=add_missing_deps)
+        return
 
     # In non-interactive mode, project_name is required
     if non_interactive and not project_name:
         print(f"{Colors.FAIL}Error: Non-interactive mode requires a project name argument.{Colors.ENDC}")
         raise typer.Exit(1)
 
+    packaged = []
+
+    def package_one(project: Project, **options) -> None:
+        result = do_package(project, **options)
+        packaged.append({"project": project.name, "version": result.version, "zip": result.zip_path})
+
+    options = dict(
+        version_override=version,
+        non_interactive=non_interactive,
+        allow_outdated_changelog=allow_outdated_changelog,
+        overwrite=overwrite,
+        update_deps=update_deps,
+        add_missing_deps=add_missing_deps,
+        keep_unreleased=keep_unreleased,
+    )
     if project_name:
-        project = _find_named_project(repos_parent, project_name)
-        do_package(
-            project, version,
-            non_interactive=non_interactive,
-            allow_outdated_changelog=allow_outdated_changelog,
-            overwrite=overwrite,
-            update_deps=update_deps,
-            add_missing_deps=add_missing_deps,
-            keep_unreleased=keep_unreleased,
-        )
+        package_one(_find_named_project(repos_parent, project_name), **options)
     else:
         selected = select_projects_interactive(repos_parent, 'package', use_all_repos=all_repos)
         if not selected:
             raise typer.Exit()
-        _run_batch(
-            selected, do_package,
-            version_override=version,
-            non_interactive=non_interactive,
-            allow_outdated_changelog=allow_outdated_changelog,
-            overwrite=overwrite,
-            update_deps=update_deps,
-            add_missing_deps=add_missing_deps,
-            keep_unreleased=keep_unreleased,
-        )
+        _run_batch(selected, package_one, **options)
+    if json_output:
+        output.emit({"packages": packaged})
+
+
+def _check_packages(repos_parent: str, project_name: Optional[str], all_repos: bool, json_output: bool,
+                    **options) -> None:
+    if project_name:
+        projects = [_find_named_project(repos_parent, project_name)]
+    elif all_repos:
+        repos, _ = get_repos_to_search(repos_parent, True)
+        if not repos:
+            _fail_no_repos()
+        projects = find_projects(repos_parent, repos, require_metadata=True)
+        if not projects:
+            print(f"{Colors.CYAN}No projects with Thunderstore metadata found.{Colors.ENDC}")
+    else:
+        print(f"{Colors.FAIL}Error: --check needs a project name argument (bt package \"<name>\" --check), "
+              f"or --all-repos to check every project with Thunderstore metadata{Colors.ENDC}")
+        raise typer.Exit(1)
+
+    results = []
+    for project in projects:
+        print(f"\n{Colors.HEADER}Checking {project.name}{Colors.ENDC}")
+        report = check_package(project, os_error_failures=not project_name, **options)
+        results.append({"project": project.name, "failures": report.failures, "warnings": report.warnings})
+        if report.failures:
+            print(f"{Colors.FAIL}{project.name}: {len(report.failures)} check(s) failed{Colors.ENDC}")
+        else:
+            print(f"{Colors.GREEN}{CHECK} {project.name}: ready to package{Colors.ENDC}")
+
+    failed = [r["project"] for r in results if r["failures"]]
+    if len(results) > 1 and failed:
+        print(f"\n{Colors.WARNING}{len(failed)} project(s) failed: {', '.join(failed)}{Colors.ENDC}")
+    if json_output:
+        output.emit({"projects": results})
+    if failed:
+        raise typer.Exit(1)
 
 
 @app.command()
+@exit_on_os_error()
 def unreleased(
     all_repos: bool = typer.Option(False, "--all-repos", help="Show projects from all configured repos"),
     non_interactive: bool = typer.Option(False, "-y", "--non-interactive", help="Fail instead of prompting for input"),
@@ -1020,9 +1270,13 @@ def unreleased(
     update_deps: Optional[bool] = typer.Option(None, "--update-deps/--no-update-deps", help="Update outdated dependencies (default: yes in non-interactive)"),
     add_missing_deps: Optional[bool] = typer.Option(None, "--add-missing-deps/--no-add-missing-deps", help="Add missing dependencies (default: yes in non-interactive)"),
     keep_unreleased: bool = typer.Option(False, "--keep-unreleased", help="Don't strip '(unreleased)' tag from source changelog (for test packaging)"),
+    json_output: bool = typer.Option(False, output.JSON_FLAG, help="List as one JSON document on stdout, without prompting"),
 ):
     """List projects with unreleased changes and optionally package them."""
     init_colors()
+    if json_output and (package_all or package):
+        print(f"{Colors.FAIL}Error: --json only lists; run without it to use --package or --package-all{Colors.ENDC}")
+        raise typer.Exit(1)
     package_options = dict(
         allow_outdated_changelog=allow_outdated_changelog,
         overwrite=overwrite,
@@ -1039,6 +1293,8 @@ def unreleased(
     projects = find_projects(repos_parent, repos, require_metadata=True)
     if not projects:
         print(f"{Colors.CYAN}No projects with Thunderstore metadata found.{Colors.ENDC}")
+        if json_output:
+            output.emit({"projects": []})
         raise typer.Exit()
 
     unreleased_by_repo: dict[str, list[tuple[Project, str, list[str]]]] = {}
@@ -1057,6 +1313,8 @@ def unreleased(
 
     if not unreleased_by_repo:
         print(f"{Colors.CYAN}No projects with unreleased changes found.{Colors.ENDC}")
+        if json_output:
+            output.emit({"projects": []})
         raise typer.Exit()
 
     def print_unreleased_list(show_details: bool):
@@ -1079,10 +1337,16 @@ def unreleased(
             all_unreleased.append(project)
 
     # Handle non-interactive mode
-    if non_interactive or package_all or package:
+    if non_interactive or package_all or package or json_output:
         print_unreleased_list(False)
 
-        if package_all:
+        if json_output:
+            output.emit({"projects": [
+                {"name": project.name, "repo": repo_name, "version": version, "entries": entries}
+                for repo_name in sorted(unreleased_by_repo.keys())
+                for project, version, entries in sorted(unreleased_by_repo[repo_name], key=lambda x: x[0].name)
+            ]})
+        elif package_all:
             _run_batch(all_unreleased, do_package, non_interactive=True, **package_options)
         elif package:
             project_names = {p.name for p in all_unreleased}
@@ -1174,9 +1438,186 @@ def compat_check(
     do_compat_check(project, corpus or [], with_dlls or [], libs)
 
 
+@app.command("doctor")
+@exit_on_os_error()
+def doctor_cmd(
+    json_output: bool = typer.Option(False, output.JSON_FLAG, help="Print the checks as one JSON document on stdout"),
+):
+    """Check that the current repo is set up to build, naming the fix for each problem."""
+    init_colors()
+    if not doctor.report(doctor.run_checks(_shared_build_file_source, _newer_copy_hint)):
+        raise typer.Exit(1)
+
+
+@app.command("update-build-files")
+@exit_on_os_error()
+def update_build_files(
+    dry_run: bool = typer.Option(False, "--dry-run", help="Write nothing, and print each differing file's diff"),
+    force: bool = typer.Option(False, "--force", help="Write even when a file to update has uncommitted changes"),
+    overwrite: bool = typer.Option(False, "--overwrite", help="Also replace a file at the source's revision whose content differs"),
+):
+    """Update the current repo's shared build files from Broforce-Templates."""
+    init_colors()
+    repos_parent = _repos_parent()
+    current = detect_current_repo(repos_parent)
+    if not current:
+        print(f"{Colors.FAIL}Error: Run bt update-build-files inside a repo under {repos_parent} or a registered repo.{Colors.ENDC}")
+        raise typer.Exit(1)
+    repo_path = os.path.join(repos_parent, current)
+    if not os.path.isfile(os.path.join(repo_path, 'Scripts', 'BroforceModBuild.targets')):
+        print(f"{Colors.FAIL}Error: {repo_path} has no Scripts/BroforceModBuild.targets; set it up with bt init-repo.{Colors.ENDC}")
+        raise typer.Exit(1)
+    try:
+        template_dir = str(get_templates_dir())
+    except TemplatesDirNotFound as e:
+        print(f"{Colors.FAIL}Error: {e}{Colors.ENDC}")
+        raise typer.Exit(1)
+
+    sources, hints = {}, {}
+    for f in _shared_build_files(repo_path, template_dir, repos_parent):
+        if f.source is None:
+            print(f"{Colors.WARNING}Warning: {f.file.templates} not found in Broforce-Templates or bt's templates; skipped{Colors.ENDC}")
+            continue
+        sources[f.file] = f.source
+        hints[f.file] = f.newer_hint
+    if sync.SYNCED_FILES[0] not in sources:
+        print(f"{Colors.FAIL}Error: no source for {sync.SYNCED_FILES[0].templates}{Colors.ENDC}")
+        raise typer.Exit(1)
+
+    result = sync.sync_tree(sources, repo_path, dry_run=dry_run, overwrite=overwrite, force=force)
+    print(f"Updating build files in {repo_path}{' (dry run - nothing will be written)' if dry_run else ''}")
+    if result.forced:
+        print(sync.result_line('forced', result.refusal))
+    elif result.refused:
+        print(sync.result_line('would refuse', result.refusal) if dry_run
+              else sync.result_line('refused', f"{result.refusal}; nothing written (--force overrides)"))
+    for r in result.files:
+        if r.status == sync.MISSING:
+            continue
+        print(sync.file_line(r, dry_run=dry_run, refused=result.refused, hint=hints[r.file]))
+        if dry_run and r.differs:
+            print(sync.unified_diff(r), end='')
+    if result.refused and not dry_run:
+        raise typer.Exit(1)
+
+
+def _init_repo_config(repo_path: str, repos_parent: str, set_repos_parent: bool) -> None:
+    """With set_repos_parent, save repos_parent, then register the repo as config add-repo does.
+
+    When the NixOS module owns repos, the repo is left unregistered, with the refusal printed as a warning.
+    """
+    if set_repos_parent:
+        config = load_user_config()
+        config['repos_parent'] = repos_parent
+        if not save_config(config):
+            print(f"{Colors.FAIL}Error: Failed to save config file{Colors.ENDC}")
+            raise typer.Exit(1)
+        print(f"{Colors.GREEN}Set 'repos_parent' = {repos_parent}{Colors.ENDC}")
+
+    entry = repo_entry(repos_parent, repo_path)
+    if entry in get_configured_repos():
+        print(f"{Colors.BLUE}'{entry}' is already in configured repos{Colors.ENDC}")
+        return
+    refusal = _nix_managed_refusal('repos')
+    if refusal:
+        print(f"{Colors.WARNING}Warning: {refusal}{Colors.ENDC}")
+        return
+    _add_configured_repo(entry)
+
+
+@app.command("init-repo")
+@exit_on_os_error()
+def init_repo(
+    path: Optional[str] = typer.Argument(None, help="The repo folder (default: the current folder); created if missing"),
+    game_path: Optional[str] = typer.Option(None, "--game-path", help="BroforcePath for LocalBroforcePath.props: the game's UMM folder (default: r2modman's Default profile, else a prompt)"),
+):
+    """Set up a repo for the build system: shared build files, Makefile, .gitignore, LocalBroforcePath.props, and bt's config."""
+    init_colors()
+    repo_path = os.path.abspath(os.path.expanduser(path or os.getcwd()))
+    try:
+        template_dir = str(get_templates_dir())
+    except TemplatesDirNotFound as e:
+        print(f"{Colors.FAIL}Error: {e}{Colors.ENDC}")
+        raise typer.Exit(1)
+    set_repos_parent = not os.environ.get('BROFORCE_REPOS_PARENT') and 'repos_parent' not in load_config()
+    repos_parent = os.path.dirname(repo_path) if set_repos_parent else str(get_repos_parent())
+
+    result = _seed_build_system(repo_path, os.path.basename(repo_path), template_dir, repos_parent,
+                                game_path, ask_game_path=True)
+    print(f"\n{Colors.CYAN}Set up {repo_path}{Colors.ENDC}")
+    print(f"  Wrote: {', '.join(result.written) or 'nothing'}")
+    print(f"  Left as they were: {', '.join(result.kept) or 'nothing'}")
+
+    _init_repo_config(repo_path, repos_parent, set_repos_parent)
+
+
 @app.command()
+@exit_on_os_error()
+def install(
+    package_name: str = typer.Argument(..., metavar="OWNER-NAME", help="The Thunderstore package, as Owner-Name (bt search lists them)", autocompletion=_complete_none),
+    version: Optional[str] = typer.Option(None, "--version", help="Install this version instead of the latest", autocompletion=_complete_none),
+    profile: Optional[str] = typer.Option(None, "--profile", help="r2modman profile to install into (default: the one BroforcePath names, else Default)", autocompletion=_complete_none),
+):
+    """Install a Thunderstore package and its dependencies into an r2modman profile, as r2modman does."""
+    init_colors()
+    try:
+        plan = r2modman.plan_install(package_name, version, profile, os.getcwd())
+        print(plan.target.path)
+        for resolved in r2modman.execute_install(plan):
+            print(f"installed {resolved.full_name} {resolved.version_number}")
+    except (r2modman.InstallError, CommunityListingUnavailable, PackageDownloadFailed) as e:
+        print(f"{Colors.FAIL}Error: {e}{Colors.ENDC}")
+        raise typer.Exit(1)
+
+
+def _print_log_lines(lines: list[str]) -> None:
+    for line in lines:
+        print(line)
+    sys.stdout.flush()
+
+
+@app.command("log")
+@exit_on_os_error()
+def log_cmd(
+    profile: Optional[str] = typer.Option(None, "--profile", help="Read this r2modman profile's log instead of the one under BroforcePath", autocompletion=_complete_none),
+    tail: Optional[int] = typer.Option(None, "--tail", min=0, help="Print only the last N lines", autocompletion=_complete_none),
+    mod: Optional[str] = typer.Option(None, "--mod", help="Print only the lines this mod Id logged", autocompletion=_complete_none),
+    follow: bool = typer.Option(False, "--follow", "-f", help="Keep printing new lines, across game restarts, until interrupted"),
+):
+    """Print Unity Mod Manager's Log.txt, and on stderr where Unity's player log is."""
+    init_colors()
+    try:
+        path = umm_log.log_path(os.getcwd(), profile)
+    except r2modman.InstallError as e:
+        print(f"{Colors.FAIL}Error: {e}{Colors.ENDC}")
+        raise typer.Exit(1)
+    for label, player_log in umm_log.player_log_paths():
+        print(f"{label}: {player_log}", file=sys.stderr)
+
+    select = umm_log.ModFilter(mod)
+    if follow:
+        try:
+            umm_log.follow(path, _print_log_lines, tail=tail, select=select)
+        except KeyboardInterrupt:
+            raise typer.Exit(0)
+    if not path.is_file():
+        print(f"{Colors.FAIL}Error: no UMM log at {path}{Colors.ENDC}")
+        raise typer.Exit(1)
+    lines = select(umm_log.read_lines(path))
+    _print_log_lines(umm_log.last_lines(lines, tail))
+
+
+def _iso_time(timestamp: Optional[float]) -> Optional[str]:
+    if not timestamp:
+        return None
+    return datetime.fromtimestamp(timestamp, timezone.utc).isoformat(timespec='seconds')
+
+
+@app.command()
+@exit_on_os_error()
 def deps(
     refresh: bool = typer.Option(False, "--refresh", "-r", help="Force re-fetch from Thunderstore API"),
+    json_output: bool = typer.Option(False, output.JSON_FLAG, help="Print the versions as one JSON document on stdout"),
 ):
     """Show dependency versions (cached from Thunderstore API)."""
     init_colors()
@@ -1216,6 +1657,7 @@ def deps(
         else:
             print(f"  {name}: {version}")
 
+    last_fetch_attempt = next_fetch = None
     if cache_data:
         try:
             cache_time = cache_data.get('timestamp', 0)
@@ -1223,6 +1665,7 @@ def deps(
             age_str = format_age(age_seconds)
             ttl = FETCH_RETRY_INTERVAL if cache_data.get('fallbacks') else CACHE_DURATION
             expires_in = ttl - age_seconds
+            last_fetch_attempt, next_fetch = cache_time, cache_time + ttl
             if expires_in > 0:
                 if expires_in < 3600:
                     exp_str = f"{int(expires_in / 60)}m"
@@ -1232,8 +1675,160 @@ def deps(
             else:
                 print(f"\n{Colors.WARNING}Cache expired (last fetch attempt {age_str} ago){Colors.ENDC}")
         except (TypeError, ValueError):
-            pass
+            last_fetch_attempt = next_fetch = None
     print(f"{Colors.CYAN}Use --refresh to force re-fetch from Thunderstore API{Colors.ENDC}")
+
+    if json_output:
+        output.emit({
+            "dependencies": [
+                {"name": name, "version": version, "fetched": name not in fallbacks,
+                 "fetched_at": _iso_time(fetched_at.get(name))}
+                for name, version in sorted(versions.items())
+            ],
+            "last_fetch_attempt": _iso_time(last_fetch_attempt),
+            "next_fetch": _iso_time(next_fetch),
+            "cache_expired": None if next_fetch is None else next_fetch <= time.time(),
+        })
+
+
+RELEASE_STATE_FILES = ('Changelog.md', 'manifest.json', 'README.md', 'icon.png')
+
+
+def _read_listed_version(read) -> Optional[str]:
+    try:
+        version = read()
+    except PackageInputError as e:
+        print(f"{Colors.WARNING}Warning: {e}{Colors.ENDC}", file=sys.stderr)
+        return None
+    return version if isinstance(version, str) else None
+
+
+def _project_csproj(project: Project) -> Optional[str]:
+    found = find_csproj_files(project.project_dir)
+    return next((p for p in found if os.path.basename(p) == f"{project.name}.csproj"), found[0] if found else None)
+
+
+def _list_entry(project: Project) -> dict:
+    changelog_path = project.get_changelog_path()
+    release_dir = project.get_releases_path() or (os.path.dirname(changelog_path) if changelog_path else None)
+    manifest_path = os.path.join(release_dir, 'manifest.json') if release_dir else None
+
+    changelog_version = None
+    if changelog_path:
+        # A changelog that can't be read prints a warning on stdout; it belongs on stderr
+        with contextlib.redirect_stdout(sys.stderr):
+            changelog_version = get_version_from_changelog(changelog_path)
+    manifest_version = None
+    if manifest_path and os.path.isfile(manifest_path):
+        manifest_version = _read_listed_version(lambda: read_json_file(manifest_path).get('version_number'))
+    metadata_version = None
+    if project.metadata_dir:
+        metadata_version = _read_listed_version(
+            lambda: (read_version_metadata(project.metadata_dir, project.project_type)[1] or {}).get('Version'))
+
+    def absolute(path: Optional[str]) -> Optional[str]:
+        return os.path.abspath(path) if path else None
+
+    state = []
+    if release_dir:
+        state = [name for name in RELEASE_STATE_FILES
+                 if (find_changelog(release_dir) if name == 'Changelog.md'
+                     else os.path.isfile(os.path.join(release_dir, name)))]
+    return {
+        "name": project.name,
+        "repo": project.repo,
+        "type": project.project_type,
+        "csproj": absolute(_project_csproj(project)),
+        "metadata": absolute(project.metadata_dir),
+        "release": absolute(release_dir),
+        "versions": {"changelog": changelog_version, "manifest": manifest_version, "metadata": metadata_version},
+        "state": state,
+    }
+
+
+def _list_line(entry: dict) -> str:
+    versions = ','.join(f"{label}:{entry['versions'][label] or '-'}" for label in ('changelog', 'manifest', 'metadata'))
+    return '\t'.join([
+        entry["name"],
+        f"type={entry['type'] or ''}",
+        f"csproj={entry['csproj'] or ''}",
+        f"metadata={entry['metadata'] or ''}",
+        f"release={entry['release'] or ''}",
+        f"versions={versions}",
+        f"state={','.join(entry['state'])}",
+    ])
+
+
+@app.command("list")
+@exit_on_os_error()
+def list_projects(
+    all_repos: bool = typer.Option(False, "--all-repos", help="List projects from all configured repos"),
+    json_output: bool = typer.Option(False, output.JSON_FLAG, help="List as one JSON document on stdout"),
+):
+    """List every project, with or without Thunderstore metadata, one line each."""
+    init_colors()
+    repos_parent = _repos_parent()
+    repos, _ = get_repos_to_search(repos_parent, all_repos)
+    if not repos:
+        _fail_no_repos()
+
+    entries = [_list_entry(project) for project in find_projects(repos_parent, repos)]
+    if json_output:
+        output.emit({"projects": entries})
+        return
+    for entry in entries:
+        print(_list_line(entry))
+
+
+def _search_entry(package: dict) -> dict:
+    latest = latest_version(package)
+    return {
+        "name": package.get('full_name'),
+        "version": latest.get('version_number') if latest else None,
+        "description": latest.get('description') if latest else None,
+        "dependencies": list(latest.get('dependencies') or []) if latest else [],
+    }
+
+
+def _search_entries(text: Optional[str]) -> list[dict]:
+    """The non-deprecated community packages whose name or description holds text; exits 1 when Thunderstore can't be read."""
+    try:
+        listing = fetch_community_listing()
+    except CommunityListingUnavailable as e:
+        print(f"{Colors.FAIL}Error: {e}{Colors.ENDC}")
+        raise typer.Exit(1)
+
+    needle = text.casefold() if text else None
+    entries = []
+    for package in listing:
+        if package.get('is_deprecated'):
+            continue
+        entry = _search_entry(package)
+        if needle and not any(needle in (entry[field] or '').casefold() for field in ('name', 'description')):
+            continue
+        entries.append(entry)
+    return entries
+
+
+@app.command()
+@exit_on_os_error()
+def search(
+    text: Optional[str] = typer.Argument(None, help="Show only packages whose name or description contains this, ignoring case"),
+    json_output: bool = typer.Option(False, output.JSON_FLAG, help="List as one JSON document on stdout"),
+):
+    """List the Broforce packages on Thunderstore, one line each."""
+    init_colors()
+    entries = _search_entries(text)
+    if json_output:
+        output.emit({"packages": entries})
+        return
+    for entry in entries:
+        print('\t'.join([
+            entry["name"] or '',
+            entry["version"] or '',
+            ' '.join((entry["description"] or '').split()),
+            f"deps={','.join(entry['dependencies'])}",
+        ]))
 
 
 changelog_app = typer.Typer(help="Manage project changelogs")
@@ -1394,12 +1989,36 @@ CONFIG_SETTABLE_KEYS = {
 }
 
 
-def _refuse_if_nix_managed(key: str) -> None:
-    """Exit if a config key is owned by the NixOS module."""
+def _nix_managed_refusal(key: str) -> Optional[str]:
+    """Why a config key can't be written when the NixOS module owns it, else None."""
     option = nix_managed_option(key)
     if option:
-        print(f"{Colors.FAIL}Error: '{key}' is managed by NixOS option {option}; change it in your NixOS configuration{Colors.ENDC}")
+        return f"'{key}' is managed by NixOS option {option}; change it in your NixOS configuration"
+    return None
+
+
+def _refuse_if_nix_managed(key: str) -> None:
+    """Exit if a config key is owned by the NixOS module."""
+    refusal = _nix_managed_refusal(key)
+    if refusal:
+        print(f"{Colors.FAIL}Error: {refusal}{Colors.ENDC}")
         raise typer.Exit(1)
+
+
+def _add_configured_repo(repo_name: str) -> list[str]:
+    """Append repo_name to the user config's repos unless it is there; return that list."""
+    config = load_user_config()
+    repos = config.get('repos', [])
+    if repo_name in repos:
+        print(f"{Colors.BLUE}'{repo_name}' is already in configured repos{Colors.ENDC}")
+        return repos
+    repos.append(repo_name)
+    config['repos'] = repos
+    if not save_config(config):
+        print(f"{Colors.FAIL}Error: Failed to save config file{Colors.ENDC}")
+        raise typer.Exit(1)
+    print(f"{Colors.GREEN}Added '{repo_name}' to configured repos{Colors.ENDC}")
+    return repos
 
 
 @config_app.command("show")
@@ -1528,19 +2147,7 @@ def config_add_repo(
     else:
         repo_name = name
 
-    config = load_user_config()
-    repos = config.get('repos', [])
-
-    if repo_name in repos:
-        print(f"{Colors.BLUE}'{repo_name}' is already in configured repos{Colors.ENDC}")
-    else:
-        repos.append(repo_name)
-        config['repos'] = repos
-        if save_config(config):
-            print(f"{Colors.GREEN}Added '{repo_name}' to configured repos{Colors.ENDC}")
-        else:
-            print(f"{Colors.FAIL}Error: Failed to save config file{Colors.ENDC}")
-            raise typer.Exit(1)
+    repos = _add_configured_repo(repo_name)
 
     print(f"\n{Colors.CYAN}Configured repos:{Colors.ENDC}")
     for r in repos:
@@ -1714,7 +2321,13 @@ def _interactive_config(repos_parent: Optional[str]):
 
 def run():
     """Entry point for the CLI."""
-    if not sys.stdout.isatty():
+    if hasattr(sys.stdout, 'reconfigure'):
+        sys.stdout.reconfigure(errors='replace')
+    json_requested = output.json_requested(sys.argv[1:])
+    if json_requested or not sys.stdout.isatty():
         # Rich help truncates long option names to fit its table; plain help prints them whole.
         app.rich_markup_mode = None
+    if json_requested:
+        # Click reports a usage error before any command runs, so the wrapper goes around the whole app
+        output.run_json(lambda: app(prog_name="bt", standalone_mode=False))
     app(prog_name="bt")

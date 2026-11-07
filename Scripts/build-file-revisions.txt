@@ -1,0 +1,7 @@
+# <Templates path> <revision> <sha256 of the file's content>, one entry per line. Every Revision: bump adds an
+# entry, and an entry, once on master, is never edited or removed.
+Scripts/BroforceModBuild.targets 1 fedfe17613efe46c695a8f7ce875b987055c65c8cb2009da8146537a94aef59a
+Scripts/Makefile.common 1 3da16fb49364650cca5d88d52e4548fe308c0e06e64bf0b6c04857cd7eb00fb3
+Scripts/BroforceMods.DotSettings 1 37f753c804b9ceb4ed81b8e5c13d7a0cec7e305f4a0a29e32e21a556008f6a01
+Scripts/LocalBroforcePath.example.props 1 e72157fec361439f67f78390e022c068f62785db71ad8b22b57a88bc1f703a3c
+.editorconfig 1 7edffc4bec545da32ef1585034dc5693e1c6085c4d9b5812df1da5aef4e7c04a

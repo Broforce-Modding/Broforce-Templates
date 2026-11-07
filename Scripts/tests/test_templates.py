@@ -1,16 +1,17 @@
-"""Tests for templates module - file operations and props parsing."""
+"""Tests for templates module - file operations and build props resolution."""
+import os
 import stat
 
 import pytest
 
 from broforce_tools.templates import (
+    TemplateAnchorError,
     copy_file,
     copyanything,
     regenerate_guids,
-    find_props_file,
     find_replace,
-    parse_props_file,
     rename_files,
+    resolve_build_props,
 )
 
 
@@ -183,55 +184,243 @@ class TestRegenerateGuids:
         assert "\r\n" in sln
         assert f'"{new_project.lower()}"' in info
 
-    def test_no_guids_leaves_files_alone(self, tmp_path):
+    def test_no_guids_is_a_missing_anchor_and_leaves_files_alone(self, tmp_path):
         (tmp_path / "a.cs").write_text("class A {}")
-        regenerate_guids(str(tmp_path))
+        with pytest.raises(TemplateAnchorError):
+            regenerate_guids(str(tmp_path))
         assert (tmp_path / "a.cs").read_text() == "class A {}"
 
 
-class TestFindPropsFile:
-    def test_finds_in_current_dir(self, tmp_path):
-        (tmp_path / "Test.props").write_text("<Project/>")
-        assert find_props_file(str(tmp_path), "Test.props") is not None
-
-    def test_finds_in_parent(self, tmp_path):
-        (tmp_path / "Test.props").write_text("<Project/>")
-        child = tmp_path / "child"
-        child.mkdir()
-        result = find_props_file(str(child), "Test.props")
-        assert result is not None
-        assert "Test.props" in result
-
-    def test_returns_none_when_not_found(self, tmp_path):
-        assert find_props_file(str(tmp_path), "NonExistent.props") is None
+MSBUILD_NS = "http://schemas.microsoft.com/developer/msbuild/2003"
 
 
-class TestParsePropsFile:
-    def test_extracts_namespaced_property(self, tmp_path):
-        props = tmp_path / "test.props"
-        props.write_text(
-            '<?xml version="1.0"?>\n'
-            '<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">\n'
-            '  <PropertyGroup><BroforcePath>C:\\Games\\Broforce</BroforcePath></PropertyGroup>\n'
-            '</Project>'
-        )
-        assert parse_props_file(str(props), "BroforcePath") == "C:\\Games\\Broforce"
+def write_props(path, body, namespace=True):
+    """A props file holding body inside its Project element."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    xmlns = f' xmlns="{MSBUILD_NS}"' if namespace else ""
+    path.write_text(f'<?xml version="1.0" encoding="utf-8"?>\n<Project{xmlns}>\n{body}\n</Project>\n')
+    return path
 
-    def test_extracts_non_namespaced_property(self, tmp_path):
-        props = tmp_path / "test.props"
-        props.write_text(
-            '<Project>\n'
-            '  <PropertyGroup><MyProp>value</MyProp></PropertyGroup>\n'
-            '</Project>'
-        )
-        assert parse_props_file(str(props), "MyProp") == "value"
 
-    def test_returns_none_for_missing_property(self, tmp_path):
-        props = tmp_path / "test.props"
-        props.write_text('<Project><PropertyGroup></PropertyGroup></Project>')
-        assert parse_props_file(str(props), "Missing") is None
+@pytest.fixture
+def layout(tmp_path, monkeypatch):
+    """repos/Repo with its Scripts/BroforceModBuild.targets, HOME under tmp_path, and Linux defaults."""
+    monkeypatch.setattr("broforce_tools.templates.is_windows", lambda: False)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    repo = tmp_path / "repos" / "Repo"
+    (repo / "Scripts").mkdir(parents=True)
+    (repo / "Scripts" / "BroforceModBuild.targets").write_text("<Project/>")
+    return repo
 
-    def test_handles_malformed_xml(self, tmp_path):
-        props = tmp_path / "bad.props"
-        props.write_text("not xml at all")
-        assert parse_props_file(str(props), "Anything") is None
+
+class TestResolveBuildProps:
+    def test_reads_property_groups_and_skips_a_target(self, layout):
+        global_props = write_props(layout.parent / "BroforceGlobal.props", """
+  <PropertyGroup>
+    <BroforcePath>/game/UMM/</BroforcePath>
+  </PropertyGroup>
+  <Target Name="Guard" BeforeTargets="Build" Condition="'$(CLAUDECODE)' != ''">
+    <PropertyGroup><LibPath>/from/target</LibPath></PropertyGroup>
+    <Error Code="BRO0015" Text="no" />
+  </Target>""")
+        props = resolve_build_props(str(layout / "Scripts"))
+        assert props.get("BroforcePath") == "/game/UMM/"
+        assert props.get("LibPath") == str(layout.parent / "BroforceMods" / "libs")
+        assert props.set_by_props == {"BroforcePath"}
+        assert props.props_files == [str(global_props)]
+        assert props.parse_errors == () and props.skipped == ()
+
+    def test_reads_a_props_file_without_the_msbuild_namespace(self, layout):
+        write_props(layout / "LocalBroforcePath.props",
+                    "<PropertyGroup><BroforcePath>/plain</BroforcePath></PropertyGroup>", namespace=False)
+        assert resolve_build_props(str(layout / "Scripts")).get("BroforcePath") == "/plain"
+
+    def test_expands_an_earlier_property_and_the_environment(self, layout, monkeypatch):
+        monkeypatch.setenv("BT_TEST_GAMES", "/games")
+        write_props(layout / "LocalBroforcePath.props", """
+  <PropertyGroup>
+    <BroforcePath>$(BT_TEST_GAMES)/Broforce</BroforcePath>
+    <RocketLibPath>$(BroforcePath)/custom/RocketLib.dll</RocketLibPath>
+    <LibPath>$(BT_TEST_UNSET_VARIABLE)/libs</LibPath>
+  </PropertyGroup>""")
+        props = resolve_build_props(str(layout / "Scripts"))
+        assert props.get("BroforcePath") == "/games/Broforce"
+        assert props.get("RocketLibPath") == "/games/Broforce/custom/RocketLib.dll"
+        assert props.get("LibPath") == "/libs"
+
+    def test_msbuildthisfiledirectory_is_the_props_files_own_folder(self, layout):
+        write_props(layout.parent / "BroforceGlobal.props",
+                    "<PropertyGroup><LibPath>$(MSBuildThisFileDirectory)BroforceMods/libs</LibPath></PropertyGroup>")
+        write_props(layout / "LocalBroforcePath.props",
+                    "<PropertyGroup><BroMakerLibPath>$(MSBuildThisFileDirectory)../Bro-Maker/B.dll"
+                    "</BroMakerLibPath></PropertyGroup>")
+        props = resolve_build_props(str(layout / "Scripts"))
+        assert props.get("LibPath") == f"{layout.parent}{os.sep}BroforceMods/libs"
+        assert props.get("BroMakerLibPath") == f"{layout}{os.sep}../Bro-Maker/B.dll"
+
+    def test_local_props_override_global_props(self, layout):
+        write_props(layout.parent / "BroforceGlobal.props",
+                    "<PropertyGroup><BroforcePath>/global</BroforcePath><LibPath>/global/libs</LibPath>"
+                    "<RocketLibPath>/global/R.dll</RocketLibPath></PropertyGroup>")
+        write_props(layout / "LocalBroforcePath.props",
+                    "<PropertyGroup><BroforcePath>/local</BroforcePath>"
+                    "<BroMakerLibPath>$(LibPath)/B.dll</BroMakerLibPath></PropertyGroup>")
+        props = resolve_build_props(str(layout / "Scripts"))
+        assert props.get("BroforcePath") == "/local"
+        assert props.get("LibPath") == "/global/libs"
+        assert props.get("RocketLibPath") == "/global/R.dll"
+        assert props.get("BroMakerLibPath") == "/global/libs/B.dll"
+        assert props.global_props == str(layout.parent / "BroforceGlobal.props")
+        assert props.local_props == str(layout / "LocalBroforcePath.props")
+
+    def test_conditions_on_an_earlier_property(self, layout):
+        write_props(layout.parent / "BroforceGlobal.props",
+                    "<PropertyGroup><BroforcePath>/global</BroforcePath></PropertyGroup>")
+        write_props(layout / "LocalBroforcePath.props", """
+  <PropertyGroup>
+    <BroforcePath Condition="'$(BroforcePath)' == ''">/local</BroforcePath>
+    <LibPath Condition=" '$(BroforcePath)' != '' AND '$(OS)' != 'Windows_NT' ">/set/libs</LibPath>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(broforcepath)' == '/GLOBAL'">
+    <RocketLibPath>/r.dll</RocketLibPath>
+  </PropertyGroup>""")
+        props = resolve_build_props(str(layout / "Scripts"))
+        assert props.get("BroforcePath") == "/global"
+        assert props.get("LibPath") == "/set/libs"
+        assert props.get("RocketLibPath") == "/r.dll"
+        assert props.parse_errors == () and props.skipped == ()
+
+    def test_condition_it_cannot_evaluate_skips_the_property_with_a_warning(self, layout):
+        write_props(layout / "LocalBroforcePath.props", """
+  <PropertyGroup>
+    <BroforcePath Condition="$([MSBuild]::IsOSPlatform('Linux'))">/linux</BroforcePath>
+  </PropertyGroup>""")
+        props = resolve_build_props(str(layout / "Scripts"))
+        assert not props.is_set_by_props("BroforcePath")
+        assert props.parse_errors == ()
+        assert len(props.skipped) == 1 and "BroforcePath skipped" in props.skipped[0]
+
+    def test_unparseable_props_file_is_found_with_a_warning(self, layout):
+        (layout / "LocalBroforcePath.props").write_text("not xml")
+        props = resolve_build_props(str(layout / "Scripts"))
+        assert props.props_files == [str(layout / "LocalBroforcePath.props")]
+        assert [path for path, _ in props.parse_errors] == [str(layout / "LocalBroforcePath.props")]
+        assert props.skipped == ()
+
+
+class TestResolveBuildPropsDefaults:
+    def test_broforcepath_defaults_to_the_linux_steam_folder_and_is_not_set_by_props(self, layout, tmp_path):
+        write_props(layout / "LocalBroforcePath.props", "<PropertyGroup><LibPath>/l</LibPath></PropertyGroup>")
+        props = resolve_build_props(str(layout / "Scripts"))
+        assert props.get("BroforcePath") == f"{tmp_path}/home/.steam/steam/steamapps/common/Broforce"
+        assert not props.is_set_by_props("BroforcePath")
+        assert props.is_set_by_props("LibPath")
+
+    def test_broforcepath_defaults_to_the_windows_steam_folder(self, layout, monkeypatch):
+        monkeypatch.setattr("broforce_tools.templates.is_windows", lambda: True)
+        props = resolve_build_props(str(layout / "Scripts"))
+        assert props.get("BroforcePath") == r"C:\Program Files (x86)\Steam\steamapps\common\Broforce"
+        assert props.set_by_props == frozenset()
+
+    def test_empty_broforcepath_in_props_takes_the_default(self, layout, tmp_path):
+        write_props(layout / "LocalBroforcePath.props", "<PropertyGroup><BroforcePath></BroforcePath></PropertyGroup>")
+        props = resolve_build_props(str(layout / "Scripts"))
+        assert props.get("BroforcePath") == f"{tmp_path}/home/.steam/steam/steamapps/common/Broforce"
+        assert not props.is_set_by_props("BroforcePath")
+
+    def test_libpath_under_the_folder_holding_global_props(self, layout, tmp_path):
+        write_props(tmp_path / "BroforceGlobal.props", "")
+        write_props(layout / "LocalBroforcePath.props", "")
+        props = resolve_build_props(str(layout / "Scripts"))
+        assert props.get("BroforceReposRoot") == str(tmp_path)
+        assert props.get("LibPath") == str(tmp_path / "BroforceMods" / "libs")
+
+    def test_libpath_under_the_folder_above_local_props(self, layout):
+        write_props(layout / "LocalBroforcePath.props", "")
+        props = resolve_build_props(str(layout / "Scripts"))
+        assert props.get("LibPath") == str(layout.parent / "BroforceMods" / "libs")
+
+    def test_the_environments_libpath_takes_the_default(self, layout, monkeypatch):
+        monkeypatch.setenv("LIBPATH", r"C:\Windows\Microsoft.NET\Framework\v4.0.30319")
+        write_props(layout / "LocalBroforcePath.props", "")
+        props = resolve_build_props(str(layout / "Scripts"))
+        assert props.get("LibPath") == str(layout.parent / "BroforceMods" / "libs")
+        assert not props.is_set_by_props("LibPath")
+        assert props.get("_LibPathUserSet") is None
+
+    def test_a_props_libpath_wins_over_the_environments_libpath(self, layout, monkeypatch):
+        monkeypatch.setenv("LIBPATH", r"C:\Windows\Microsoft.NET\Framework\v4.0.30319")
+        write_props(layout / "LocalBroforcePath.props", "<PropertyGroup><LibPath>/l</LibPath></PropertyGroup>")
+        props = resolve_build_props(str(layout / "Scripts"))
+        assert props.get("LibPath") == "/l"
+        assert props.is_set_by_props("LibPath")
+        assert props.get("_LibPathUserSet") == "true"
+
+    def test_a_props_libpath_equal_to_the_environments_libpath_takes_the_default(self, layout, monkeypatch):
+        monkeypatch.setenv("LIBPATH", "/Framework")
+        write_props(layout / "LocalBroforcePath.props",
+                    "<PropertyGroup><LibPath>/framework</LibPath></PropertyGroup>")
+        props = resolve_build_props(str(layout / "Scripts"))
+        assert props.get("LibPath") == str(layout.parent / "BroforceMods" / "libs")
+        assert not props.is_set_by_props("LibPath")
+
+    def test_libpath_under_the_repos_parent_without_props(self, layout):
+        project = layout / "Proj" / "Proj"
+        project.mkdir(parents=True)
+        props = resolve_build_props(str(project))
+        assert props.props_files == []
+        assert props.get("LibPath") == str(layout.parent / "BroforceMods" / "libs")
+
+    def library_at(self, layout, tmp_path, *installed):
+        """The resolved BroMakerLibPath and RocketLibPath with empty DLLs at the given paths under Mods."""
+        game = tmp_path / "game"
+        write_props(layout / "LocalBroforcePath.props",
+                    f"<PropertyGroup><BroforcePath>{game}/</BroforcePath></PropertyGroup>")
+        mods = game / "Mods"
+        for rel in installed:
+            dll = mods.joinpath(*rel.split("/"))
+            dll.parent.mkdir(parents=True, exist_ok=True)
+            dll.write_bytes(b"")
+        props = resolve_build_props(str(layout / "Scripts"))
+        assert not props.is_set_by_props("BroMakerLibPath") and not props.is_set_by_props("RocketLibPath")
+        return mods, props.get("BroMakerLibPath"), props.get("RocketLibPath")
+
+    def test_with_nothing_installed_library_paths_fall_back_to_the_source_build(self, layout, tmp_path):
+        mods, bromaker, rocketlib = self.library_at(layout, tmp_path)
+        assert bromaker == str(mods / "BroMaker" / "BroMakerLib.dll")
+        assert rocketlib == str(mods / "RocketLib" / "RocketLib.dll")
+
+    def test_source_builds_are_found(self, layout, tmp_path):
+        mods, bromaker, rocketlib = self.library_at(
+            layout, tmp_path, "BroMaker/BroMakerLib.dll", "RocketLib/RocketLib.dll")
+        assert bromaker == str(mods / "BroMaker" / "BroMakerLib.dll")
+        assert rocketlib == str(mods / "RocketLib" / "RocketLib.dll")
+
+    @pytest.mark.parametrize("bromaker_folder, rocketlib_folder", [
+        ("BroMakerLib", "RocketLib"),
+        ("BroMaker", "SomethingElse"),
+    ])
+    def test_a_thunderstore_install_is_found_in_whatever_folder_it_holds(self, layout, tmp_path, bromaker_folder,
+                                                                         rocketlib_folder):
+        mods, bromaker, rocketlib = self.library_at(
+            layout, tmp_path, f"BroMaker-BroMaker/{bromaker_folder}/BroMakerLib.dll",
+            f"RocketLib-RocketLib/{rocketlib_folder}/RocketLib.dll")
+        assert bromaker == str(mods / "BroMaker-BroMaker" / bromaker_folder / "BroMakerLib.dll")
+        assert rocketlib == str(mods / "RocketLib-RocketLib" / rocketlib_folder / "RocketLib.dll")
+
+    def test_a_source_build_wins_over_a_thunderstore_install(self, layout, tmp_path):
+        mods, bromaker, rocketlib = self.library_at(
+            layout, tmp_path, "BroMaker/BroMakerLib.dll", "BroMaker-BroMaker/BroMakerLib/BroMakerLib.dll",
+            "RocketLib/RocketLib.dll", "RocketLib-RocketLib/RocketLib/RocketLib.dll")
+        assert bromaker == str(mods / "BroMaker" / "BroMakerLib.dll")
+        assert rocketlib == str(mods / "RocketLib" / "RocketLib.dll")
+
+    def test_a_thunderstore_dll_not_one_folder_down_is_not_found(self, layout, tmp_path):
+        mods, bromaker, rocketlib = self.library_at(
+            layout, tmp_path, "BroMaker-BroMaker/BroMakerLib.dll", "RocketLib-RocketLib/a/b/RocketLib.dll")
+        assert bromaker == str(mods / "BroMaker" / "BroMakerLib.dll")
+        assert rocketlib == str(mods / "RocketLib" / "RocketLib.dll")
+
+    def test_the_dropped_bromakerlib_folder_is_not_probed(self, layout, tmp_path):
+        mods, bromaker, _ = self.library_at(layout, tmp_path, "BroMakerLib/BroMakerLib.dll")
+        assert bromaker == str(mods / "BroMaker" / "BroMakerLib.dll")

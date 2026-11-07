@@ -10,12 +10,13 @@ import pytest
 from typer.testing import CliRunner
 
 from broforce_tools.cli import app
+from broforce_tools.colors import ARROW
 
 runner = CliRunner()
 
 
 @pytest.fixture
-def create_env(tmp_path, monkeypatch):
+def create_env(tmp_path, monkeypatch, isolated_home):
     """Set up an environment for create command testing."""
     repos_parent = tmp_path / "repos"
     repo = repos_parent / "TestRepo"
@@ -95,7 +96,8 @@ class TestCreateMod:
         assert result.exit_code == 0
         assert targets.read_text() == "<Project></Project>"
         assert "differs" in result.output
-        assert "sync-targets.sh" in result.output
+        assert "bt update-build-files" in result.output
+        assert "sync.py" not in result.output
 
     def test_duplicate_name_fails(self, create_env):
         runner.invoke(app, [
@@ -206,7 +208,7 @@ def bundle_env(create_env, tmp_path, monkeypatch):
     """Templates read from a read-only bundle copy, as the Nix-installed bt does."""
     bundle = tmp_path / "bundle"
     real = create_env["templates_dir"]
-    for d in ("Mod Template", "Bro Template", "Wardrobe Template", "ThunderstorePackage"):
+    for d in ("Mod Template", "Bro Template", "Wardrobe Template", "JSON Bro Template", "ThunderstorePackage"):
         shutil.copytree(os.path.join(real, d), bundle / d, ignore=shutil.ignore_patterns("bin", "obj"))
     (bundle / "Scripts").mkdir()
     for _, canonical in SHARED_FILES:
@@ -228,7 +230,18 @@ class TestCreateSeedsBuildSystem:
         assert "PROJECT_NAME := TestRepo" in makefile
         assert "AUTO_DISCOVER := 1" in makefile
         assert "include Scripts/Makefile.common" in makefile
-        assert "SYNCED_REPOS" in result.output
+        assert f"Run bt doctor in {repo} to check that it is set up to build." in result.output
+        assert "SYNCED_REPOS" not in result.output
+
+    def test_a_templates_checkout_under_repos_parent_names_the_consumer_list(self, bundle_env):
+        checkout = bundle_env["repos_parent"] / "Broforce-Templates"
+        checkout.mkdir()
+        result = _create("-t", "mod", "-n", "TestMod")
+        assert result.exit_code == 0, result.output
+        consumers = checkout / "Scripts" / "src" / "broforce_tools" / "sync.py"
+        assert (f"Add TestRepo to SYNCED_REPOS in {consumers} so sync.py keeps these files current."
+                in result.output)
+        assert "bt doctor" in result.output
 
     def test_copies_are_user_writable_from_a_read_only_bundle(self, bundle_env):
         _create("-t", "mod", "-n", "TestMod")
@@ -277,8 +290,123 @@ class TestCreateSeedsBuildSystem:
         assert not list((bundle_env["repo"] / "TestMod").rglob("*.dll"))
 
 
+SOURCE_REVISION = 5
+
+
+def _with_revision(text, revision):
+    """text with its Revision: comment set to revision, or without that line when revision is None."""
+    if revision is None:
+        return re.sub(r"^.*Revision: \d+.*\n", "", text, count=1, flags=re.M)
+    return re.sub(r"Revision: \d+", f"Revision: {revision}", text, count=1)
+
+
+@pytest.fixture
+def synced_repo(bundle_env):
+    """The bundle's shared files at SOURCE_REVISION, and TestRepo holding a matching copy of each."""
+    repo, bundle = bundle_env["repo"], bundle_env["bundle"]
+    for rel, canonical in SHARED_FILES:
+        source = bundle / canonical
+        source.chmod(stat.S_IRUSR | stat.S_IWUSR)
+        source.write_text(_with_revision(source.read_text(), SOURCE_REVISION))
+        (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source, repo / rel)
+    return bundle_env
+
+
+def _write_copy(env, rel, revision, extra="consumer edit\n"):
+    canonical = dict(SHARED_FILES)[rel]
+    (env["repo"] / rel).write_text(_with_revision((env["bundle"] / canonical).read_text(), revision) + extra)
+
+
+def _warnings(output):
+    return [line for line in output.splitlines() if line.startswith("Warning:")]
+
+
+def _fix_line(fix):
+    return f"    {ARROW} {fix}"
+
+
+class TestCreateDriftWarning:
+    @pytest.mark.parametrize("rel", [rel for rel, _ in SHARED_FILES])
+    @pytest.mark.parametrize("revision", [SOURCE_REVISION - 2, None], ids=["older", "revision-less"])
+    def test_any_behind_shared_file_names_update_build_files(self, synced_repo, rel, revision):
+        repo = synced_repo["repo"]
+        _write_copy(synced_repo, rel, revision)
+        before = (repo / rel).read_bytes()
+        result = _create("-t", "mod", "-n", "TestMod")
+        assert result.exit_code == 0, result.output
+        own = f"revision {revision}" if revision else "no Revision: comment"
+        source = synced_repo["bundle"] / dict(SHARED_FILES)[rel]
+        assert _warnings(result.output) == [
+            f"Warning: {repo / rel} differs and was left unchanged: {own}, behind {source} at revision {SOURCE_REVISION}"]
+        assert _fix_line(f"bt update-build-files (run in {repo})") in result.output.splitlines()
+        assert "sync.py" not in result.output
+        assert "already up-to-date" not in result.output
+        assert (repo / rel).read_bytes() == before
+
+    def test_an_edited_copy_names_overwrite(self, synced_repo):
+        repo = synced_repo["repo"]
+        _write_copy(synced_repo, "Scripts/Makefile.common", SOURCE_REVISION)
+        result = _create("-t", "mod", "-n", "TestMod")
+        assert result.exit_code == 0, result.output
+        assert _warnings(result.output) == [
+            f"Warning: {repo / 'Scripts/Makefile.common'} differs and was left unchanged: revision {SOURCE_REVISION}, "
+            f"as {synced_repo['bundle'] / 'Scripts/Makefile.common'} has, with other content"]
+        assert _fix_line(f"bt update-build-files --overwrite (run in {repo})") in result.output.splitlines()
+
+    def test_a_higher_revision_copy_than_the_bundle_names_reinstalling_bt(self, synced_repo):
+        repo = synced_repo["repo"]
+        _write_copy(synced_repo, ".editorconfig", SOURCE_REVISION + 2)
+        result = _create("-t", "mod", "-n", "TestMod")
+        assert result.exit_code == 0, result.output
+        assert _warnings(result.output) == [
+            f"Warning: {repo / '.editorconfig'} differs and was left unchanged: revision {SOURCE_REVISION + 2}, "
+            f"above {synced_repo['bundle'] / '.editorconfig'} at revision {SOURCE_REVISION}"]
+        assert _fix_line("reinstall bt") in result.output.splitlines()
+        assert "bt update-build-files" not in result.output
+
+    def test_a_higher_revision_copy_than_the_checkout_names_updating_it(self, synced_repo):
+        checkout = synced_repo["repos_parent"] / "Broforce-Templates"
+        for _, canonical in SHARED_FILES:
+            (checkout / canonical).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(synced_repo["bundle"] / canonical, checkout / canonical)
+        _write_copy(synced_repo, "LocalBroforcePath.example.props", SOURCE_REVISION + 1)
+        result = _create("-t", "mod", "-n", "TestMod")
+        assert result.exit_code == 0, result.output
+        warnings = _warnings(result.output)
+        assert len(warnings) == 1
+        assert f"above {checkout / 'Scripts/LocalBroforcePath.example.props'} at revision" in warnings[0]
+        assert _fix_line("update the Broforce-Templates checkout") in result.output.splitlines()
+
+    def test_matching_copies_are_up_to_date(self, synced_repo):
+        result = _create("-t", "mod", "-n", "TestMod")
+        assert result.exit_code == 0, result.output
+        assert _warnings(result.output) == []
+        assert "Shared build files already up-to-date" in result.output
+
+    def test_the_template_directory_as_output_repo_is_not_compared(self, create_env, monkeypatch):
+        templates = create_env["repos_parent"] / "Broforce-Templates"
+        shutil.copytree(os.path.join(create_env["templates_dir"], "Mod Template"), templates / "Mod Template",
+                        ignore=shutil.ignore_patterns("bin", "obj"))
+        (templates / "Scripts").mkdir()
+        (templates / "Scripts" / "BroforceModBuild.targets").write_text("<Project/>")
+        monkeypatch.setenv("BROFORCE_TEMPLATES_DIR", str(templates))
+        result = runner.invoke(app, ["create", "-t", "mod", "-n", "TestMod", "-a", "TestAuthor",
+                                     "-o", "Broforce-Templates", "-y", "--no-thunderstore"])
+        assert result.exit_code == 0, result.output
+        assert _warnings(result.output) == []
+        assert "already up-to-date" not in result.output
+        assert not (templates / "Makefile").exists()
+
+
 def _git_init(repo):
     subprocess.run(["git", "init", "-q", str(repo)], check=True)
+
+
+def _add_targets(env):
+    scripts = env["repo"] / "Scripts"
+    scripts.mkdir()
+    shutil.copyfile(env["bundle"] / "Scripts" / "BroforceModBuild.targets", scripts / "BroforceModBuild.targets")
 
 
 def _check_ignore(repo):
@@ -307,6 +435,7 @@ class TestCreateIgnoresLocalProps:
     def test_existing_gitignore_without_the_line_gets_it_appended(self, bundle_env):
         repo = bundle_env["repo"]
         _git_init(repo)
+        _add_targets(bundle_env)
         original = b"*.vs/\r\nbin/\nlast-line-without-newline"
         (repo / ".gitignore").write_bytes(original)
         result = _create("-t", "mod", "-n", "TestMod")
@@ -338,6 +467,7 @@ class TestCreateIgnoresLocalProps:
     def test_repo_already_ignoring_the_file_is_not_written(self, bundle_env):
         repo = bundle_env["repo"]
         _git_init(repo)
+        _add_targets(bundle_env)
         original = "# local\n*.props\n"
         (repo / ".gitignore").write_text(original)
         result = _create("-t", "mod", "-n", "TestMod")
@@ -347,6 +477,7 @@ class TestCreateIgnoresLocalProps:
     def test_ignore_only_under_a_subdirectory_still_appends_the_root_line(self, bundle_env):
         repo = bundle_env["repo"]
         _git_init(repo)
+        _add_targets(bundle_env)
         original = "BroMakerLib/LocalBroforcePath.props\n"
         (repo / ".gitignore").write_text(original)
         result = _create("-t", "mod", "-n", "TestMod")
@@ -468,3 +599,31 @@ class TestCreateFromWorktree:
         assert (worktree / "WtMod" / "WtMod" / "WtMod.csproj").exists()
         assert (worktree / "Releases" / "WtMod" / "Changelog.md").exists()
         assert not (create_env["repo"] / "WtMod").exists()
+
+
+class TestCreateMissingPrerequisites:
+    def test_output_repo_path_outside_repos_parent_names_init_repo_with_that_path(self, create_env, tmp_path):
+        missing = tmp_path / "elsewhere" / "NoRepo"
+        result = runner.invoke(app, ["create", "-y", "-t", "mod", "-n", "X", "-a", "Y", "-o", str(missing)])
+        assert result.exit_code == 1
+        assert f"Error: Output repository does not exist: {missing}" in result.output
+        assert f'bt init-repo "{missing}"' in result.output
+        assert "exists in:" not in result.output
+
+    def test_output_repo_name_names_init_repo_under_repos_parent(self, create_env):
+        result = runner.invoke(app, ["create", "-y", "-t", "mod", "-n", "X", "-a", "Y", "-o", "NoSuchRepo"])
+        expected = os.path.join(create_env["repos_parent"], "NoSuchRepo")
+        assert result.exit_code == 1
+        assert f"Error: Output repository does not exist: {expected}" in result.output
+        assert f'bt init-repo "{expected}"' in result.output
+        assert "exists in:" not in result.output
+
+    def test_templates_dir_lacking_the_template_names_the_checkout(self, create_env, tmp_path, monkeypatch):
+        templates = tmp_path / "partial-templates"
+        (templates / "Mod Template").mkdir(parents=True)
+        monkeypatch.setenv("BROFORCE_TEMPLATES_DIR", str(templates))
+        result = runner.invoke(app, ["create", "-y", "-t", "wardrobe", "-n", "X", "-a", "Y", "-o", "TestRepo"])
+        assert result.exit_code == 1
+        assert "Error: Template directory not found:" in result.output
+        assert f"Update the Broforce-Templates checkout at {templates}, or reinstall bt." in result.output
+        assert "in your repository" not in result.output

@@ -57,7 +57,7 @@ function _bt_complete {
     }
     $tokenCount = $tokens.Count
 
-    $commands = @('create', 'init-thunderstore', 'package', 'unreleased', 'compat-check', 'changelog', 'config', 'deps')
+    $commands = @('create', 'init-thunderstore', 'package', 'unreleased', 'compat-check', 'doctor', 'update-build-files', 'init-repo', 'changelog', 'config', 'deps', 'list', 'search', 'install', 'log')
     $globalFlags = @('--help', '-h', '--clear-cache', '--version')
 
     # Position 1: complete commands and global flags
@@ -72,13 +72,15 @@ function _bt_complete {
     switch ($subcommand) {
         'create' {
             if ($prev -eq '-t' -or $prev -eq '--type') {
-                _bt_complete_list @('mod', 'bro', 'wardrobe') $wordToComplete
+                _bt_complete_list @('mod', 'bro', 'wardrobe', 'json-bro') $wordToComplete
             } elseif ($prev -eq '-o' -or $prev -eq '--output-repo') {
                 _bt_complete_list (_bt_get_projects 'repos') $wordToComplete
                 _bt_complete_paths $wordToComplete
+            } elseif ($prev -eq '--game-path') {
+                _bt_complete_paths $wordToComplete
             } elseif ($wordToComplete -like '-*') {
                 $flags = @('-t', '--type', '-n', '--name', '-a', '--author', '-o', '--output-repo',
-                           '-r', '--with-rocketlib', '-y', '--non-interactive', '--no-thunderstore', '--help', '-h')
+                           '-r', '--with-rocketlib', '-y', '--non-interactive', '--no-thunderstore', '--game-path', '--help', '-h')
                 _bt_complete_list $flags $wordToComplete 'ParameterName'
             }
         }
@@ -100,7 +102,7 @@ function _bt_complete {
                 $flags = @('-y', '--non-interactive', '--version', '--all-repos',
                            '--allow-outdated-changelog', '--overwrite', '--update-deps',
                            '--no-update-deps', '--add-missing-deps', '--no-add-missing-deps',
-                           '--keep-unreleased', '--help', '-h')
+                           '--keep-unreleased', '--check', '--json', '--help', '-h')
                 _bt_complete_list $flags $wordToComplete 'ParameterName'
             } else {
                 _bt_complete_list (_bt_get_projects 'package') $wordToComplete
@@ -112,7 +114,7 @@ function _bt_complete {
             } elseif ($wordToComplete -like '-*') {
                 $flags = @('-y', '--non-interactive', '--all-repos', '--package-all', '--package',
                            '--allow-outdated-changelog', '--overwrite', '--keep-unreleased', '--update-deps',
-                           '--no-update-deps', '--add-missing-deps', '--no-add-missing-deps', '--help', '-h')
+                           '--no-update-deps', '--add-missing-deps', '--no-add-missing-deps', '--json', '--help', '-h')
                 _bt_complete_list $flags $wordToComplete 'ParameterName'
             }
         }
@@ -127,10 +129,51 @@ function _bt_complete {
                 _bt_complete_list (_bt_get_projects 'package') $wordToComplete
             }
         }
+        'doctor' {
+            if ($wordToComplete -like '-*') {
+                _bt_complete_list @('--json', '--help', '-h') $wordToComplete 'ParameterName'
+            }
+        }
+        'update-build-files' {
+            if ($wordToComplete -like '-*') {
+                _bt_complete_list @('--dry-run', '--force', '--overwrite', '--help', '-h') $wordToComplete 'ParameterName'
+            }
+        }
+        'init-repo' {
+            if ($wordToComplete -like '-*') {
+                _bt_complete_list @('--game-path', '--help', '-h') $wordToComplete 'ParameterName'
+            } else {
+                _bt_complete_paths $wordToComplete
+            }
+        }
+        'install' {
+            if ($prev -eq '--version' -or $prev -eq '--profile') {
+                return
+            } elseif ($wordToComplete -like '-*') {
+                _bt_complete_list @('--version', '--profile', '--help', '-h') $wordToComplete 'ParameterName'
+            }
+        }
+        'log' {
+            if ($prev -in @('--profile', '--tail', '--mod')) {
+                return
+            } elseif ($wordToComplete -like '-*') {
+                _bt_complete_list @('--profile', '--tail', '--mod', '-f', '--follow', '--help', '-h') $wordToComplete 'ParameterName'
+            }
+        }
         'deps' {
             if ($wordToComplete -like '-*') {
-                $flags = @('-r', '--refresh', '--help', '-h')
+                $flags = @('-r', '--refresh', '--json', '--help', '-h')
                 _bt_complete_list $flags $wordToComplete 'ParameterName'
+            }
+        }
+        'list' {
+            if ($wordToComplete -like '-*') {
+                _bt_complete_list @('--all-repos', '--json', '--help', '-h') $wordToComplete 'ParameterName'
+            }
+        }
+        'search' {
+            if ($wordToComplete -like '-*') {
+                _bt_complete_list @('--json', '--help', '-h') $wordToComplete 'ParameterName'
             }
         }
         'changelog' {

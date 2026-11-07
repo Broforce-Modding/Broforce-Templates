@@ -36,6 +36,7 @@
               questionary
               rich
               shellingham
+              pyyaml
             ];
 
             pythonImportsCheck = [ "broforce_tools" ];
@@ -68,6 +69,7 @@
             questionary
             rich
             shellingham
+            pyyaml
             pytest
           ]);
         in

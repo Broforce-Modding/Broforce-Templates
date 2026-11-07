@@ -31,7 +31,7 @@ class Project:
         subdir: Path from repo root to project dir. For flat projects this
             equals name. For grouped projects it's "GroupName/ProjectName".
         repos_parent: Parent directory containing all repos.
-        project_type: Detected type ("mod", "bro", "wardrobe") or None.
+        project_type: Detected type ("mod", "bro", "json-bro", "wardrobe") or None.
         metadata_dir: Full path to the metadata directory (_ModContent etc.) or None.
         has_thunderstore_metadata: Whether manifest.json exists in the releases path.
     """
@@ -130,22 +130,35 @@ def get_source_directory(project_path: str) -> Optional[str]:
     return None
 
 
+def _has_csproj(project_path: str) -> bool:
+    for root, dirs, files in os.walk(project_path):
+        dirs[:] = [d for d in dirs if d not in ('bin', 'obj', '.vs', '.git')]
+        if any(f.endswith('.csproj') for f in files):
+            return True
+    return False
+
+
 def detect_project_type(project_path: str) -> Optional[str]:
-    """Detect project type (mod, bro, wardrobe, etc.) from metadata files."""
+    """Detect project type (mod, bro, json-bro, wardrobe) from metadata files.
+
+    When types share a metadata pattern (bro and json-bro), a .csproj anywhere under
+    project_path picks the type with code, and its absence the type without.
+    """
     metadata_dir = find_mod_metadata_dir(project_path)
     if not metadata_dir:
         return None
 
     try:
-        for f in os.listdir(metadata_dir):
-            for type_key, type_info in PROJECT_TYPES.items():
-                for pattern in type_info["metadata_patterns"]:
-                    if fnmatch.fnmatch(f, pattern):
-                        return type_key
+        files = os.listdir(metadata_dir)
     except (OSError, FileNotFoundError):
         return None
 
-    return None
+    matches = [type_key for type_key, type_info in PROJECT_TYPES.items()
+               if any(fnmatch.fnmatch(f, pattern) for f in files for pattern in type_info["metadata_patterns"])]
+    if len(matches) > 1:
+        has_code = _has_csproj(project_path)
+        matches = [key for key in matches if PROJECT_TYPES[key]["has_code"] == has_code] or matches
+    return matches[0] if matches else None
 
 
 # ---------------------------------------------------------------------------
@@ -485,6 +498,10 @@ def _normalize_wsl_path(path: str) -> tuple[str, Optional[str]]:
     return path, alt
 
 
+def _is_within(path: str, root: str) -> bool:
+    return path == root or path.startswith(root.rstrip('/') + '/')
+
+
 def _worktree_checkout(repo_path: str, repo: str, rest: list[str]) -> str:
     if len(rest) >= 2 and rest[0].lower() == '.worktrees':
         wt_root = os.path.join(repo_path, '.worktrees')
@@ -546,12 +563,12 @@ def detect_current_repo(repos_parent: str) -> Optional[str]:
         rel_path_lower = None
         rel_path_original = None
 
-        if cwd_abs.startswith(repos_abs):
+        if _is_within(cwd_abs, repos_abs):
             is_inside = True
             rel_path_lower = cwd_abs[len(repos_abs):].lstrip('/')
-            if cwd_orig_normalized.startswith(repos_orig_normalized):
+            if _is_within(cwd_orig_normalized, repos_orig_normalized):
                 rel_path_original = cwd_original[len(repos_original):].lstrip('/')
-        elif cwd_abs_alt and repos_abs_alt and cwd_abs_alt.startswith(repos_abs_alt):
+        elif cwd_abs_alt and repos_abs_alt and _is_within(cwd_abs_alt, repos_abs_alt):
             is_inside = True
             rel_path_lower = cwd_abs_alt[len(repos_abs_alt):].lstrip('/')
 

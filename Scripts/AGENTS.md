@@ -1,19 +1,30 @@
 # Build files and `bt` packaging
 
-The five canonical build files are `Scripts/BroforceModBuild.targets`, `Scripts/Makefile.common`, `Scripts/BroforceMods.DotSettings`, `Scripts/LocalBroforcePath.example.props` and the root `.editorconfig`. Synced repos (BroforceMods, Bro-Maker, RocketLib and others) carry copies at the same paths, except `LocalBroforcePath.example.props` at their root. Edit them only here in [Broforce-Templates](https://github.com/alexneargarder/Broforce-Templates): never edit a synced copy or make a repo-specific change to any of the five. Per-machine or per-repo configuration goes in `BroforceGlobal.props` or `LocalBroforcePath.props`.
+The five canonical build files are `Scripts/BroforceModBuild.targets`, `Scripts/Makefile.common`, `Scripts/BroforceMods.DotSettings`, `Scripts/LocalBroforcePath.example.props` and the root `.editorconfig`. Synced repos (BroforceMods, Bro-Maker, RocketLib and others) carry copies at the same paths, except `LocalBroforcePath.example.props` at their root. Edit them only here in [Broforce-Templates](https://github.com/alexneargarder/Broforce-Templates); they reach the repos in `sync.py`'s `SYNCED_REPOS` through `python3 Scripts/src/broforce_tools/sync.py`, and any other repo through `bt update-build-files`. Never edit a synced copy or make a repo-specific change to any of the five. Per-machine or per-repo configuration goes in `BroforceGlobal.props` or `LocalBroforcePath.props`.
 
 ## Changing the build files
 
-1. Edit the canonical copy, preview with `Scripts/sync-targets.sh --dry-run`, then sync one repo with `--repo <name>` and build at least one mod and one bro project there.
-2. Sync the rest and commit the copies in each synced repo; the script never commits. Sync a repo whose checkout is on another branch into a worktree cut from its default branch with `--repo-path`.
+1. Raise the edited file's `Revision:` comment and append `<Templates path> <revision> <sha256 of the content>` to `build-file-revisions.txt`. `tests/test_build_file_revisions.py` fails when a file's content doesn't match its last entry's hash, when an entry's revision isn't above the file's previous one, or when an entry reachable from the merge-base of `HEAD` and `master` (`origin/master` without a local `master`) is gone from the record. Never edit or remove an entry on master; a branch may rewrite its own.
+2. Edit the canonical copy, preview with `python3 Scripts/src/broforce_tools/sync.py --dry-run`, then sync one repo with `--repo <name>` and build at least one mod and one bro project there.
+3. Sync the rest and commit the copies in each synced repo; neither sync command commits. Sync a repo whose checkout is on another branch into a worktree cut from its default branch with `--repo-path`.
 
-- The script refreshes only files a repo already has (a missing one is reported, never created), and refuses a checkout where a file it would overwrite has uncommitted changes, or a shared checkout off `origin/HEAD`'s branch. Re-syncing after another canonical edit needs `--force`, since the earlier sync's uncommitted copies count.
-- Adding or moving one of the five changes `SYNC_PATHS` in `sync-targets.sh`, bt's `SHARED_BUILD_FILES` and `setup.py`'s `EXTRA_FILES` together.
+- `src/broforce_tools/sync.py` runs with plain `python3`, so it imports only the standard library and no package-relative module. It holds `SYNCED_FILES` and `SYNCED_REPOS` (where a new synced repo is added); running it and `bt update-build-files` both copy through its `sync_tree()`.
+- A file is refreshed only where the target already has a copy: a missing one is reported `missing`, never created, and a synced repo not checked out is reported `absent`.
+- A copy without a `Revision:` comment is revision 0. A lower-revision copy is written, a higher one is reported `newer` and left, and one at the same revision with other content is reported `edited` and left unless `--overwrite`.
+- `--check` exits 1 for a lower-revision or `edited` copy, not a `newer` one. `--dry-run` prints each differing file's diff; `--check` doesn't.
+- The script refuses a checkout, writing nothing, where a file the run would write has uncommitted changes, or a shared checkout (no `--repo-path`) off `origin/HEAD`'s branch; a real run then exits 1, `--dry-run` and `--check` print `would refuse`. The uncommitted-edit check is skipped outside a git work tree or without `git` on PATH. Re-syncing after another canonical edit needs `--force`, since the earlier sync's uncommitted copies count.
+- A synced repo's other worktrees are never written; those holding a copy that needs a sync are listed, without affecting `--check`.
+- `bt update-build-files` syncs the current repo, which needs `Scripts/BroforceModBuild.targets`, taking each file from `<repos_parent>/Broforce-Templates` when that checkout has it, else from bt's bundled templates. It has `--dry-run`, `--overwrite` and `--force`, refuses only uncommitted edits (never a branch) and lists no other worktrees. A `newer` copy's line names the fix: updating the Broforce-Templates checkout when the source came from it, else reinstalling bt.
+- Adding or moving one of the five changes `sync.py`'s `SYNCED_FILES`, which bt, `setup.py` and `sync.py`'s own command line all read, and the revision record.
 
 ## BroforceModBuild.targets
 
 - The targets find `BroforceGlobal.props`, then `LocalBroforcePath.props` (which overrides it), by walking up from their own location, so a worktree builds like the main checkout. `LocalBroforcePath.props` must not import `BroforceGlobal.props` (MSB4011 on every build).
 - Use forward slashes in property paths.
+- On Windows with only the .NET SDK, `dotnet build "<csproj>"` builds a project. Visual Studio's MSBuild outside make needs `msbuild -restore "<csproj>"`, or the net35 reference assemblies stay unresolved (MSB3644/MSB3645).
+- A `LibPath` equal to the `LIBPATH` environment variable (a Developer PowerShell for VS sets it) is cleared before the default applies, so it never counts as user-set.
+- `CopyXmlDocToModContent` (default `false`) ships a library's XML doc: with `DocumentationFile` unset the targets set it to `$(OutputPath)$(AssemblyName).xml`, add `1591` to `NoWarn` and set `_DocumentationFileProduced`, which Microsoft.Common computes before the import, so `Clean` removes the XML.
+- On Linux the targets point `FrameworkPathOverride` at mono's `2.0-api`; on every OS they add the `Microsoft.NETFramework.ReferenceAssemblies.net35` package reference.
 - With `CLAUDECODE` set, the close and launch targets never run, whatever the props or `/p:` say: the check is in each target's condition. A Windows `MSBuild.exe` started from WSL sees `CLAUDECODE` only when `WSLENV` forwards it.
 - `_ModContent/Info.json` makes a mod, installed to `<root>/Mods/<InstallFolderName>/`; `_ModContent/*.mod.json` a bro, installed to `<root>/BroMaker_Storage/<InstallFolderName>/`.
 - The built DLL is copied into `_ModContent` even under `SkipInstall=true`, so `bt package` packages it. The old DLL there is deleted first, so a hard-linked install keeps its old inode. Linux always copies `_ModContent` into the install, so editing it in place never reaches an install.
@@ -34,7 +45,7 @@ The five canonical build files are `Scripts/BroforceModBuild.targets`, `Scripts/
 
 - A `.sln` as `SOLUTION`, auto-discover and explicit-list builds build with launching off, then launch once through `msbuild <first project> -t:LaunchOnly`; a single `.csproj` as `SOLUTION` closes and launches from its own build.
 - Every msbuild in the multi-project loops runs with `</dev/null`: the loop reads its project list from a pipe that msbuild would drain.
-- Pass MSBuild switches in dash form (`-p:`, `-t:`): MSYS rewrites a leading-slash argument to a native program as a path. Recipes need a POSIX shell (Git Bash or MSYS2 on Windows). Windows-native make collapses `\\` in recipes, so write a literal backslash in `sed` as `[\]`.
+- Default `MSBUILD` is `msbuild.exe` on Windows (Git Bash resolves a bare `msbuild` to the `MSBuild\` folder beside it) and make adds `-restore` to every msbuild run on Windows and WSL. Pass MSBuild switches in dash form (`-p:`, `-t:`): MSYS rewrites a leading-slash argument to a native program as a path. Recipes need a POSIX shell (Git Bash or MSYS2 on Windows). Windows-native make collapses `\\` in recipes, so write a literal backslash in `sed` as `[\]`.
 - `LOCAL_HELP`, like `EXTRA_HELP`, is a `define … endef` of `@echo` lines.
 - A machine-local `BroforceGlobal.mk` beside `BroforceGlobal.props` is included after `LAUNCH_FLAGS`, `INSTALL_FLAGS`, `LAUNCH_ARGS_FLAGS`, `_BUILD_ONLY_FLAGS`, `_NO_LAUNCH_FLAGS` and `_POST_FLAGS` are computed and before `_DO_POST_BUILD` is read; it may set those and `_INSTALL_VALUES`, `_BUILTIN_TARGETS`, `_FORCE_POST_BUILD`, `LOCAL_HELP`. Keep their names and that order. A `BroforceGlobal.targets` there is imported just before `</Project>`.
 - bt's `_MAKEFILE_COMMON_TARGETS` (project names `bt create` refuses) mirrors `_BUILTIN_TARGETS`; change both together.
@@ -58,7 +69,7 @@ The five canonical build files are `Scripts/BroforceModBuild.targets`, `Scripts/
 
 ## bt packaging
 
-- `setup.py`'s `build_py` copies the four template folders and the five build files into `src/broforce_tools/templates/`. A non-Python file ships only when `[tool.setuptools.package-data]` names it; dotfiles such as `templates/.editorconfig` need naming explicitly.
+- `setup.py`'s `build_py` copies the five template folders (`TEMPLATE_DIRS`) and the five build files into `src/broforce_tools/templates/`. It loads `sync.py` by file path for the build-file list, so the package's `__init__.py` (which needs `typer` and `questionary`) never runs at build time. A non-Python file ships only when `[tool.setuptools.package-data]` names it; dotfiles such as `templates/.editorconfig` need naming explicitly.
 - The flake's `bt` sets `BROFORCE_TEMPLATES_DIR` to that bundle, so an installed `bt` never reads the live checkout. `nix develop` in `Scripts/` gives a `bt` running the live source; after `nix build .`, delete the `result` link.
 - Project and repo names in the completions come from the hidden `bt __complete <mode>`.
 
