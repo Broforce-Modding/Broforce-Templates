@@ -2,6 +2,8 @@
 
 Templates: `Bro Template/` (uses BroMakerLib), `Mod Template/`, `Wardrobe Template/`, `JSON Bro Template/` (no code; its bro uses BroMakerLib), `ThunderstorePackage/`. `Scripts/` holds the build files synced to the repos on this build system (`python3 Scripts/src/broforce_tools/sync.py`, or `bt update-build-files` into the current repo) and the `bt` CLI, which sets up repos for the build system, creates projects from the templates, packages them for Thunderstore and installs Thunderstore packages into an r2modman profile. Mods ship as Thunderstore packages installed through r2modman.
 
+Setup, Unity Mod Manager, logs and debugging, multiplayer testing and Thunderstore releases are documented only in the [BroforceMods wiki](https://github.com/alexneargarder/BroforceMods/wiki); clone `https://github.com/alexneargarder/BroforceMods.wiki.git` to search it locally.
+
 ## Templates
 
 - `bt create` replaces, in the files matching the type's `file_patterns` (`PROJECT_TYPES`), the folder name (`Mod Template`), its underscore form (`Mod_Template`), the class prefix (`ModTemplate`, `BroTemplate`, `WardrobeTemplate`, `JSONBroTemplate`), `AUTHOR_NAME`, and `BROMAKER_VERSION` in a bro's or JSON bro's JSON, and renames files and folders named after the template or prefix. Template edits use only these placeholders.
@@ -18,7 +20,7 @@ Templates: `Bro Template/` (uses BroMakerLib), `Mod Template/`, `Wardrobe Templa
 - **[Bro-Maker](https://github.com/Gorzontrok/Bro-Maker)** (BroMakerLib): framework for custom playable bros, on RocketLib; guides in its [wiki](https://github.com/Gorzontrok/Bro-Maker/wiki).
 - **[unity-inspector-mcp](https://github.com/alexneargarder/unity-inspector-mcp)**: MCP server for inspecting and controlling the running game, paired over TCP with BroforceMods' `Unity Inspector Mod`.
 - **[r2modmanPlus fork](https://github.com/alexneargarder/r2modmanPlus)**: the mod manager whose local Broforce profiles builds install into.
-- **[BroforceMods](https://github.com/alexneargarder/BroforceMods)** (general modding guides in its [wiki](https://github.com/alexneargarder/BroforceMods/wiki)): mods laid out as `<Name>/<Name>/`, packages in `Releases/<Name>/`, reference DLLs in `libs/`.
+- **[BroforceMods](https://github.com/alexneargarder/BroforceMods)**: mods laid out as `<Name>/<Name>/`, packages in `Releases/<Name>/`, reference DLLs in `libs/`.
 - **[Mods-Broforce](https://github.com/Gorzon38/Mods-Broforce)**: its `make build` covers only the five projects importing `BroforceModBuild.targets` (SkipIntro, ExpendablesBrosInGame, FilteredBros, 007_Patch, DresserMod); the rest keep hardcoded references, and its top-level `RocketLib/` holds stale release zips, not RocketLib source.
 - **[CustomBros](https://github.com/Gorzontrok/CustomBros)**, **[VojkanBroforceMods](https://github.com/VojkanSE87/BroforceMods)**, **[BroforceOverhaulProject](https://github.com/Gorzontrok/BroforceOverhaulProject)**: other mod collections.
 - The decompiled game code is not public: decompile the game's `Assembly-CSharp.dll` with dnSpy or ILSpy. Mods compile against the copy in each repo's `libs/`. [Broforce-Docs](https://github.com/alexneargarder/Broforce-Docs) holds XML API docs for the game classes.
@@ -43,7 +45,7 @@ Templates: `Bro Template/` (uses BroMakerLib), `Mod Template/`, `Wardrobe Templa
 ## Changelogs
 
 - `Changelog.md` in the project's release folder, normally `Releases/<ProjectName>/`; `bt`'s rule for finding it is in `Scripts/src/broforce_tools/AGENTS.md`. Headers are `## vX.Y.Z`, newest first; `(unreleased)` on the topmost marks a version not yet packaged. Keep that header at the version being worked on: `bt package` packages the highest of it, `manifest.json`'s `version_number` and `Info.json`/`.mod.json`'s `Version`.
-- Entries are `-` bullets, each a change a player would notice in one short, non-technical clause of at most 20 words ("Fixed bug with melee on certain terrain"), never a list of symptoms, names or implementation detail. A branch adds at most one bug-fix line: one general clause covering all its fixes.
+- Entries are `-` bullets, each a change a player would notice in one short, non-technical clause of at most 20 words, never a list of symptoms, names or implementation detail. A branch adds at most one bug-fix line: one clause saying what its fixes change for a player.
 - Write a branch's lines once its changes are complete, covering the whole branch.
 - Versioning: `v1.0.X` for minor features, non-breaking changes and small fixes; `v1.X.0` for breaking changes, significant features and BroMaker compatibility updates; `vX.0.0` for major rewrites or major new features.
 
