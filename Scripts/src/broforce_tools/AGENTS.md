@@ -10,7 +10,7 @@
 - Every prompt goes through `prompts` and passes a hint naming the flag or argument that answers it, printed when stdin is not a terminal.
 - `run()` sets stdout's `errors` to `replace`, so a character the console's code page can't encode prints as `?`. Every command calls `init_colors()`. Commands that write files run under `exit_on_os_error()`, as do `deps`, `unreleased`, `list`, `search`, `doctor`, `install` and `log`; `search` and `install` also turn `CommunityListingUnavailable` and `PackageDownloadFailed` into an `Error:` line and exit 1.
 - Copy a file out of the templates with `copy_file()` or `copyanything()`: the Nix `bt`'s templates are a read-only store copy, and `shutil.copy`/`copy2` carry that mode into the user's repo.
-- A new command or flag goes into both completion scripts in `Scripts/completions/`. A user-facing feature or an installation or config change updates the README.
+- A new command or flag goes into both completion scripts in `Scripts/completions/`. A change to installing or updating `bt`, or to enabling its tab completion, updates the README.
 
 ## JSON output
 
