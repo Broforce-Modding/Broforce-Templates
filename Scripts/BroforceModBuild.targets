@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Revision: 3 -->
+<!-- Revision: 4 -->
 <Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
 
   <!-- Locate the props files by walking up from this file, so builds work from a git worktree
@@ -813,11 +813,14 @@ setsid -f xdg-open "%24u" &lt;/dev/null &gt;/dev/null 2&gt;&amp;1</_LaunchScript
       <_LaunchProfileScript>exec 2&gt;/dev/null
 set -f
 fail() { echo "%241"; exit 16; }
-vdf() { awk -v w="%241" 'BEGIN { b = sprintf("%c", 92); q = sprintf("%c", 34) }
+vdf() { LC_ALL=C awk -v w="%241" 'BEGIN { b = sprintf("%c", 92); q = sprintf("%c", 34) }
 function got(t) {
   if (k == "") { k = t; return }
   if (w == "lib" &amp;&amp; ((d == 2 &amp;&amp; s[1] == "libraryfolders" &amp;&amp; s[2] ~ /^[0-9]+%24/ &amp;&amp; k == "path") || (d == 1 &amp;&amp; s[1] == "LibraryFolders" &amp;&amp; k ~ /^[0-9]+%24/))) print t "/steamapps"
   if (w == "dir" &amp;&amp; d == 1 &amp;&amp; s[1] == "AppState" &amp;&amp; k == "installdir") print t
+  if (w == "user" &amp;&amp; d == 2 &amp;&amp; tolower(s[1] "/" k) == "users/mostrecent" &amp;&amp; t == "1" &amp;&amp; s[2] ~ /^[0-9]+%24/) print s[2]
+  if (w == "opt" &amp;&amp; d == 6 &amp;&amp; tolower(s[1] "/" s[2] "/" s[3] "/" s[4] "/" s[5] "/" s[6] "/" k) == "userlocalconfigstore/software/valve/steam/apps/274190/launchoptions") {
+    p = split(t, x, q); for (j = 1; j &lt;= p; j++) if (j % 2) { r = split(x[j], y); for (l = 1; l &lt;= r; l++) print y[l] } else print x[j] }
   k = ""
 }
 { n = length(%240); for (i = 1; i &lt;= n; i++) { c = substr(%240, i, 1)
@@ -877,9 +880,28 @@ umm=%24(realpath -e "%24P/UMM/Core/UnityModManager.dll") || fail "%24P/UMM/Core/
 v=%24(cat "%24P/.doorstop_version"); v=%24(echo %24{v%%.*})
 if [ "%24v" -eq 4 ]; then set -- --doorstop-enabled true --doorstop-target-assembly "%24umm"; else set -- --doorstop-enable true --doorstop-target "%24umm"; fi
 [ -n "%24steam" ] || fail "%24ns"
-case "%24umm%24N" in *[[:space:]]*) fail "%24P has a space in its path, and Steam on Linux splits an -applaunch argument at its spaces, so the game would start without the profile's mods. Use a profile whose path has no space.";; esac
+b=; for d in "%24steam" "%24steam/steam" "%24steam/root"; do [ -n "%24b" ] || [ ! -e "%24d/config" ] || [ ! -e "%24d/userdata" ] || b=%24(realpath "%24d"); done
+lu=%24b/config/loginusers.vdf; wp=
+if [ -z "%24b" ]; then why="could not be read: none of %24steam, %24steam/steam and %24steam/root holds both config and userdata"
+elif [ ! -f "%24lu" ]; then why="could not be read: %24lu does not exist"
+elif id=%24(vdf user "%24lu" | head -n 1); [ -z "%24id" ]; then why="could not be read: %24lu marks no user MostRecent"
+elif lc=%24b/userdata/%24((id &amp; 0xFFFFFFFF))/config/localconfig.vdf; [ ! -f "%24lc" ]; then why="could not be read: %24lc does not exist"
+else
+  o=%24(vdf opt "%24lc"); why="in %24lc are empty"; [ -z "%24o" ] || why="in %24lc run neither r2modman's web_start_wrapper.sh nor its linux_wrapper.sh"
+  wp=%24(for f in web_start_wrapper linux_wrapper; do printf %s "%24o" | grep -m 1 "/%24f[.]sh%24"; done | head -n 1)
+fi
+wd=%24{wp%/*}
+fix="the line r2modman's Linux setup page gives"
+case "%24P" in */profiles/*) r=%24{P%/profiles/*}; f=linux_wrapper.sh; case "%24r" in */.var/app/*) f=web_start_wrapper.sh;; esac; fix='"'%24r/%24f'" %command%, '%24fix;; esac
+[ -n "%24wp" ] || [ -n "%24proton" ] || fail "Broforce's Steam launch options %24why, so the game would start without the profile's mods. Set the game's Steam launch options to %24fix."
+case "%24proton%24wp" in ""|1|1*/web_start_wrapper.sh) ;; *) [ "%24(cd -P "%24wd/profiles/%24N" &amp;&amp; pwd)" = "%24P" ] || fail "The wrapper %24wp runs the profile %24wd/profiles/%24N, not %24P. Point BroforcePath at a profile of that r2modman install.";; esac
 set -- "%24@" --r2profile "%24N" %24LA
 unset BP SP GP LA
+case "%24wp" in */web_start_wrapper.sh)
+  f=--; [ -n "%24proton" ] || { f=%24wd/linux_wrapper.sh; [ -f "%24f" ] || fail "Broforce's Steam launch options run %24wp, but %24f does not exist. Start r2modman to restore it."; }
+  for a in "%24f" "%24@"; do printf %s "%24a"; echo; done &gt; "%24wd/wrapper_args.txt" || fail "Writing %24wd/wrapper_args.txt failed."
+  exec setsid -f xdg-open steam://run/274190/ &lt;/dev/null &gt;/dev/null 2&gt;&amp;1;; esac
+case "%24umm%24N" in *[[:space:]]*) fail "%24P has a space in its path, and Steam on Linux splits an -applaunch argument at its spaces, so the game would start without the profile's mods. Use a profile whose path has no space.";; esac
 setsid -f "%24steam/steam.sh" -applaunch 274190 "%24@" &lt;/dev/null &gt;/dev/null 2&gt;&amp;1</_LaunchProfileScript>
     </PropertyGroup>
     <Exec Condition="'$(_LaunchProfile)' != 'true'" Command="$(_LaunchScript)" EnvironmentVariables="LA=$([MSBuild]::Escape($(LaunchArgs)))" IgnoreExitCode="true">

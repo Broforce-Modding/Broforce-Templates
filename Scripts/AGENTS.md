@@ -45,9 +45,9 @@ The five canonical build files are `Scripts/BroforceModBuild.targets`, `Scripts/
 
 ### Launch
 
-- `LaunchBroforceOnBuild=true` launches through Steam after the install, passing `LaunchArgs`. A `BroforcePath` whose parent holds `mods.yml` is an r2modman profile's `UMM` folder and launches as r2modman's "Start modded" does: it copies the profile's files into the game folder, then runs Steam with `-applaunch 274190` and the doorstop switches for the profile's `.doorstop_version`, under Proton when the game runs there. Natively on Linux, the game's Steam launch options must run r2modman's `linux_wrapper.sh`. Any other `BroforcePath` opens `steam://rungameid/274190`.
+- `LaunchBroforceOnBuild=true` launches through Steam after the install, passing `LaunchArgs`. A `BroforcePath` whose parent holds `mods.yml` is an r2modman profile's `UMM` folder and launches as r2modman's "Start modded" does: it copies the profile's files into the game folder, then runs Steam with `-applaunch 274190` and the doorstop switches for the profile's `.doorstop_version`, under Proton when the game runs there. On Linux the launch reads Steam's launch option for the game: with Flatpak r2modman's `web_start_wrapper.sh` it instead writes `wrapper_args.txt` as r2modman does and opens `steam://run/274190/`; with `linux_wrapper.sh` it passes the switches through `-applaunch`. The native game needs one of them; `linux_wrapper.sh`, and `web_start_wrapper.sh` for the native game, must belong to the r2modman install holding this `BroforcePath`'s profile, or `BRO0016` fires. Any other `BroforcePath` opens `steam://rungameid/274190`.
 - `SteamPath` and `BroforceGamePath` set where Steam and the game are; by default they are found as r2modman finds them.
-- A failed lookup or copy, and on Linux a profile path with a space, launches nothing and warns `BRO0016`; the build still succeeds. A failing Linux launch command warns `BRO0011`.
+- A failed lookup or copy, and on Linux a profile path with a space launched through `-applaunch`, launches nothing and warns `BRO0016`; the build still succeeds. A failing Linux launch command warns `BRO0011`.
 
 ## Makefile.common
 
