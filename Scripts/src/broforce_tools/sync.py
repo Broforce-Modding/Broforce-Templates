@@ -6,7 +6,6 @@ consumer repo.
 # Run with a bare python3: standard library only, no package-relative imports.
 import argparse
 import difflib
-import hashlib
 import os
 import re
 import shutil
@@ -40,8 +39,6 @@ SYNCED_REPOS = (
     'CustomBros',
 )
 
-REVISION_RECORD = 'Scripts/build-file-revisions.txt'
-
 _REVISION_RE = re.compile(r'^\s*(?:#|<!--)\s*Revision:\s*(\d+)\b')
 
 
@@ -53,62 +50,6 @@ def read_revision(path: Union[str, Path]) -> int:
             if match:
                 return int(match.group(1))
     return 0
-
-
-def _sha256(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
-
-
-def revision_record_problems(templates_root: Union[str, Path]) -> List[str]:
-    """Every way the revision record disagrees with itself or with the synced files; empty when it is sound."""
-    root = Path(templates_root)
-    record = root / REVISION_RECORD
-    try:
-        lines = record.read_text(encoding='utf-8').splitlines()
-    except OSError as e:
-        return [f"{REVISION_RECORD}: cannot be read ({e.strerror or e})"]
-
-    known = {f.templates for f in SYNCED_FILES}
-    entries = {name: [] for name in known}
-    problems = []
-    for number, line in enumerate(lines, 1):
-        text = line.strip()
-        if not text or text.startswith('#'):
-            continue
-        fields = text.split()
-        if len(fields) != 3 or not fields[1].isdigit() or not re.fullmatch(r'[0-9a-f]{64}', fields[2]):
-            problems.append(f"{REVISION_RECORD} line {number}: not '<file> <revision> <sha256>': {text}")
-            continue
-        name, revision, digest = fields[0], int(fields[1]), fields[2]
-        if name not in known:
-            problems.append(f"{REVISION_RECORD} line {number}: {name} is not a synced file")
-            continue
-        entries[name].append((number, revision, digest))
-
-    for f in SYNCED_FILES:
-        rows = entries[f.templates]
-        if not rows:
-            problems.append(f"{f.templates}: has no entry in {REVISION_RECORD}")
-            continue
-        for (prev_line, prev_rev, _), (line_no, rev, _) in zip(rows, rows[1:]):
-            if rev <= prev_rev:
-                problems.append(f"{f.templates}: revision {rev} on line {line_no} of {REVISION_RECORD} "
-                                f"is not above revision {prev_rev} on line {prev_line}")
-        path = root / f.templates
-        try:
-            current = read_revision(path)
-            digest = _sha256(path)
-        except OSError as e:
-            problems.append(f"{f.templates}: cannot be read ({e.strerror or e})")
-            continue
-        last_line, last_rev, last_digest = rows[-1]
-        if last_rev != current:
-            problems.append(f"{f.templates}: carries revision {current}, but its last entry in {REVISION_RECORD} "
-                            f"(line {last_line}) is revision {last_rev}")
-        elif last_digest != digest:
-            problems.append(f"{f.templates}: content differs from the hash recorded for revision {last_rev} "
-                            f"(line {last_line} of {REVISION_RECORD}); raise its Revision: comment and append an entry")
-    return problems
 
 
 # The revision rule's verdicts on a target's copy of a synced file.

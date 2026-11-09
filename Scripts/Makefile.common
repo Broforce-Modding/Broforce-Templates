@@ -1,7 +1,7 @@
 # Makefile.common - Shared build infrastructure for Broforce mods
 # Source: Broforce-Templates/Scripts/Makefile.common
 # Synced to repos via sync.py
-# Revision: 1
+# Revision: 2
 
 # Required variables (must be set before including this file):
 #   PROJECT_NAME  - Display name for help text
@@ -149,6 +149,12 @@ CLEANUP_SETTINGS ?= Scripts/BroforceMods.DotSettings
 CLEANUP_PROFILE ?= BroforceMods
 CLEANUP_EXCLUDE ?=
 JB ?= jb
+# jb loads projects through the .NET SDK, where a net35 project that doesn't import the targets finds no framework
+ifeq ($(IS_WSL)$(filter Windows_NT,$(OS)),)
+    _MONO := $(realpath $(shell command -v mono 2>/dev/null))
+    _JB_FRAMEWORK := $(if $(_MONO),$(realpath $(dir $(_MONO))../lib/mono/2.0-api))
+endif
+_JB_PROPERTIES := Configuration=Release$(if $(_JB_FRAMEWORK),;FrameworkPathOverride=$(_JB_FRAMEWORK))
 # Normalise the list: drop spaces around ";" and a trailing ";", so a multi-line value works
 _CLEANUP_EXCLUDE_LIST = $(patsubst %;,%,$(subst ;$(_space),;,$(subst $(_space);,;,$(strip $(CLEANUP_EXCLUDE)))))
 _CLEANUP_EXCLUDE_FLAG = $(if $(_CLEANUP_EXCLUDE_LIST),--exclude="$(_CLEANUP_EXCLUDE_LIST)")
@@ -459,7 +465,7 @@ _JB_CLEAN = \
 	  if compile; then named partial; return 0; fi; \
 	  while IFS= read -r f; do cp "$$JBLOG/pre/$$f" "$$dir/$$f"; done < "$$JBLOG/cut"; \
 	  named reverted; : > "$$JBLOG/failed"; }; \
-	jbrun() { { $(JB) cleanupcode "$$t" --no-build --properties=Configuration=Release --settings="$(CLEANUP_SETTINGS)" \
+	jbrun() { { $(JB) cleanupcode "$$t" --no-build --properties="$(_JB_PROPERTIES)" --settings="$(CLEANUP_SETTINGS)" \
 	  --profile="$(CLEANUP_PROFILE)" $(_CLEANUP_EXCLUDE_FLAG) "$$@" < /dev/null 2>&1; echo $$? > "$$JBLOG/rc"; } | tee "$$JBLOG/out"; \
 	  return "$$(cat "$$JBLOG/rc")"; }; \
 	if [ -n "$$INCL" ]; then \
