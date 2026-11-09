@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Revision: 2 -->
+<!-- Revision: 3 -->
 <Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
 
   <!-- Locate the props files by walking up from this file, so builds work from a git worktree
@@ -47,6 +47,7 @@
     <LibPath Condition="'$(LibPath)' != '' AND '$(LibPath)' == '$([System.Environment]::GetEnvironmentVariable(`LIBPATH`))'"></LibPath>
     <_LibPathUserSet Condition="'$(LibPath)' != ''">true</_LibPathUserSet>
     <LibPath Condition="'$(LibPath)' == ''">$(BroforceReposRoot)/BroforceMods/libs</LibPath>
+    <LibPath>$([MSBuild]::EnsureTrailingSlash('$(LibPath)'))</LibPath>
     <_BroMakerLibPathUserSet Condition="'$(BroMakerLibPath)' != ''">true</_BroMakerLibPathUserSet>
     <_RocketLibPathUserSet Condition="'$(RocketLibPath)' != ''">true</_RocketLibPathUserSet>
     <IsWindows Condition="'$(OS)' == 'Windows_NT'">true</IsWindows>

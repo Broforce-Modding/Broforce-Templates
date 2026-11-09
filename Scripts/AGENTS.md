@@ -23,6 +23,7 @@ The five canonical build files are `Scripts/BroforceModBuild.targets`, `Scripts/
 - Use forward slashes in property paths.
 - On Windows with only the .NET SDK, `dotnet build "<csproj>"` builds a project. Visual Studio's MSBuild outside make needs `msbuild -restore "<csproj>"`, or the net35 reference assemblies stay unresolved (MSB3644/MSB3645).
 - A `LibPath` equal to the `LIBPATH` environment variable (a Developer PowerShell for VS sets it) is cleared before the default applies, so it never counts as user-set.
+- After the default applies, `LibPath` ends in a separator, so a reference may be written `$(LibPath)X.dll` or `$(LibPath)\X.dll`. A `-p:LibPath=` global keeps its own value.
 - `CopyXmlDocToModContent` (default `false`) ships a library's XML doc: with `DocumentationFile` unset the targets set it to `$(OutputPath)$(AssemblyName).xml`, add `1591` to `NoWarn` and set `_DocumentationFileProduced`, which Microsoft.Common computes before the import, so `Clean` removes the XML.
 - On Linux the targets point `FrameworkPathOverride` at mono's `2.0-api`; on every OS they add the `Microsoft.NETFramework.ReferenceAssemblies.net35` package reference.
 - With `CLAUDECODE` set, the close and launch targets never run, whatever the props or `/p:` say: the check is in each target's condition. A Windows `MSBuild.exe` started from WSL sees `CLAUDECODE` only when `WSLENV` forwards it.
