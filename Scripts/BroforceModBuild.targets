@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Revision: 4 -->
+<!-- Revision: 5 -->
 <Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
 
   <!-- Locate the props files by walking up from this file, so builds work from a git worktree
@@ -65,7 +65,6 @@
   </PropertyGroup>
 
   <PropertyGroup>
-    <BroforceInstallBackupRoot Condition="'$(BroforceInstallBackupRoot)' == ''">$(HOME)/.local/share/broforce-install-backup</BroforceInstallBackupRoot>
     <BroforceInstallRoot Condition="'$(BroforceInstallRoot)' == ''">$(BroforcePath)</BroforceInstallRoot>
     <InstallTarget Condition="'$(BroforceInstallRoot)' == '$(BroforcePath)'">default</InstallTarget>
     <InstallTarget Condition="'$(InstallTarget)' == ''">custom</InstallTarget>
@@ -561,12 +560,14 @@ cp -RL "%24MC/." "%24STG/"</_CopyContentScript>
       <_SwapDefault Condition="'$(InstallTarget)' == 'default'">1</_SwapDefault>
       <!-- flock exits 75 on a wait expiry; 79 means the installed copy already matches the build -->
       <_InstallSwapScript>set -e
-to_backup() {
-  b="%24BACKUP/%24{1##*/}"; o="%24BACKUP/.%24{1##*/}.old"
-  mkdir -p "%24BACKUP"; rm -rf "%24o"
-  [ -f "%24BACKUP/.root" ] || (cd "%24ROOT" &amp;&amp; pwd -P) &gt; "%24BACKUP/.root"
-  [ ! -e "%24b" ] || mv "%24b" "%24o"
-  mv "%241" "%24b" || { rm -rf "%24b"; [ ! -e "%24o" ] || mv "%24o" "%24b"; return 1; }
+sess() { grep -o '"session": *"[^"][^"]*"' "%241" 2&gt;/dev/null | head -n 1; }
+replaced() {
+  r="%241/.build-stamp.replaced.json"; s=%24(sess "%24STG/.build-stamp.json")
+  if [ ! -e "%24DIR" ]; then echo null &gt; "%24r"
+  elif [ -n "%24s" ] &amp;&amp; [ -f "%24DIR/.build-stamp.replaced.json" ] &amp;&amp; [ "%24(sess "%24DIR/.build-stamp.json")" = "%24s" ]; then [ "%241" = "%24DIR" ] || cp "%24DIR/.build-stamp.replaced.json" "%24r"
+  elif [ -f "%24DIR/.build-stamp.json" ]; then cp "%24DIR/.build-stamp.json" "%24r"
+  else echo '{}' &gt; "%24r"
+  fi
 }
 modid() {
   i="%241/Info.json"; [ -f "%24i" ] || i=%24(find "%241" -maxdepth 2 -name Info.json -print -quit 2&gt;/dev/null)
@@ -577,7 +578,7 @@ exec 9&gt;"%24ROOT/.install.lock"
 flock -E 75 -w 120 9 || exit %24?
 find "%24ROOT/.install-staging" -mindepth 1 -maxdepth 1 -name "%24NAME.*" ! -path "%24STG" -mmin +60 -exec rm -rf {} + || true
 mkdir -p "%24ROOT/%24KIND"
-(cd "%24STG" &amp;&amp; find . -type f ! -path ./.build-stamp.json ! -path ./.install-manifest | LC_ALL=C sort) &gt; "%24STG/.install-manifest"
+(cd "%24STG" &amp;&amp; find . -type f ! -path ./.build-stamp.json ! -path ./.build-stamp.replaced.json ! -path ./.install-manifest | LC_ALL=C sort) &gt; "%24STG/.install-manifest"
 same=
 if [ -f "%24DIR/.install-manifest" ] &amp;&amp; cmp -s "%24DIR/.install-manifest" "%24STG/.install-manifest"; then
   same=1
@@ -587,11 +588,12 @@ if [ -n "%24same" ]; then
   # buildId changes only when the installed bytes do; readers compare it to spot a new build
   id=%24(grep -o '"buildId"[^,]*' "%24DIR/.build-stamp.json" 2&gt;/dev/null | head -n 1)
   [ -z "%24id" ] || sed -i 's|"buildId"[^,]*|'"%24id"'|' "%24STG/.build-stamp.json"
+  [ -z "%24DEFAULT" ] || replaced "%24DIR"
   mv "%24STG/.build-stamp.json" "%24DIR/.build-stamp.json"
   rm -rf "%24STG"
 else
   if [ -d "%24DIR" ]; then
-    (cd "%24DIR" &amp;&amp; find . -type f ! -name '*.cache' ! -path ./.build-stamp.json ! -path ./.install-manifest) | while IFS= read -r f; do
+    (cd "%24DIR" &amp;&amp; find . -type f ! -name '*.cache' ! -path ./.build-stamp.json ! -path ./.build-stamp.replaced.json ! -path ./.install-manifest) | while IFS= read -r f; do
       [ ! -e "%24STG/%24f" ] || continue
       if [ -f "%24DIR/.install-manifest" ]; then
         ! grep -qxF "%24f" "%24DIR/.install-manifest" || continue
@@ -607,48 +609,39 @@ else
       ln "%24DIR/%24f" "%24STG/%24f" 2&gt;/dev/null || cp -p "%24DIR/%24f" "%24STG/%24f"
     done
   fi
-  if [ -n "%24DEFAULT" ] &amp;&amp; [ -e "%24DIR" ]; then
-    to_backup "%24DIR" || exit 1
-    mv "%24STG" "%24DIR" || { mv "%24b" "%24DIR"; [ ! -e "%24o" ] || mv "%24o" "%24b"; exit 1; }
-    rm -rf "%24o"
+  [ -z "%24DEFAULT" ] || replaced "%24STG"
+  if [ -e "%24DIR" ]; then
+    mv "%24DIR" "%24STG.old"
+    mv "%24STG" "%24DIR" || { mv "%24STG.old" "%24DIR"; exit 1; }
+    rm -rf "%24STG.old"
   else
-    rm -rf "%24DIR"
     mv "%24STG" "%24DIR"
   fi
 fi
 newid=; [ "%24KIND" != Mods ] || newid=%24(modid "%24DIR")
-same_id() {
-  for x in "%241"/*/; do
-    x=%24{x%/}; [ -d "%24x" ] &amp;&amp; [ "%24{x##*/}" != "%24NAME" ] || continue
-    if [ "%24KIND" = Mods ]; then
-      [ -n "%24newid" ] &amp;&amp; [ "%24(modid "%24x")" = "%24newid" ] || continue
-    else
-      [ -n "%24(cd "%24DIR" &amp;&amp; for j in *.mod.json; do [ ! -e "%24j" ] || find "%24x" -maxdepth 2 -name "%24j" -print -quit; done)" ] || continue
-    fi
-    if { [ -f "%24x/.build-stamp.json" ] || [ -f "%24x/.install-manifest" ]; } &amp;&amp; if [ -n "%242" ]; then to_backup "%24x" &amp;&amp; rm -rf "%24o"; else rm -rf "%24x"; fi; then
-      echo "%24x" &gt;&gt; "%24NOTES.%243"
-    else
-      echo "%24x" &gt;&gt; "%24NOTES.%244"
-    fi
-  done
-}
-same_id "%24ROOT/%24KIND" "%24DEFAULT" removed kept
+for x in "%24ROOT/%24KIND"/*/; do
+  x=%24{x%/}; [ -d "%24x" ] &amp;&amp; [ "%24{x##*/}" != "%24NAME" ] || continue
+  if [ "%24KIND" = Mods ]; then
+    [ -n "%24newid" ] &amp;&amp; [ "%24(modid "%24x")" = "%24newid" ] || continue
+  else
+    [ -n "%24(cd "%24DIR" &amp;&amp; for j in *.mod.json; do [ ! -e "%24j" ] || find "%24x" -maxdepth 2 -name "%24j" -print -quit; done)" ] || continue
+  fi
+  if { [ -f "%24x/.build-stamp.json" ] || [ -f "%24x/.install-manifest" ]; } &amp;&amp; rm -rf "%24x"; then
+    echo "%24x" &gt;&gt; "%24NOTES.removed"
+  else
+    echo "%24x" &gt;&gt; "%24NOTES.kept"
+  fi
+done
 [ -z "%24same" ] || exit 79</_InstallSwapScript>
     </PropertyGroup>
 
-    <Exec Condition="'$(IsLinux)' == 'true'" IgnoreExitCode="true" StandardOutputImportance="low" ConsoleToMSBuild="true"
-          Command="mkdir -p &quot;%24ROOT&quot; &amp;&amp; cd &quot;%24ROOT&quot; &amp;&amp; pwd -P | sha256sum | cut -c1-16"
-          EnvironmentVariables="ROOT=$([MSBuild]::Escape($(BroforceInstallRoot)))">
-      <Output TaskParameter="ConsoleOutput" PropertyName="_InstallBackupKey" />
-    </Exec>
     <PropertyGroup Condition="'$(IsLinux)' == 'true'">
-      <_InstallBackupDir>$(BroforceInstallBackupRoot)/$(_InstallBackupKey)</_InstallBackupDir>
       <_InstallNotes>$(_InstallStagingDir).notes</_InstallNotes>
     </PropertyGroup>
 
     <Exec Condition="'$(IsLinux)' == 'true'" IgnoreExitCode="true"
           Command="$(_InstallSwapScript)"
-          EnvironmentVariables="ROOT=$([MSBuild]::Escape($(BroforceInstallRoot)));KIND=$(InstallKind);NAME=$([MSBuild]::Escape($(InstallFolderName)));DIR=$([MSBuild]::Escape($(InstallDir)));STG=$([MSBuild]::Escape($(_InstallStagingDir)));NOTES=$([MSBuild]::Escape($(_InstallNotes)));BACKUP=$([MSBuild]::Escape($(_InstallBackupDir)));DEFAULT=$(_SwapDefault);PROJ=$([MSBuild]::Escape($(MSBuildProjectDirectory)))">
+          EnvironmentVariables="ROOT=$([MSBuild]::Escape($(BroforceInstallRoot)));KIND=$(InstallKind);NAME=$([MSBuild]::Escape($(InstallFolderName)));DIR=$([MSBuild]::Escape($(InstallDir)));STG=$([MSBuild]::Escape($(_InstallStagingDir)));NOTES=$([MSBuild]::Escape($(_InstallNotes)));DEFAULT=$(_SwapDefault);PROJ=$([MSBuild]::Escape($(MSBuildProjectDirectory)))">
       <Output TaskParameter="ExitCode" PropertyName="_InstallSwapExit" />
     </Exec>
 
@@ -660,7 +653,6 @@ same_id "%24ROOT/%24KIND" "%24DEFAULT" removed kept
     </ReadLinesFromFile>
     <Delete Condition="'$(_InstallNotes)' != ''" Files="$(_InstallNotes).kept;$(_InstallNotes).removed" ContinueOnError="true" />
     <PropertyGroup>
-      <_SameIdBackupNote Condition="'$(IsLinux)' == 'true' AND '$(InstallTarget)' == 'default'">; it was moved to $(_InstallBackupDir)</_SameIdBackupNote>
       <_SameIdLoads Condition="'$(InstallKind)' == 'Mods'">Unity Mod Manager loads only the first of the two it finds, which may not be this build</_SameIdLoads>
       <_SameIdLoads Condition="'$(InstallKind)' == 'BroMaker_Storage'">BroMaker loads both</_SameIdLoads>
     </PropertyGroup>
@@ -670,10 +662,10 @@ same_id "%24ROOT/%24KIND" "%24DEFAULT" removed kept
            Text="Timed out after 120s waiting for .install.lock in $(BroforceInstallRoot). Nothing was installed." />
     <Error Code="BRO0007"
            Condition="'$(IsLinux)' == 'true' AND '$(_InstallSwapExit)' != '0' AND '$(_InstallSwapExit)' != '75' AND '$(_InstallSwapExit)' != '79'"
-           Text="Installing into $(InstallDir) failed with exit code $(_InstallSwapExit). The previous copy and its backup are left as they were." />
+           Text="Installing into $(InstallDir) failed with exit code $(_InstallSwapExit). The previous copy is left as it was." />
 
     <Message Importance="high" Condition="'@(_SameIdRemoved)' != ''"
-             Text="Removed %(_SameIdRemoved.Identity), an earlier install of this mod under another folder name$(_SameIdBackupNote)." />
+             Text="Removed %(_SameIdRemoved.Identity), an earlier install of this mod under another folder name." />
     <Warning Code="BRO0014" Condition="'@(_SameIdKept)' != ''"
              Text="%(_SameIdKept.Identity) holds the same mod as $(InstallDir) but was not installed by this build system, so it was left in place, and $(_SameIdLoads). Remove one of them." />
     <Message Importance="normal"

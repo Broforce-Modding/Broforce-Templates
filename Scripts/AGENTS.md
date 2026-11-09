@@ -37,11 +37,11 @@ The five canonical build files are `Scripts/BroforceModBuild.targets`, `Scripts/
 
 ### Install
 
-- Linux copies into `<root>/.install-staging/` and renames into place under `<root>/.install.lock`. Into `BroforcePath`, the previous copy moves to `$(BroforceInstallBackupRoot)/<key>/<folder>/` (default root `~/.local/share/broforce-install-backup`, one generation), where `<key>/.root` names the install root. To revert, take the lock, `rm -rf` the installed folder, then `mv` the backup back; a bare `mv` nests it inside.
+- Linux copies into `<root>/.install-staging/` and renames into place under `<root>/.install.lock`, replacing the previous copy. An install into `BroforcePath` writes `.build-stamp.replaced.json`: the replaced copy's stamp, `{}` when it had none, or `null` when nothing was replaced. A build whose stamp names the same `session` as the installed copy's keeps the existing file.
 - Files the game wrote into the installed copy carry over to the new one (`*.cache` excepted); `.install-manifest` lists the build's files. A build whose files match the install reinstalls nothing, so `.build-stamp.json`'s `buildId` changes only when the installed bytes do.
-- Windows copies straight into the install folder, with no staging or backup, deleting the files the previous `.install-manifest` lists that the new build lacks.
+- Windows copies straight into the install folder, with no staging, deleting the files the previous `.install-manifest` lists that the new build lacks.
 - An earlier install of the same mod under another folder name (same UMM `Id`, or same `.mod.json` name) is removed when it has `.build-stamp.json` or `.install-manifest`, else left and named in `BRO0014`.
-- A test project importing these targets still finds any `BroforceGlobal.props` above it: pin `BroforcePath`, `BroforceInstallBackupRoot` and `CloseBroforceOnBuild=false` as `/p:` globals, since the close step kills every running Broforce whatever the install root.
+- A test project importing these targets still finds any `BroforceGlobal.props` above it: pin `BroforcePath` and `CloseBroforceOnBuild=false` as `/p:` globals, since the close step kills every running Broforce whatever the install root.
 
 ### Launch
 
