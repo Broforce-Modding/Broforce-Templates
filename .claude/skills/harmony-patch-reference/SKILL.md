@@ -51,7 +51,10 @@ BroMakerLib prefixes `ProjectileController.SpawnGrenadeLocally` and the three `S
 
 A transpiler rewrites the original's IL, and runs again on the original IL whenever any patch on that method is added or removed, so static state, counters or logging in it repeat when another mod patches the method. Use one only for code mid-method that a prefix or postfix can't reach. Its parameters are matched by type: `IEnumerable<CodeInstruction>` (required), `ILGenerator`, `MethodBase` (the original).
 
-Match against the method's IL, not decompiled C#: open the game's `Assembly-CSharp.dll` from `libs/` in ILSpy or dnSpy and switch the view to IL. The compiler reorders conditions and moves branch bodies.
+Match against the method's IL, not decompiled C#: the compiler reorders conditions and moves branch bodies.
+
+- With a [Broforce-Source](https://github.com/alexneargarder/Broforce-Source) clone whose `decompile.py` has run, read it from `Source/Assembly-CSharp.il`: search for `end of method <Type>::<Method>` at the end of a line; the method's IL runs from the `.method` line above that marker down to it. The repo's root `AGENTS.md` gives how types, constructors and accessors are named in the marker. `<Type>` carries no namespace or outer type, so several types can share a marker: take the match whose nearest unindented `.class` line above names the top-level type, with its namespace, that holds the patched method (for a coroutine's iterator, its outer type). A coroutine's code is in the `MoveNext` of the nested iterator type that the coroutine method's own IL creates with `newobj`.
+- Otherwise open the game's `Assembly-CSharp.dll` from `libs/` in ILSpy or dnSpy and switch the view to IL.
 
 ```csharp
 static IEnumerable<CodeInstruction> Transpiler(IEnumerable<CodeInstruction> instructions, ILGenerator generator)

@@ -23,7 +23,7 @@ Setup, Unity Mod Manager, logs and debugging, multiplayer testing and Thundersto
 - **[BroforceMods](https://github.com/alexneargarder/BroforceMods)**: mods laid out as `<Name>/<Name>/`, packages in `Releases/<Name>/`, reference DLLs in `libs/`.
 - **[Mods-Broforce](https://github.com/Gorzontrok/Mods-Broforce)**: its `make build` covers the ten projects importing `BroforceModBuild.targets` (SkipIntro, ExpendablesBrosInGame, FilteredBros, 007_Patch, DresserMod, AutoEnterPassword, OnlyPockettedSpecialAmmo, SearchLocalCampaignFaster, SmallerHUD, ShowAvatarFaceHugger); the rest don't import it, most keeping hardcoded references, and its top-level `RocketLib/` holds stale release zips, not RocketLib source.
 - **[CustomBros](https://github.com/Gorzontrok/CustomBros)**, **[VojkanBroforceMods](https://github.com/VojkanSE87/BroforceMods)**, **[BroforceOverhaulProject](https://github.com/Gorzontrok/BroforceOverhaulProject)**: other mod collections.
-- The decompiled game code is not public: decompile the game's `Assembly-CSharp.dll` with dnSpy or ILSpy. Mods compile against the copy in each repo's `libs/`. [Broforce-Docs](https://github.com/alexneargarder/Broforce-Docs) holds XML API docs for the game classes.
+- **[Broforce-Source](https://github.com/alexneargarder/Broforce-Source)**: `decompile.py` decompiles the game's `Assembly-CSharp.dll` from a local install into a C# source tree with folder docs and an IL dump. Mods compile against the copy in each repo's `libs/`. [Broforce-Docs](https://github.com/alexneargarder/Broforce-Docs) holds XML API docs for the game classes, which the script inlines into the tree by default.
 
 ## Logging
 
