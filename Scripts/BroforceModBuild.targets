@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Revision: 5 -->
+<!-- Revision: 6 -->
 <Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
 
   <!-- Locate the props files by walking up from this file, so builds work from a git worktree
@@ -535,6 +535,16 @@ cp -RL "%24MC/." "%24STG/"</_CopyContentScript>
     </Exec>
     <Exec Condition="'$(IsLinux)' == 'true'" IgnoreExitCode="true" StandardOutputImportance="low" ConsoleToMSBuild="true"
           EnvironmentVariables="D=$([MSBuild]::Escape($(MSBuildProjectDirectory)))"
+          Command="git -C &quot;%24D&quot; show --diff-merges=first-parent --no-color --format= HEAD 2&gt;/dev/null | git patch-id --stable 2&gt;/dev/null | sed 's/ .*//'">
+      <Output TaskParameter="ConsoleOutput" PropertyName="_StampPatchId" />
+    </Exec>
+    <Exec Condition="'$(IsLinux)' == 'true'" IgnoreExitCode="true" StandardOutputImportance="low" ConsoleToMSBuild="true"
+          EnvironmentVariables="D=$([MSBuild]::Escape($(MSBuildProjectDirectory)))"
+          Command="git -C &quot;%24D&quot; rev-parse --verify -q HEAD &gt;/dev/null 2&gt;&amp;1 &amp;&amp; git -C &quot;%24D&quot; -c core.quotePath=true ls-tree -r --full-tree HEAD 2&gt;/dev/null | awk 'BEGIN { FS = sprintf(&quot;%25c&quot;, 9) } %242 != &quot;Scripts/BroforceModBuild.targets&quot; &amp;&amp; %242 != &quot;Scripts/Makefile.common&quot; &amp;&amp; %242 != &quot;Scripts/BroforceMods.DotSettings&quot; &amp;&amp; %242 != &quot;LocalBroforcePath.example.props&quot; &amp;&amp; %242 != &quot;.editorconfig&quot;' | git -C &quot;%24D&quot; hash-object --stdin 2&gt;/dev/null">
+      <Output TaskParameter="ConsoleOutput" PropertyName="_StampSourceHash" />
+    </Exec>
+    <Exec Condition="'$(IsLinux)' == 'true'" IgnoreExitCode="true" StandardOutputImportance="low" ConsoleToMSBuild="true"
+          EnvironmentVariables="D=$([MSBuild]::Escape($(MSBuildProjectDirectory)))"
           Command="if git -C &quot;%24D&quot; rev-parse --git-dir &gt;/dev/null 2&gt;&amp;1; then if [ -n &quot;`git -C &quot;%24D&quot; status --porcelain --untracked-files=no 2&gt;/dev/null`&quot; ]; then echo true; else echo false; fi; fi">
       <Output TaskParameter="ConsoleOutput" PropertyName="_StampDirty" />
     </Exec>
@@ -546,9 +556,13 @@ cp -RL "%24MC/." "%24STG/"</_CopyContentScript>
       <_StampBranchJson Condition="'$(_StampBranch)' == ''">null</_StampBranchJson>
       <_StampCommitJson Condition="'$(_StampCommit)' != ''">"$(_StampCommit)"</_StampCommitJson>
       <_StampCommitJson Condition="'$(_StampCommit)' == ''">null</_StampCommitJson>
+      <_StampPatchIdJson Condition="'$(_StampPatchId)' != ''">"$(_StampPatchId)"</_StampPatchIdJson>
+      <_StampPatchIdJson Condition="'$(_StampPatchId)' == ''">null</_StampPatchIdJson>
+      <_StampSourceHashJson Condition="'$(_StampSourceHash)' != ''">"$(_StampSourceHash)"</_StampSourceHashJson>
+      <_StampSourceHashJson Condition="'$(_StampSourceHash)' == ''">null</_StampSourceHashJson>
       <_StampDirtyJson Condition="'$(_StampDirty)' == 'true' OR '$(_StampDirty)' == 'false'">$(_StampDirty)</_StampDirtyJson>
       <_StampDirtyJson Condition="'$(_StampDirtyJson)' == ''">null</_StampDirtyJson>
-      <_BuildStampJson>{"buildId": "$([System.Guid]::NewGuid())", "builtAt": "$([System.DateTime]::UtcNow.ToString("o"))", $(BuildStampExtraJson)"project": "$(MSBuildProjectName)", "installTarget": "$(InstallTarget)", "repo": $(_StampRepoJson), "branch": $(_StampBranchJson), "commit": $(_StampCommitJson), "dirty": $(_StampDirtyJson)}</_BuildStampJson>
+      <_BuildStampJson>{"buildId": "$([System.Guid]::NewGuid())", "builtAt": "$([System.DateTime]::UtcNow.ToString("o"))", $(BuildStampExtraJson)"project": "$(MSBuildProjectName)", "installTarget": "$(InstallTarget)", "repo": $(_StampRepoJson), "branch": $(_StampBranchJson), "commit": $(_StampCommitJson), "patchId": $(_StampPatchIdJson), "sourceHash": $(_StampSourceHashJson), "dirty": $(_StampDirtyJson)}</_BuildStampJson>
     </PropertyGroup>
 
     <WriteLinesToFile Condition="'$(IsLinux)' == 'true'"

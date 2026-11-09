@@ -10,11 +10,12 @@ import sys
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Optional
 
 import typer
 
-from . import __version__, doctor, output, prompts, r2modman, sync, umm_log
+from . import __version__, doctor, output, prompts, r2modman, stamp, sync, umm_log
 from .colors import ARROW, CHECK, Colors, init_colors
 from .compat import do_compat_check
 from .paths import TemplatesDirNotFound
@@ -1966,6 +1967,69 @@ def changelog_show(
             print(f"  {entry}")
     else:
         print(f"  {Colors.CYAN}(no entries){Colors.ENDC}")
+
+
+stamp_app = typer.Typer(help="Resolve the commits installed build stamps name")
+app.add_typer(stamp_app, name="stamp")
+
+
+def _stamp_error(path, reason) -> None:
+    print(f"{Colors.FAIL}Error: {path}: {reason}{Colors.ENDC}", file=sys.stderr)
+
+
+def _stamp_resolver() -> stamp.Resolver:
+    try:
+        return stamp.Resolver()
+    except TemplatesDirNotFound as e:
+        print(f"{Colors.FAIL}Error: {e}{Colors.ENDC}", file=sys.stderr)
+        raise typer.Exit(1)
+
+
+@stamp_app.command("resolve")
+@exit_on_os_error()
+def stamp_resolve(
+    stamp_file: str = typer.Argument(..., metavar="STAMP", help="A .build-stamp.json or .build-stamp.replaced.json"),
+):
+    """Print the full SHA of the commit a build stamp names, or of its rewritten copy with the same code."""
+    init_colors()
+    try:
+        resolution = stamp.resolve_stamp_file(Path(stamp_file), _stamp_resolver())
+    except stamp.StampError as e:
+        _stamp_error(stamp_file, e)
+        raise typer.Exit(1)
+    if resolution.commit != resolution.stamp_commit:
+        print(f"{resolution.stamp_commit} {ARROW} {resolution.commit}", file=sys.stderr)
+    print(resolution.commit)
+
+
+@stamp_app.command("remap")
+@exit_on_os_error()
+def stamp_remap(
+    paths: list[str] = typer.Argument(..., metavar="PATH...", help="Stamp files, or folders searched for them"),
+):
+    """Rewrite each stamp's commit to the one 'bt stamp resolve' gives, adding a missing patchId and sourceHash."""
+    init_colors()
+    resolver = _stamp_resolver()
+    failed = False
+    for path, error in stamp.find_stamps([Path(p) for p in paths]):
+        try:
+            if error:
+                raise stamp.StampError(error)
+            remap = stamp.remap_stamp_file(path, resolver)
+        except stamp.StampError as e:
+            _stamp_error(path, e)
+            failed = True
+            continue
+        if remap is None:
+            continue
+        changes = []
+        if remap.new_commit != remap.old_commit:
+            changes.append(f"commit {remap.old_commit} {ARROW} {remap.new_commit}")
+        if remap.added:
+            changes.append(f"{' and '.join(remap.added)} added")
+        print(f"{path}: {', '.join(changes)}")
+    if failed:
+        raise typer.Exit(1)
 
 
 # =============================================================================

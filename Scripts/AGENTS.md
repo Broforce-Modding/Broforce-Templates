@@ -38,6 +38,8 @@ The five canonical build files are `Scripts/BroforceModBuild.targets`, `Scripts/
 ### Install
 
 - Linux copies into `<root>/.install-staging/` and renames into place under `<root>/.install.lock`, replacing the previous copy. An install into `BroforcePath` writes `.build-stamp.replaced.json`: the replaced copy's stamp, `{}` when it had none, or `null` when nothing was replaced. A build whose stamp names the same `session` as the installed copy's keeps the existing file.
+- `.build-stamp.json`'s `patchId` (`git patch-id --stable` of the commit's diff against its first parent) and `sourceHash` (a hash of the commit's `ls-tree` without the synced build files) are computed by the targets and by `stamp.py`: change both together, and the targets' `awk` filter with `SYNCED_FILES`' consumer paths.
+- `bt stamp resolve <stamp>` prints the commit a stamp's build came from: its `commit` while the repo has it, else a commit on a branch with the same `patchId` and `sourceHash`. `bt stamp remap <path>...` rewrites stamps to that commit and adds the two fields where missing.
 - Files the game wrote into the installed copy carry over to the new one (`*.cache` excepted); `.install-manifest` lists the build's files. A build whose files match the install reinstalls nothing, so `.build-stamp.json`'s `buildId` changes only when the installed bytes do.
 - Windows copies straight into the install folder, with no staging, deleting the files the previous `.install-manifest` lists that the new build lacks.
 - An earlier install of the same mod under another folder name (same UMM `Id`, or same `.mod.json` name) is removed when it has `.build-stamp.json` or `.install-manifest`, else left and named in `BRO0014`.

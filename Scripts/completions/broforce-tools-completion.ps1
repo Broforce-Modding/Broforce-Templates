@@ -57,7 +57,7 @@ function _bt_complete {
     }
     $tokenCount = $tokens.Count
 
-    $commands = @('create', 'init-thunderstore', 'package', 'unreleased', 'compat-check', 'doctor', 'update-build-files', 'init-repo', 'changelog', 'config', 'deps', 'list', 'search', 'install', 'log')
+    $commands = @('create', 'init-thunderstore', 'package', 'unreleased', 'compat-check', 'doctor', 'update-build-files', 'init-repo', 'changelog', 'config', 'deps', 'list', 'search', 'install', 'stamp', 'log')
     $globalFlags = @('--help', '-h', '--clear-cache', '--version')
 
     # Position 1: complete commands and global flags
@@ -174,6 +174,15 @@ function _bt_complete {
         'search' {
             if ($wordToComplete -like '-*') {
                 _bt_complete_list @('--json', '--help', '-h') $wordToComplete 'ParameterName'
+            }
+        }
+        'stamp' {
+            if ($tokenCount -le 3) {
+                _bt_complete_list @('resolve', 'remap', '--help', '-h') $wordToComplete 'ParameterName'
+            } elseif ($wordToComplete -like '-*') {
+                _bt_complete_list @('--help', '-h') $wordToComplete 'ParameterName'
+            } else {
+                _bt_complete_paths $wordToComplete -Files
             }
         }
         'changelog' {

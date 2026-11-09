@@ -5,10 +5,10 @@
 - Consolidate similar logic into one function that handles every case.
 - Pass `Project` objects (the dataclass in `project`) between functions, never `(project_name, repo)` pairs or raw path strings.
 - `cli` holds thin Typer commands and menus that resolve a `Project` and delegate; no packaging or versioning logic there. Only `prompts` calls questionary.
-- The other modules: `project` (identity, discovery, paths), `thunderstore` (packaging, changelogs, the API), `templates` (project files, props resolver), `sync` (synced build files, revisions, the copy), `doctor`, `r2modman` (`bt install`), `umm_log` (`bt log`), `output` (`--json`), `compat`, `config`, `paths`.
-- Running `bt` with no arguments opens a menu that calls the same functions as the commands, asking through `prompts` for what a command takes; add no interactive-only code path. `compat-check` is not in it.
+- The other modules: `project` (identity, discovery, paths), `thunderstore` (packaging, changelogs, the API), `templates` (project files, props resolver), `sync` (synced build files, revisions, the copy), `doctor`, `r2modman` (`bt install`), `umm_log` (`bt log`), `stamp` (`bt stamp`), `output` (`--json`), `compat`, `config`, `paths`.
+- Running `bt` with no arguments opens a menu that calls the same functions as the commands, asking through `prompts` for what a command takes; add no interactive-only code path. `compat-check` and `stamp` are not in it.
 - Every prompt goes through `prompts` and passes a hint naming the flag or argument that answers it, printed when stdin is not a terminal.
-- `run()` sets stdout's `errors` to `replace`, so a character the console's code page can't encode prints as `?`. Every command calls `init_colors()`. Commands that write files run under `exit_on_os_error()`, as do `deps`, `unreleased`, `list`, `search`, `doctor`, `install` and `log`; `search` and `install` also turn `CommunityListingUnavailable` and `PackageDownloadFailed` into an `Error:` line and exit 1.
+- `run()` sets stdout's `errors` to `replace`, so a character the console's code page can't encode prints as `?`. Every command calls `init_colors()`. Commands that write files run under `exit_on_os_error()`, as do `deps`, `unreleased`, `list`, `search`, `doctor`, `install`, `log` and `stamp`; `search` and `install` also turn `CommunityListingUnavailable` and `PackageDownloadFailed` into an `Error:` line and exit 1.
 - Copy a file out of the templates with `copy_file()` or `copyanything()`: the Nix `bt`'s templates are a read-only store copy, and `shutil.copy`/`copy2` carry that mode into the user's repo.
 - A new command or flag goes into both completion scripts in `Scripts/completions/`. A change to installing or updating `bt`, or to enabling its tab completion, updates the README.
 
@@ -78,6 +78,13 @@
 - `--mod <Id>` keeps the lines UMM prefixes `[<Id>] ` and the unprefixed lines after each, up to the next prefixed line, and filters before `--tail`.
 - `-f` polls every 0.25 s and follows the file by name, since UMM deletes and rewrites `Log.txt` at every game start: a file whose inode changed or that shrank is read from its start, an absent one is waited for, and `--tail` applies only to the file present at the first poll.
 - No handle stays open between polls. On Windows the file is opened through `CreateFileW` with `FILE_SHARE_DELETE`, because a handle that blocks UMM's delete stops UMM writing that session's log.
+
+## bt stamp
+
+- `resolve` prints the SHA alone on stdout. A commit still in the repo, reachable or not, is the answer; once it is gone, only a commit on a local or remote-tracking branch with the stamp's `patchId` and `sourceHash` is. Several such hold the same code, so one is taken: the lowest SHA on the stamp's `branch`, else on the default branch, else of all.
+- Every failure, a stamp naming no commit included, is `Error: <stamp>: <reason>` and exit 1. `remap` skips stamps naming no commit and exits 1 after the rest when any failed.
+- `remap` changes only the `commit` value, or inserts a missing `patchId` and `sourceHash`, in place: the inode and mtime stay, since the install carries over only game-written files newer than `.build-stamp.json`. It rewrites under `<root>/.install.lock` when that exists and never creates it.
+- `bt stamp` takes paths and knows no install locations.
 
 ## Dependencies and bt package
 

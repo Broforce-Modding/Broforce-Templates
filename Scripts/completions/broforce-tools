@@ -12,7 +12,7 @@ _broforce_tools_completions()
     COMPREPLY=()
     cur="${COMP_WORDS[COMP_CWORD]}"
     prev="${COMP_WORDS[COMP_CWORD-1]}"
-    commands="create init-thunderstore package unreleased compat-check doctor update-build-files init-repo changelog config deps list search install log"
+    commands="create init-thunderstore package unreleased compat-check doctor update-build-files init-repo changelog config deps list search install stamp log"
 
     # Complete subcommands
     if [ $COMP_CWORD -eq 1 ]; then
@@ -132,6 +132,17 @@ _broforce_tools_completions()
         search)
             if [[ "$cur" == -* ]]; then
                 COMPREPLY=($(compgen -W "--json --help -h" -- "$cur"))
+            fi
+            ;;
+        stamp)
+            if [ $COMP_CWORD -eq 2 ]; then
+                COMPREPLY=($(compgen -W "resolve remap --help -h" -- "$cur"))
+            elif [[ "$cur" == -* ]]; then
+                COMPREPLY=($(compgen -W "--help -h" -- "$cur"))
+            else
+                compopt -o filenames 2>/dev/null
+                local IFS=$'\n'
+                COMPREPLY=($(compgen -f -- "$cur"))
             fi
             ;;
         changelog)
