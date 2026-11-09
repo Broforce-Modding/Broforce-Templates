@@ -42,6 +42,12 @@ The five canonical build files are `Scripts/BroforceModBuild.targets`, `Scripts/
 - An earlier install of the same mod under another folder name (same UMM `Id`, or same `.mod.json` name) is removed when it has `.build-stamp.json` or `.install-manifest`, else left and named in `BRO0014`.
 - A test project importing these targets still finds any `BroforceGlobal.props` above it: pin `BroforcePath`, `BroforceInstallBackupRoot` and `CloseBroforceOnBuild=false` as `/p:` globals, since the close step kills every running Broforce whatever the install root.
 
+### Launch
+
+- `LaunchBroforceOnBuild=true` launches through Steam after the install, passing `LaunchArgs`. A `BroforcePath` whose parent holds `mods.yml` is an r2modman profile's `UMM` folder and launches as r2modman's "Start modded" does: it copies the profile's files into the game folder, then runs Steam with `-applaunch 274190` and the doorstop switches for the profile's `.doorstop_version`, under Proton when the game runs there. Natively on Linux, the game's Steam launch options must run r2modman's `linux_wrapper.sh`. Any other `BroforcePath` opens `steam://rungameid/274190`.
+- `SteamPath` and `BroforceGamePath` set where Steam and the game are; by default they are found as r2modman finds them.
+- A failed lookup or copy, and on Linux a profile path with a space, launches nothing and warns `BRO0016`; the build still succeeds. A failing Linux launch command warns `BRO0011`.
+
 ## Makefile.common
 
 - A `.sln` as `SOLUTION`, auto-discover and explicit-list builds build with launching off, then launch once through `msbuild <first project> -t:LaunchOnly`; a single `.csproj` as `SOLUTION` closes and launches from its own build.
