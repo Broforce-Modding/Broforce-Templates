@@ -1,4 +1,5 @@
-"""bt stamp resolve and remap: finding the copy of the commit an installed build stamp names, with the same code."""
+"""bt stamp resolve, remap and reconcile: finding the copy of the commit an installed build stamp names, with the
+same code, and keeping the commits installed stamps name pinned."""
 import importlib
 import json
 import os
@@ -424,6 +425,35 @@ class TestRemap:
         assert copy in good.read_text()
         assert str(good) in result.stdout
 
+    def test_the_copy_it_writes_is_pinned(self, folded, tmp_path):
+        repo, original, copy, stored = folded
+        path = write_stamp(tmp_path / "UMM" / "Mods" / "M" / ".build-stamp.json", stamp_text(commit=original, **stored))
+        assert remap(path).exit_code == 0
+        assert pins(repo) == {copy}
+
+    def test_a_failed_pin_is_its_own_error_after_the_rewrite(self, folded, tmp_path, monkeypatch):
+        repo, original, copy, stored = folded
+        path = write_stamp(tmp_path / "UMM" / "Mods" / "M" / ".build-stamp.json", stamp_text(commit=original, **stored))
+        real = stamp.subprocess.run
+
+        def run(args, *a, **kw):
+            if "update-ref" in args:
+                return subprocess.CompletedProcess(args, 128, b"", b"fatal: cannot lock ref")
+            return real(args, *a, **kw)
+
+        monkeypatch.setattr(stamp.subprocess, "run", run)
+        result = remap(path)
+        assert result.exit_code == 1
+        assert f"{path}: commit {original} " in result.stdout and copy in result.stdout
+        assert f"Error: {path}: " in result.stderr and "cannot lock ref" in result.stderr
+        assert copy in path.read_text()
+        assert pins(repo) == set()
+
+    def test_a_stamp_keeping_its_commit_pins_nothing(self, scratch, tmp_path):
+        repo, original = scratch
+        assert remap(write_stamp(tmp_path / ".build-stamp.json", stamp_text(commit=original))).exit_code == 0
+        assert pins(repo) == set()
+
     def test_each_repos_index_is_built_once_per_run(self, folded, tmp_path, monkeypatch):
         repo, original, copy, stored = folded
         for name in ("A", "B", "C"):
@@ -433,6 +463,274 @@ class TestRemap:
         monkeypatch.setattr(stamp, "_patch_ids", lambda r, args: calls.append(args) or real(r, args))
         assert remap(tmp_path / "UMM").exit_code == 0
         assert calls.count(["--branches", "--remotes"]) == 1
+
+
+def pins(repo: Path) -> set:
+    out = git(repo, "for-each-ref", "--format=%(refname)", "refs/build-stamps/")
+    return {ref.removeprefix("refs/build-stamps/") for ref in out.split()}
+
+
+def add_pin(repo: Path, rev: str) -> str:
+    sha = git(repo, "rev-parse", rev)
+    git(repo, "update-ref", f"refs/build-stamps/{sha}", sha)
+    return sha
+
+
+def reconcile(*paths: Path):
+    return runner.invoke(app, ["stamp", "reconcile", *map(str, paths)])
+
+
+def created(repo: str, sha: str) -> str:
+    return f"{repo}: created refs/build-stamps/{sha}\n"
+
+
+def deleted(repo: str, sha: str) -> str:
+    return f"{repo}: deleted refs/build-stamps/{sha}\n"
+
+
+class TestReconcile:
+    @pytest.fixture
+    def world(self, scratch, tmp_path):
+        """Mods with Base on master and X on no branch, and an install root holding nothing yet."""
+        repo, off_branch = scratch
+        return repo, git(repo, "rev-parse", "master"), off_branch, tmp_path / "UMM"
+
+    def test_a_named_commit_is_pinned_and_a_second_run_prints_nothing(self, world):
+        repo, base, x, root = world
+        write_stamp(root / "Mods" / "M" / ".build-stamp.json", stamp_text(commit=x))
+        result = reconcile(root)
+        assert result.exit_code == 0, result.output
+        assert result.stdout == created("Mods", x)
+        assert pins(repo) == {x}
+
+        again = reconcile(root)
+        assert again.exit_code == 0 and again.output == ""
+        assert pins(repo) == {x}
+
+    def test_an_abbreviated_commit_is_pinned_by_its_full_sha(self, world):
+        repo, base, x, root = world
+        write_stamp(root / "Mods" / "M" / ".build-stamp.json", stamp_text(commit=x[:10]))
+        assert reconcile(root).stdout == created("Mods", x)
+        assert pins(repo) == {x}
+
+    def test_a_pin_no_stamp_names_is_deleted(self, world):
+        repo, base, x, root = world
+        add_pin(repo, base)
+        write_stamp(root / "Mods" / "M" / ".build-stamp.json", stamp_text(commit=x))
+        result = reconcile(root)
+        assert result.exit_code == 0, result.output
+        assert result.stdout == created("Mods", x) + deleted("Mods", base)
+        assert pins(repo) == {x}
+
+    def test_a_pin_only_a_replaced_stamp_names_is_kept(self, world):
+        repo, base, x, root = world
+        add_pin(repo, x)
+        write_stamp(root / "Mods" / "M" / ".build-stamp.json", stamp_text(commit=base))
+        write_stamp(root / "Mods" / "M" / ".build-stamp.replaced.json", stamp_text(commit=x))
+        result = reconcile(root)
+        assert result.exit_code == 0, result.output
+        assert result.stdout == created("Mods", base)
+        assert pins(repo) == {base, x}
+
+    def test_a_pin_a_stamp_from_another_repo_names_is_kept(self, world, repos):
+        repo, base, x, root = world
+        other = make_repo(repos, "Other")
+        add_pin(repo, x)
+        write_stamp(root / "Mods" / "M" / ".build-stamp.json",
+                    stamp_text(repo="Other", commit=git(other, "rev-parse", "HEAD")))
+        write_stamp(root / "Mods" / "N" / ".build-stamp.json", stamp_text(repo="Other", commit=x))
+        result = reconcile(root)
+        assert result.exit_code == 1
+        assert f"Error: {root / 'Mods' / 'N' / '.build-stamp.json'}: commit {x} is not in repo Other" in result.stderr
+        assert x not in result.stdout
+        assert pins(repo) == {x}
+
+    def test_a_repo_no_stamp_names_is_swept(self, world, repos):
+        repo, base, x, root = world
+        other = make_repo(repos, "Other")
+        stale = add_pin(other, "HEAD")
+        write_stamp(root / "Mods" / "M" / ".build-stamp.json", stamp_text(commit=x))
+        result = reconcile(root)
+        assert result.exit_code == 0, result.output
+        assert deleted("Other", stale) in result.stdout
+        assert pins(other) == set()
+
+    def test_folders_that_are_not_checkouts_are_skipped(self, world, repos):
+        repo, base, x, root = world
+        (repos / "plain").mkdir()
+        (repos / "Mods" / "nested").mkdir()
+        (repos / "file.txt").write_text("")
+        write_stamp(root / "Mods" / "M" / ".build-stamp.json", stamp_text(commit=x))
+        result = reconcile(root)
+        assert result.exit_code == 0, result.output
+
+    @pytest.mark.parametrize("break_it", ["missing", "unparsable", "malformed"])
+    def test_an_incomplete_walk_pins_but_deletes_nothing(self, world, tmp_path, break_it):
+        repo, base, x, root = world
+        add_pin(repo, base)
+        write_stamp(root / "Mods" / "M" / ".build-stamp.json", stamp_text(commit=x))
+        extra = tmp_path / "nowhere"
+        if break_it == "unparsable":
+            extra = write_stamp(tmp_path / "Other" / "Mods" / "B" / ".build-stamp.json", '{"commit": ')
+        elif break_it == "malformed":
+            extra = write_stamp(tmp_path / "Other" / "Mods" / "B" / ".build-stamp.json", '{"commit": 5}')
+        result = reconcile(root, extra)
+        assert result.exit_code == 1
+        assert result.stdout == created("Mods", x)
+        assert f"Error: {extra}: " in result.stderr
+        assert pins(repo) == {base, x}
+
+    def test_an_unreadable_folder_deletes_nothing(self, world, tmp_path):
+        repo, base, x, root = world
+        add_pin(repo, base)
+        locked = tmp_path / "Locked"
+        write_stamp(locked / "Mods" / "B" / ".build-stamp.json", stamp_text(commit=base))
+        locked.chmod(0)
+        try:
+            if os.access(locked, os.R_OK):
+                pytest.skip("running with permission to read any folder")
+            result = reconcile(root, locked)
+        finally:
+            locked.chmod(0o755)
+        assert result.exit_code == 1
+        assert f"Error: {locked}: cannot read" in result.stderr
+        assert pins(repo) == {base}
+
+    def test_a_stamp_naming_no_commit_is_skipped_and_does_not_block_deleting(self, world):
+        repo, base, x, root = world
+        add_pin(repo, base)
+        write_stamp(root / "Mods" / "M" / ".build-stamp.json", "{}\n")
+        write_stamp(root / "Mods" / "M" / ".build-stamp.replaced.json", "null\n")
+        write_stamp(root / "Mods" / "N" / ".build-stamp.json", stamp_text(commit=None))
+        result = reconcile(root)
+        assert result.exit_code == 0, result.output
+        assert result.stdout == deleted("Mods", base)
+
+    def test_a_commit_missing_from_its_repo_is_an_error_and_others_still_reconcile(self, world):
+        repo, base, x, root = world
+        add_pin(repo, base)
+        missing = write_stamp(root / "Mods" / "Gone" / ".build-stamp.json", stamp_text(commit="b" * 40))
+        unknown = write_stamp(root / "Mods" / "Lost" / ".build-stamp.json", stamp_text(repo="Elsewhere", commit="c" * 40))
+        write_stamp(root / "Mods" / "M" / ".build-stamp.json", stamp_text(commit=x))
+        result = reconcile(root)
+        assert result.exit_code == 1
+        assert f"Error: {missing}: commit {'b' * 40} is not in repo Mods" in result.stderr
+        assert f"Error: {unknown}: " in result.stderr and "Elsewhere" in result.stderr
+        assert result.stdout == created("Mods", x) + deleted("Mods", base)
+        assert pins(repo) == {x}
+
+    def test_two_checkouts_sharing_a_git_dir_are_one_repo(self, world, repos):
+        repo, base, x, root = world
+        git(repo, "worktree", "add", "-q", "--detach", str(repos / "Mods-wt"), "master")
+        add_pin(repo, base)
+        write_stamp(root / "Mods" / "M" / ".build-stamp.json", stamp_text(repo="Mods-wt", commit=x))
+        write_stamp(root / "Mods" / "N" / ".build-stamp.json", stamp_text(commit=x))
+        result = reconcile(root)
+        assert result.exit_code == 0, result.output
+        assert result.stdout == created("Mods-wt", x) + deleted("Mods", base)
+        assert pins(repo) == {x} and pins(repos / "Mods-wt") == {x}
+
+    def test_a_pin_a_stamp_names_by_the_time_of_the_second_walk_is_recreated(self, world, monkeypatch):
+        repo, base, x, root = world
+        add_pin(repo, base)
+        write_stamp(root / "Mods" / "M" / ".build-stamp.json", stamp_text(commit=x))
+        real = stamp._scan
+        calls = []
+
+        def scan(paths, resolver):
+            calls.append(1)
+            if len(calls) == 2:
+                write_stamp(root / "Mods" / "New" / ".build-stamp.json", stamp_text(commit=base))
+            return real(paths, resolver)
+
+        monkeypatch.setattr(stamp, "_scan", scan)
+        result = reconcile(root)
+        assert result.exit_code == 0, result.output
+        assert result.stdout == created("Mods", x) + deleted("Mods", base) + created("Mods", base)
+        assert pins(repo) == {base, x}
+
+    def test_a_pin_made_after_the_listing_is_left(self, world, monkeypatch):
+        repo, base, x, root = world
+        write_stamp(root / "Mods" / "M" / ".build-stamp.json", stamp_text(commit=x))
+        real = stamp._scan
+
+        def scan(paths, resolver):
+            add_pin(repo, base)
+            return real(paths, resolver)
+
+        monkeypatch.setattr(stamp, "_scan", scan)
+        result = reconcile(root)
+        assert result.exit_code == 0, result.output
+        assert pins(repo) == {base, x}
+
+    def git_calls(self, monkeypatch) -> list:
+        calls = []
+        real = stamp.subprocess.run
+
+        def run(args, *a, **kw):
+            calls.append(args[3])
+            return real(args, *a, **kw)
+
+        monkeypatch.setattr(stamp.subprocess, "run", run)
+        return calls
+
+    def test_stamps_naming_pinned_full_shas_start_git_only_for_the_listing(self, world, monkeypatch):
+        repo, base, x, root = world
+        add_pin(repo, base)
+        add_pin(repo, x)
+        for i, sha in enumerate([x, base, x, x, base]):
+            write_stamp(root / "Mods" / f"M{i}" / ".build-stamp.json", stamp_text(commit=sha))
+        calls = self.git_calls(monkeypatch)
+        result = reconcile(root)
+        assert result.exit_code == 0, result.output
+        assert result.output == ""
+        assert calls == ["rev-parse", "for-each-ref"]
+
+    def test_stamps_naming_one_unpinned_commit_check_and_pin_it_once(self, world, monkeypatch):
+        repo, base, x, root = world
+        for name in ("M", "N", "O"):
+            write_stamp(root / "Mods" / name / ".build-stamp.json", stamp_text(commit=x))
+            write_stamp(root / "Mods" / name / ".build-stamp.replaced.json", stamp_text(commit=x[:12]))
+        calls = self.git_calls(monkeypatch)
+        result = reconcile(root)
+        made = list(calls)
+        assert result.exit_code == 0, result.output
+        assert result.stdout == created("Mods", x)
+        assert pins(repo) == {x}
+        assert sorted(made) == sorted(["rev-parse", "for-each-ref", "rev-parse", "rev-parse", "rev-parse", "rev-parse",
+                                       "show-ref", "update-ref"])
+
+    def test_a_checkout_whose_pins_cannot_be_listed_stops_the_run_before_any_change(self, world, repos, monkeypatch):
+        repo, base, x, root = world
+        other = make_repo(repos, "Other")
+        add_pin(repo, base)
+        write_stamp(root / "Mods" / "M" / ".build-stamp.json", stamp_text(commit=x))
+        real = stamp.subprocess.run
+
+        def run(args, *a, **kw):
+            if "for-each-ref" in args and str(other) in args:
+                return subprocess.CompletedProcess(args, 128, b"", b"fatal: bad ref store")
+            return real(args, *a, **kw)
+
+        monkeypatch.setattr(stamp.subprocess, "run", run)
+        result = reconcile(root)
+        monkeypatch.undo()
+        assert result.exit_code == 1
+        assert result.exception is None or isinstance(result.exception, SystemExit)
+        assert "Traceback" not in result.output
+        assert "Error: " in result.stderr and "bad ref store" in result.stderr
+        assert result.stdout == ""
+        assert pins(repo) == {base}
+
+    def test_pinned_commits_survive_pruning_and_resolve_to_themselves(self, world, tmp_path):
+        repo, base, x, root = world
+        path = write_stamp(root / "Mods" / "M" / ".build-stamp.json", stamp_text(commit=x, **ids(repo, x)))
+        assert reconcile(root).exit_code == 0
+        git(repo, "reflog", "expire", "--expire=now", "--all")
+        git(repo, "gc", "-q", "--prune=now")
+        result = resolve(path)
+        assert result.exit_code == 0, result.output
+        assert result.stdout == x + "\n"
 
 
 class TestInstallLock:
@@ -517,4 +815,4 @@ def test_the_module_imports_without_fcntl(monkeypatch):
 @pytest.mark.parametrize("script", ["broforce-tools", "broforce-tools-completion.ps1"])
 def test_stamp_and_its_subcommands_are_in_the_completions(script):
     text = (Path(__file__).parent.parent / "completions" / script).read_text(encoding="utf-8")
-    assert "stamp" in text and "resolve" in text and "remap" in text
+    assert "stamp" in text and "resolve" in text and "remap" in text and "reconcile" in text

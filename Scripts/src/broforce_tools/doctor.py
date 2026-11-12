@@ -189,7 +189,11 @@ def _vswhere_msbuild() -> Optional[str]:
     # Without -products, vswhere finds only full Visual Studio, never the Build Tools
     found = _run([vswhere, '-latest', '-products', '*', '-requires', 'Microsoft.Component.MSBuild',
                   '-find', r'MSBuild\**\Bin\MSBuild.exe'])
-    return next((line.strip() for line in (found or '').splitlines() if line.strip()), None)
+    msbuild = next((line.strip() for line in (found or '').splitlines() if line.strip()), None)
+    if not msbuild:
+        return None
+    amd64 = os.path.join(os.path.dirname(msbuild), 'amd64', 'MSBuild.exe')
+    return amd64 if os.path.isfile(amd64) else msbuild
 
 
 def _is_wsl() -> bool:
@@ -228,19 +232,19 @@ def _toolchain_check(repo_path: str) -> Check:
             return Check('toolchain', PASS, f"msbuild {msbuild}")
         vs_msbuild = _vswhere_msbuild()
         if vs_msbuild:
-            return Check('toolchain', PASS, f"Visual Studio's MSBuild {vs_msbuild}; it is not on PATH, so run make "
-                                            f"from a Developer PowerShell for VS, or add its folder to PATH")
+            return Check('toolchain', PASS, f"Visual Studio's MSBuild {vs_msbuild}; it is not on PATH, so from Git "
+                                            f"Bash run make with its folder on PATH, or build with msbuild -restore "
+                                            f"from a Developer PowerShell for VS")
         dotnet = shutil.which('dotnet')
         # dotnet --version names the SDK dotnet builds with, and fails when there is none
         version = _run([dotnet, '--version']) if dotnet else None
         sdk = version.strip() if version else ''
         if sdk:
-            return Check('toolchain', PASS, f"the .NET SDK {sdk} ({dotnet}); build with dotnet build, or make with "
-                                            f"MSBUILD=\"dotnet msbuild -restore\"")
+            return Check('toolchain', PASS, f"the .NET SDK {sdk} ({dotnet}); build with dotnet build, or from Git "
+                                            f"Bash with make MSBUILD=\"dotnet msbuild -restore\"")
         return Check('toolchain', FAIL, "no msbuild on PATH, no Visual Studio MSBuild through vswhere, and no "
                                         "dotnet with an SDK",
-                     "install Visual Studio 2022 or its Build Tools with MSBuild, or the .NET SDK and build with "
-                     "MSBUILD=\"dotnet msbuild -restore\"")
+                     "install Visual Studio 2022 or its Build Tools with MSBuild, or the .NET SDK")
 
     named = os.environ.get('MSBUILD', '')
     wsl_default = None if named or not _is_wsl() else \

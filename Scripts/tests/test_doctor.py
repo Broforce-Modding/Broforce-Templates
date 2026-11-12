@@ -491,22 +491,55 @@ class TestToolchain:
         assert code == 0, document
         assert checks["toolchain"]["message"] == f"msbuild {world.bin / 'msbuild'}"
 
-    def test_a_stand_in_vswhere_finding_msbuild_on_windows(self, world, monkeypatch, capfd):
+    def vswhere_finds(self, world, monkeypatch, found):
         (world.bin / "msbuild").unlink()
         program_files = fake_windows(monkeypatch)
-        found = r"C:\BuildTools\MSBuild\Current\Bin\MSBuild.exe"
         stand_in(program_files / "Microsoft Visual Studio" / "Installer" / "vswhere.exe",
                  f"echo 'noise on stderr' >&2\n"
                  f"[ \"$*\" = '-latest -products * -requires Microsoft.Component.MSBuild -find {MSBUILD_VSWHERE_FIND}' ] "
                  f"&& echo '{found}'")
 
+    @staticmethod
+    def vs_message(reported):
+        return (f"Visual Studio's MSBuild {reported}; it is not on PATH, so from Git Bash run make with its folder "
+                f"on PATH, or build with msbuild -restore from a Developer PowerShell for VS")
+
+    def test_a_stand_in_vswhere_finding_msbuild_on_windows(self, world, monkeypatch, capfd):
+        found = r"C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\MSBuild\Current\Bin\MSBuild.exe"
+        self.vswhere_finds(world, monkeypatch, found)
+
         code, out, err = run_doctor(monkeypatch, capfd, "--json")
 
         assert code == 0, err
         checks = {c["name"]: c for c in json.loads(out)["checks"]}
-        assert checks["toolchain"]["status"] == "pass"
-        assert checks["toolchain"]["message"].startswith(f"Visual Studio's MSBuild {found};")
+        assert checks["toolchain"] == {
+            "name": "toolchain", "status": "pass", "fix": None,
+            "message": self.vs_message(found)}
+        assert f"toolchain: {checks['toolchain']['message']}\n" in err
         assert "noise" not in out + err
+
+    def test_vswhere_reports_the_64_bit_msbuild_beside_the_one_it_finds(self, world, monkeypatch, capfd):
+        bin_dir = world.tmp / "Program Files (x86)" / "BuildTools" / "MSBuild" / "Current" / "Bin"
+        stand_in(bin_dir / "MSBuild.exe", "exit 0")
+        amd64 = stand_in(bin_dir / "amd64" / "MSBuild.exe", "exit 0")
+        self.vswhere_finds(world, monkeypatch, bin_dir / "MSBuild.exe")
+
+        code, out, err = run_doctor(monkeypatch, capfd)
+
+        assert code == 0, out + err
+        assert f"toolchain: {self.vs_message(amd64)}\n" in out
+        assert ARROW not in out
+
+    def test_vswhere_reports_the_msbuild_it_finds_without_a_64_bit_one(self, world, monkeypatch, capfd):
+        bin_dir = world.tmp / "Program Files (x86)" / "BuildTools" / "MSBuild" / "Current" / "Bin"
+        found = stand_in(bin_dir / "MSBuild.exe", "exit 0")
+        (bin_dir / "amd64").mkdir()
+        self.vswhere_finds(world, monkeypatch, found)
+
+        code, document, checks = checks_of(monkeypatch, capfd)
+
+        assert code == 0, document
+        assert checks["toolchain"]["message"] == self.vs_message(found)
 
     def test_a_stand_in_dotnet_with_an_sdk_on_windows(self, world, monkeypatch, capfd):
         (world.bin / "msbuild").unlink()
@@ -519,10 +552,10 @@ class TestToolchain:
 
         assert code == 0, err
         checks = {c["name"]: c for c in json.loads(out)["checks"]}
-        assert checks["toolchain"]["status"] == "pass"
-        assert checks["toolchain"]["message"].startswith("the .NET SDK 10.0.403 ")
-        assert "9.0.320" not in checks["toolchain"]["message"]
-        assert 'MSBUILD="dotnet msbuild -restore"' in checks["toolchain"]["message"]
+        assert checks["toolchain"] == {
+            "name": "toolchain", "status": "pass", "fix": None,
+            "message": f"the .NET SDK 10.0.403 ({world.bin / 'dotnet'}); build with dotnet build, or from Git Bash "
+                       f"with make MSBUILD=\"dotnet msbuild -restore\""}
 
     def test_dotnet_without_an_sdk_and_no_msbuild_fails_on_windows(self, world, monkeypatch, capfd):
         (world.bin / "msbuild").unlink()
@@ -533,7 +566,20 @@ class TestToolchain:
 
         assert code == 1
         assert failing(document) == ["toolchain"]
-        assert 'MSBUILD="dotnet msbuild -restore"' in checks["toolchain"]["fix"]
+        assert checks["toolchain"] == {
+            "name": "toolchain", "status": "fail",
+            "message": "no msbuild on PATH, no Visual Studio MSBuild through vswhere, and no dotnet with an SDK",
+            "fix": "install Visual Studio 2022 or its Build Tools with MSBuild, or the .NET SDK"}
+
+    def test_msbuild_on_path_wins_over_vswhere_on_windows(self, world, monkeypatch, capfd):
+        program_files = fake_windows(monkeypatch)
+        stand_in(program_files / "Microsoft Visual Studio" / "Installer" / "vswhere.exe", "echo C:\\\\other.exe")
+
+        code, document, checks = checks_of(monkeypatch, capfd)
+
+        assert code == 0, document
+        assert checks["toolchain"] == {"name": "toolchain", "status": "pass",
+                                       "message": f"msbuild {world.bin / 'msbuild'}", "fix": None}
 
 
 class TestWslToolchain:

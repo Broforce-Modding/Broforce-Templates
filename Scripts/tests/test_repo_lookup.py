@@ -112,27 +112,32 @@ class TestCreateNextSteps:
         assert f'bt init-repo "{bt_env}" --game-path' in result.output.split("Next steps:")[1]
         assert 'bt init-thunderstore "Step Mod"' in result.output
 
-    def test_windows_names_visual_studio_and_msbuild(self, bt_env, monkeypatch):
+    def test_windows_names_visual_studio_msbuild_and_make_from_git_bash(self, bt_env, monkeypatch):
         monkeypatch.setattr("broforce_tools.cli.is_windows", lambda: True)
-        result = self._create("-t", "mod", "-n", "WinMod")
-        assert ('open WinMod/WinMod.sln in Visual Studio, or run msbuild -restore "WinMod/WinMod/WinMod.csproj"'
-                in result.output)
+        result = self._create("-t", "mod", "-n", "Win Mod")
+        steps = result.output.split("Next steps:")[1]
+        assert (f'Build it in {bt_env}: open Win Mod/Win Mod.sln in Visual Studio, build with msbuild -restore '
+                f'"Win Mod/Win Mod/Win Mod.csproj" from a Developer PowerShell for VS, or from Git Bash run make '
+                f'win-mod with msbuild on PATH\n') in steps
 
     def test_windows_names_the_sdk_only_route(self, bt_env, monkeypatch):
         monkeypatch.setattr("broforce_tools.cli.is_windows", lambda: True)
         result = self._create("-t", "mod", "-n", "WinMod")
         steps = result.output.split("Next steps:")[1]
-        assert ('With only the .NET SDK, build it with dotnet build "WinMod/WinMod/WinMod.csproj", '
-                f'or make winmod MSBUILD="dotnet msbuild -restore" in {bt_env}') in steps
+        assert (f'With only the .NET SDK, build it in {bt_env} with dotnet build "WinMod/WinMod/WinMod.csproj", '
+                f'or from Git Bash with make winmod MSBUILD="dotnet msbuild -restore"\n') in steps
 
-    def test_windows_without_a_makefile_names_dotnet_build_alone(self, bt_env, monkeypatch):
+    def test_windows_without_a_makefile_names_no_make_route(self, bt_env, monkeypatch):
         monkeypatch.setattr("broforce_tools.cli.is_windows", lambda: True)
         (bt_env / "Scripts").mkdir()
         (bt_env / "Scripts" / "BroforceModBuild.targets").write_text("<Project/>")
         result = self._create("-t", "mod", "-n", "BareMod")
         steps = result.output.split("Next steps:")[1]
-        assert f'build it with dotnet build "BareMod/BareMod/BareMod.csproj" in {bt_env}' in steps
-        assert "MSBUILD=" not in steps
+        assert (f'Build it in {bt_env}: open BareMod/BareMod.sln in Visual Studio, or build with msbuild -restore '
+                f'"BareMod/BareMod/BareMod.csproj" from a Developer PowerShell for VS\n') in steps
+        assert (f'With only the .NET SDK, build it in {bt_env} with dotnet build '
+                f'"BareMod/BareMod/BareMod.csproj"\n') in steps
+        assert "make " not in steps and "MSBUILD=" not in steps
 
     def test_linux_does_not_name_the_sdk_only_route(self, bt_env, monkeypatch):
         monkeypatch.setattr("broforce_tools.cli.is_windows", lambda: False)

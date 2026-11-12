@@ -136,7 +136,7 @@ _broforce_tools_completions()
             ;;
         stamp)
             if [ $COMP_CWORD -eq 2 ]; then
-                COMPREPLY=($(compgen -W "resolve remap --help -h" -- "$cur"))
+                COMPREPLY=($(compgen -W "resolve remap reconcile --help -h" -- "$cur"))
             elif [[ "$cur" == -* ]]; then
                 COMPREPLY=($(compgen -W "--help -h" -- "$cur"))
             else

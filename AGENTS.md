@@ -33,8 +33,8 @@ Setup, Unity Mod Manager, logs and debugging, multiplayer testing and Thundersto
 
 ## Logs
 
-- **UMM log** (UMM's and every mod logger's output): `UMM/Core/Log.txt` in the r2modman profile the game ran with, under `%AppData%\r2modmanPlus-local\Broforce\profiles\<profile>\` on Windows and `~/.config/r2modmanPlus-local/Broforce/profiles/<profile>/` on Linux.
-- `bt log` prints the UMM log, `<BroforcePath>/Core/Log.txt` from the props, or with `--profile <name>` (or no `BroforcePath`, then `Default`) that profile's. `--mod <Id>` keeps that mod's lines and the unprefixed lines after them, `--tail N` the last N, `-f` follows across game starts.
+- **UMM log** (UMM's and every mod logger's output): `UMM/Core/Log.txt` in the r2modman profile the game ran with, under `%AppData%\r2modmanPlus-local\Broforce\profiles\<profile>\` on Windows, and on Linux `~/.config/r2modmanPlus-local/Broforce/profiles/<profile>/` for native r2modman or `~/.var/app/io.github.ebkr.r2modman/config/r2modmanPlus-local/Broforce/profiles/<profile>/` for Flatpak r2modman.
+- `bt log` prints the UMM log, `<BroforcePath>/Core/Log.txt` from the props, or with `--profile <name>` (or no `BroforcePath`, then `Default`) that profile's, under the native folder (`$XDG_CONFIG_HOME`, default `~/.config`) when its `r2modmanPlus-local` exists, else the Flatpak one when Flatpak r2modman is installed. `--mod <Id>` keeps that mod's lines and the unprefixed lines after them, `--tail N` the last N, `-f` follows across game starts.
 - **Unity player log** (the engine's log from process start, rotated each launch): read it when the UMM log is missing, for engine errors and for native crashes. Windows `%USERPROFILE%\AppData\LocalLow\Free Lives\Broforce\output_log.txt`; native Linux `~/.config/unity3d/Free Lives/Broforce/Player.log`; Proton `<Steam library>/steamapps/compatdata/274190/pfx/drive_c/users/steamuser/AppData/LocalLow/Free Lives/Broforce/output_log.txt`.
 
 ## Code style
@@ -52,7 +52,7 @@ Setup, Unity Mod Manager, logs and debugging, multiplayer testing and Thundersto
 ## Docs
 
 - Repo docs (`AGENTS.md` files, READMEs, tool descriptions, changelogs) state the current contract only: no other project's defects, transitional caveats or fixes in progress.
-- A change to a `bt` command, a flag or the build files' behaviour updates the BroforceMods wiki's [`bt` page](https://github.com/alexneargarder/BroforceMods/wiki/Using-the-broforce-tools-Script) or [The-Build-System](https://github.com/alexneargarder/BroforceMods/wiki/The-Build-System) in the same change.
+- A change to a `bt` command, a flag or the build files' behaviour updates the BroforceMods wiki's [`bt` page](https://github.com/alexneargarder/BroforceMods/wiki/Using-the-broforce-tools-Script) or [The-Build-System](https://github.com/alexneargarder/BroforceMods/wiki/The-Build-System) in the same change, except `bt stamp` and the `.build-stamp*.json` files, documented only in `bt stamp --help` and the `AGENTS.md` files under `Scripts/`.
 
 ## Index
 

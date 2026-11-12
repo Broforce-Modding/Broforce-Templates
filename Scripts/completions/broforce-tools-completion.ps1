@@ -178,7 +178,7 @@ function _bt_complete {
         }
         'stamp' {
             if ($tokenCount -le 3) {
-                _bt_complete_list @('resolve', 'remap', '--help', '-h') $wordToComplete 'ParameterName'
+                _bt_complete_list @('resolve', 'remap', 'reconcile', '--help', '-h') $wordToComplete 'ParameterName'
             } elseif ($wordToComplete -like '-*') {
                 _bt_complete_list @('--help', '-h') $wordToComplete 'ParameterName'
             } else {

@@ -10,7 +10,7 @@ import pytest
 import yaml
 from typer.testing import CliRunner
 
-from broforce_tools import thunderstore
+from broforce_tools import r2modman, thunderstore
 from broforce_tools.cli import app
 
 runner = CliRunner()
@@ -415,6 +415,71 @@ class TestProfile:
         assert result.output.splitlines()[0] == str(profile)
         assert (profile / "winhttp.dll").exists()
         assert not (env.home / ".config").exists()
+
+    def test_only_a_flatpak_r2modman_puts_the_default_profile_in_its_data_folder(self, env):
+        (env.home / ".var" / "app" / r2modman.FLATPAK_APP_ID).mkdir(parents=True)
+        result = bt_install("UMM-UMM")
+        assert result.exit_code == 0, result.output
+        profile = flatpak_root(env.home) / "profiles" / "Default"
+        assert result.output.splitlines()[0] == str(profile)
+        assert (profile / "winhttp.dll").exists()
+        assert (flatpak_root(env.home) / "cache" / "UMM-UMM" / "1.0.0").is_dir()
+        assert not (env.home / ".config").exists()
+
+
+def flatpak_root(home: Path) -> Path:
+    return home / ".var" / "app" / r2modman.FLATPAK_APP_ID / "config" / "r2modmanPlus-local" / "Broforce"
+
+
+class TestStandardRoot:
+    @pytest.fixture
+    def home(self, tmp_path, monkeypatch):
+        home = tmp_path / "home"
+        home.mkdir()
+        monkeypatch.setenv("HOME", str(home))
+        monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+        monkeypatch.setattr(r2modman, "is_windows", lambda: False)
+        return home
+
+    @staticmethod
+    def native(config: Path) -> Path:
+        (config / "r2modmanPlus-local").mkdir(parents=True)
+        return config / "r2modmanPlus-local" / "Broforce"
+
+    @staticmethod
+    def flatpak(home: Path) -> Path:
+        (home / ".var" / "app" / r2modman.FLATPAK_APP_ID).mkdir(parents=True)
+        return flatpak_root(home)
+
+    def test_the_native_folder_when_it_exists(self, home):
+        native = self.native(home / ".config")
+        assert r2modman.standard_root() == native
+
+    def test_the_flatpak_folder_when_only_the_flatpak_app_folder_exists(self, home):
+        flatpak = self.flatpak(home)
+        assert r2modman.standard_root() == flatpak
+
+    def test_the_native_folder_when_both_exist(self, home):
+        native = self.native(home / ".config")
+        self.flatpak(home)
+        assert r2modman.standard_root() == native
+
+    def test_the_native_folder_when_neither_exists(self, home):
+        assert r2modman.standard_root() == home / ".config" / "r2modmanPlus-local" / "Broforce"
+        assert not (home / ".config").exists()
+
+    def test_xdg_config_home_holding_the_native_folder(self, home, tmp_path, monkeypatch):
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+        native = self.native(tmp_path / "xdg")
+        self.flatpak(home)
+        assert r2modman.standard_root() == native
+
+    def test_xdg_config_home_without_the_native_folder_and_a_flatpak_app_folder_under_home(
+            self, home, tmp_path, monkeypatch):
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+        self.native(home / ".config")
+        flatpak = self.flatpak(home)
+        assert r2modman.standard_root() == flatpak
 
 
 class TestReinstall:

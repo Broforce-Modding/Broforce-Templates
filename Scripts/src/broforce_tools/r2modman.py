@@ -20,6 +20,8 @@ from .thunderstore import download_package, fetch_community_listing, latest_vers
 
 GAME_FOLDER = 'Broforce'
 DEFAULT_PROFILE = 'Default'
+DATA_FOLDER = 'r2modmanPlus-local'
+FLATPAK_APP_ID = 'io.github.ebkr.r2modman'
 
 # Packages r2modman installs with its UMM loader installer rather than the install rules
 MOD_LOADER_PACKAGES = frozenset({'umm-umm'})
@@ -40,14 +42,16 @@ class InstallError(Exception):
 
 
 def standard_root() -> Path:
-    """The folder r2modman keeps Broforce's cache and profiles in."""
+    """The folder r2modman keeps Broforce's cache and profiles in: native r2modman's, else Flatpak r2modman's."""
     if is_windows():
         appdata = os.environ.get('APPDATA')
-        base = Path(appdata) if appdata else Path.home() / 'AppData' / 'Roaming'
-    else:
-        xdg = os.environ.get('XDG_CONFIG_HOME')
-        base = Path(xdg) if xdg else Path.home() / '.config'
-    return base / 'r2modmanPlus-local' / GAME_FOLDER
+        return (Path(appdata) if appdata else Path.home() / 'AppData' / 'Roaming') / DATA_FOLDER / GAME_FOLDER
+    xdg = os.environ.get('XDG_CONFIG_HOME')
+    native = (Path(xdg) if xdg else Path.home() / '.config') / DATA_FOLDER
+    flatpak = Path.home() / '.var' / 'app' / FLATPAK_APP_ID
+    if not native.is_dir() and flatpak.is_dir():
+        return flatpak / 'config' / DATA_FOLDER / GAME_FOLDER
+    return native / GAME_FOLDER
 
 
 def _same_path(a: Path, b: Path) -> bool:

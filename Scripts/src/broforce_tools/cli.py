@@ -504,9 +504,13 @@ def _print_next_steps(output_repo_path: str, name: str, template_type: str, type
         csproj = '/'.join([name, name, f"{name}.csproj"])
         has_makefile = os.path.isfile(os.path.join(output_repo_path, 'Makefile'))
         if is_windows():
-            steps.append(f'Build it: open {name}/{name}.sln in Visual Studio, or run msbuild -restore "{csproj}" in {output_repo_path}')
-            make = f', or make {_make_target_name(name)} MSBUILD="dotnet msbuild -restore"' if has_makefile else ''
-            steps.append(f'With only the .NET SDK, build it with dotnet build "{csproj}"{make} in {output_repo_path}')
+            target = _make_target_name(name)
+            msbuild = f'build with msbuild -restore "{csproj}" from a Developer PowerShell for VS'
+            routes = (f'{msbuild}, or from Git Bash run make {target} with msbuild on PATH' if has_makefile
+                      else f'or {msbuild}')
+            steps.append(f'Build it in {output_repo_path}: open {name}/{name}.sln in Visual Studio, {routes}')
+            make = f', or from Git Bash with make {target} MSBUILD="dotnet msbuild -restore"' if has_makefile else ''
+            steps.append(f'With only the .NET SDK, build it in {output_repo_path} with dotnet build "{csproj}"{make}')
         elif has_makefile:
             steps.append(f"Build it: make {_make_target_name(name)} in {output_repo_path}")
         else:
@@ -1969,7 +1973,7 @@ def changelog_show(
         print(f"  {Colors.CYAN}(no entries){Colors.ENDC}")
 
 
-stamp_app = typer.Typer(help="Resolve the commits installed build stamps name")
+stamp_app = typer.Typer(help="Resolve and pin the commits installed build stamps name")
 app.add_typer(stamp_app, name="stamp")
 
 
@@ -2007,7 +2011,7 @@ def stamp_resolve(
 def stamp_remap(
     paths: list[str] = typer.Argument(..., metavar="PATH...", help="Stamp files, or folders searched for them"),
 ):
-    """Rewrite each stamp's commit to the one 'bt stamp resolve' gives, adding a missing patchId and sourceHash."""
+    """Rewrite each stamp's commit to the one 'bt stamp resolve' gives, pinning it, and add a missing patchId and sourceHash."""
     init_colors()
     resolver = _stamp_resolver()
     failed = False
@@ -2028,6 +2032,34 @@ def stamp_remap(
         if remap.added:
             changes.append(f"{' and '.join(remap.added)} added")
         print(f"{path}: {', '.join(changes)}")
+        if remap.pin_error:
+            _stamp_error(path, remap.pin_error)
+            failed = True
+    if failed:
+        raise typer.Exit(1)
+
+
+@stamp_app.command("reconcile")
+@exit_on_os_error()
+def stamp_reconcile(
+    paths: list[str] = typer.Argument(..., metavar="PATH...", help="Stamp files, or folders searched for them: every install root"),
+):
+    """Pin each commit the stamps name under refs/build-stamps/, then delete the pins no stamp names in every repo under the repos parent.
+
+    Nothing is deleted when a path is missing or a stamp can't be read.
+    """
+    init_colors()
+    failed = False
+    try:
+        for event in stamp.reconcile([Path(p) for p in paths], _stamp_resolver()):
+            if isinstance(event, stamp.StampFailure):
+                _stamp_error(event.path, event.reason)
+                failed = True
+            else:
+                print(f"{event.repo}: {'created' if event.created else 'deleted'} {stamp.PIN_PREFIX}{event.commit}")
+    except stamp.StampError as e:
+        print(f"{Colors.FAIL}Error: {e}{Colors.ENDC}", file=sys.stderr)
+        failed = True
     if failed:
         raise typer.Exit(1)
 
