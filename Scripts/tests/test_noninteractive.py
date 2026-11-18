@@ -77,14 +77,14 @@ class TestPromptsNameTheirFlag:
         assert "bt config set" in result.stdout
 
     def test_package_dependency_prompt_names_its_flags(self, bt_env):
-        make_mod(bt_env, "Neighbour", manifest=False)
+        make_mod(bt_env, "Neighbor", manifest=False)
         make_mod(bt_env, "OldDeps", deps=["UMM-UMM-0.1.0"])
         result = run_bt(["package", "OldDeps"], bt_env)
         assert result.returncode == 1
         assert "--update-deps or --no-update-deps" in result.stdout
 
     def test_flags_answer_the_package_prompts_without_a_terminal(self, bt_env):
-        make_mod(bt_env, "Neighbour", manifest=False)
+        make_mod(bt_env, "Neighbor", manifest=False)
         releases = make_mod(bt_env, "OldDeps", deps=["UMM-UMM-0.1.0"])
         result = run_bt(["package", "OldDeps", "--no-update-deps", "--add-missing-deps"], bt_env)
         assert result.returncode == 0, result.stdout

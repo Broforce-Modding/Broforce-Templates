@@ -240,7 +240,7 @@ class TestLog:
     [("select", "search"), ("text", None)],
     [("select", "log"), ("confirm", None)],
 ])
-def test_a_cancelled_prompt_runs_nothing(menu, record, answers):
+def test_a_canceled_prompt_runs_nothing(menu, record, answers):
     calls = [record(attr) for attr in ("init_repo", "update_build_files", "search", "log_cmd")]
     result = menu(*answers)
     assert result.exit_code == 0, result.output

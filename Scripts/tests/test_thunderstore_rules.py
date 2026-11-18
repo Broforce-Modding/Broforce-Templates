@@ -28,7 +28,7 @@ class TestInitNames:
 @pytest.fixture
 def ready(bt_env):
     """A packageable mod beside a bare one, and a helper that runs bt package on it and checks nothing was written."""
-    make_mod(bt_env, "Neighbour", manifest=False)
+    make_mod(bt_env, "Neighbor", manifest=False)
     releases = make_mod(bt_env, "Ready")
 
     def package_refused(expected: str):
@@ -80,7 +80,7 @@ class TestPackageRules:
 
 
 def _bro(repo, name, declared, deps):
-    make_mod(repo, "Neighbour", manifest=False)
+    make_mod(repo, "Neighbor", manifest=False)
     content = repo / name / "_ModContent"
     content.mkdir(parents=True)
     (content / f"{name}.mod.json").write_text(json.dumps({"Name": name, "Version": "1.0.0",
@@ -107,7 +107,7 @@ class TestBroMakerVersionRule:
 
 class TestWardrobeRule:
     def _wardrobe(self, repo, wearer):
-        make_mod(repo, "Neighbour", manifest=False)
+        make_mod(repo, "Neighbor", manifest=False)
         (repo / "Outfit").mkdir()
         (repo / "Outfit" / "Outfit.fa.json").write_text(json.dumps({"Name": "Outfit", "Wearer": wearer}))
         return make_release(repo / "Releases" / "Outfit", "Outfit",

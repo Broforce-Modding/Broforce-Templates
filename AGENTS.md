@@ -52,9 +52,9 @@ Setup, Unity Mod Manager, logs and debugging, multiplayer testing and Thundersto
 ## Docs
 
 - Repo docs (`AGENTS.md` files, READMEs, tool descriptions, changelogs) state the current contract only: no other project's defects, transitional caveats or fixes in progress.
-- A change to a `bt` command, a flag or the build files' behaviour updates the BroforceMods wiki's [`bt` page](https://github.com/alexneargarder/BroforceMods/wiki/Using-the-broforce-tools-Script) or [The-Build-System](https://github.com/alexneargarder/BroforceMods/wiki/The-Build-System) in the same change, except `bt stamp` and the `.build-stamp*.json` files, documented only in `bt stamp --help` and the `AGENTS.md` files under `Scripts/`.
+- A change to a `bt` command, a flag or the build files' behavior updates the BroforceMods wiki's [`bt` page](https://github.com/alexneargarder/BroforceMods/wiki/Using-the-broforce-tools-Script) or [The-Build-System](https://github.com/alexneargarder/BroforceMods/wiki/The-Build-System) in the same change, except `bt stamp` and the `.build-stamp*.json` files, documented only in `bt stamp --help` and the `AGENTS.md` files under `Scripts/`.
 
 ## Index
 
 - `Scripts/`: the synced build files (MSBuild targets, `Makefile.common`, props, formatting), `src/broforce_tools/sync.py`, and `bt`'s packaging, tests and fixtures.
-- `Scripts/src/broforce_tools/`: the `bt` CLI's conventions and behaviour.
+- `Scripts/src/broforce_tools/`: the `bt` CLI's conventions and behavior.

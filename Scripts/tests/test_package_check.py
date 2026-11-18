@@ -54,7 +54,7 @@ def make_wardrobe(repo: Path, sprite: bytes, sprite_name: str = "placeholder.png
 class TestPlaceholderWarnings:
     @pytest.fixture
     def ready(self, bt_env):
-        make_mod(bt_env, "Neighbour", manifest=False)
+        make_mod(bt_env, "Neighbor", manifest=False)
         return finished(make_mod(bt_env, "Ready"))
 
     def package(self, releases: Path) -> str:
@@ -82,7 +82,7 @@ class TestPlaceholderWarnings:
         assert "Warning: manifest.json has an empty website_url" in self.package(ready)
 
     def test_wardrobe_placeholder_sprite_warns_under_any_name(self, bt_env):
-        make_mod(bt_env, "Neighbour", manifest=False)
+        make_mod(bt_env, "Neighbor", manifest=False)
         releases = make_wardrobe(bt_env, WARDROBE_PLACEHOLDER.read_bytes(), "OutfitSprite.png")
         result = runner.invoke(app, ["package", "Outfit", "-y"])
         assert result.exit_code == 0, result.output
@@ -90,7 +90,7 @@ class TestPlaceholderWarnings:
         assert list(releases.glob("*.zip"))
 
     def test_wardrobe_with_its_own_sprite_does_not_warn(self, bt_env):
-        make_mod(bt_env, "Neighbour", manifest=False)
+        make_mod(bt_env, "Neighbor", manifest=False)
         make_wardrobe(bt_env, WARDROBE_PLACEHOLDER.read_bytes() + b"edited")
         result = runner.invoke(app, ["package", "Outfit", "-y"])
         assert result.exit_code == 0, result.output
@@ -101,7 +101,7 @@ class TestCheck:
     @pytest.fixture
     def flawed(self, bt_env):
         """A project with one failing check (a long description) and placeholder README text."""
-        make_mod(bt_env, "Neighbour", manifest=False)
+        make_mod(bt_env, "Neighbor", manifest=False)
         releases = make_mod(bt_env, "Flawed")
         (releases / "README.md").write_text(f"# Flawed\n\n{FEATURES_PLACEHOLDER}\n")
         edit_manifest(releases, description="x" * 251)
@@ -121,7 +121,7 @@ class TestCheck:
         assert "Flawed: 1 check(s) failed" in checked.output
 
     def test_passing_check_exits_zero_and_writes_nothing(self, bt_env):
-        make_mod(bt_env, "Neighbour", manifest=False)
+        make_mod(bt_env, "Neighbor", manifest=False)
         finished(make_mod(bt_env, "Ready"))
         before = snapshot(bt_env)
         result = runner.invoke(app, ["package", "Ready", "--check"])
@@ -130,7 +130,7 @@ class TestCheck:
         assert snapshot(bt_env) == before
 
     def test_existing_zip_never_reaches_the_overwrite_prompt(self, bt_env):
-        make_mod(bt_env, "Neighbour", manifest=False)
+        make_mod(bt_env, "Neighbor", manifest=False)
         releases = finished(make_mod(bt_env, "Ready"))
         assert runner.invoke(app, ["package", "Ready", "-y", "--keep-unreleased"]).exit_code == 0
         before = snapshot(bt_env)
@@ -153,7 +153,7 @@ class TestCheck:
         assert snapshot(bt_env) == before
 
     def test_allow_outdated_changelog_drops_that_failure(self, bt_env):
-        make_mod(bt_env, "Neighbour", manifest=False)
+        make_mod(bt_env, "Neighbor", manifest=False)
         releases = finished(make_mod(bt_env, "Ready"))
         edit_manifest(releases, version_number="2.0.0")
         assert runner.invoke(app, ["package", "Ready", "--check"]).exit_code == 1
@@ -169,7 +169,7 @@ class TestCheck:
         assert "Warning: Changelog.md is out of date!" in result.stderr
 
     def test_unparsable_csproj_is_a_warning(self, bt_env):
-        make_mod(bt_env, "Neighbour", manifest=False)
+        make_mod(bt_env, "Neighbor", manifest=False)
         finished(make_mod(bt_env, "Ready"))
         (bt_env / "Ready" / "Ready.csproj").write_text("<Project><not closed")
         result = run_bt(["package", "Ready", "--check", "--json"], bt_env, separate_stderr=True)
@@ -178,7 +178,7 @@ class TestCheck:
         assert [w for w in project["warnings"] if w.startswith("Could not parse .csproj: ")]
 
     def test_missing_author_is_a_failure(self, bt_env):
-        make_mod(bt_env, "Neighbour", manifest=False)
+        make_mod(bt_env, "Neighbor", manifest=False)
         releases = finished(make_mod(bt_env, "Ready"))
         edit_manifest(releases, author="")
         result = runner.invoke(app, ["package", "Ready", "--check"])
@@ -209,7 +209,7 @@ class TestCheck:
         assert snapshot(bt_env.parent) == before
 
     def test_outdated_dependency_prints_what_package_y_does_and_writes_nothing(self, bt_env):
-        make_mod(bt_env, "Neighbour", manifest=False)
+        make_mod(bt_env, "Neighbor", manifest=False)
         releases = finished(make_mod(bt_env, "OldDeps", deps=["UMM-UMM-0.1.0"]))
         before = snapshot(bt_env)
         checked = run_bt(["package", "OldDeps", "--check"], bt_env)
@@ -233,7 +233,7 @@ class TestCheck:
         def questionary_called(*args, **kwargs):
             raise AssertionError("check prompted")
 
-        make_mod(bt_env, "Neighbour", manifest=False)
+        make_mod(bt_env, "Neighbor", manifest=False)
         releases = make_mod(bt_env, "Ready", deps=["UMM-UMM-0.1.0"])
         edit_manifest(releases, version_number="2.0.0", author="")
         monkeypatch.setattr(sys, "stdin", FakeTerminal())
@@ -247,7 +247,7 @@ class TestCheck:
 
 class TestJson:
     def test_package_names_each_packaged_project(self, bt_env):
-        make_mod(bt_env, "Neighbour", manifest=False)
+        make_mod(bt_env, "Neighbor", manifest=False)
         releases = make_mod(bt_env, "Ready")
         result = run_bt(["package", "Ready", "-y", "--json"], bt_env, separate_stderr=True)
         assert result.returncode == 0, result.stderr
@@ -258,7 +258,7 @@ class TestJson:
         assert "Package created!" in result.stderr
 
     def test_passing_check_document(self, bt_env):
-        make_mod(bt_env, "Neighbour", manifest=False)
+        make_mod(bt_env, "Neighbor", manifest=False)
         make_mod(bt_env, "Ready")
         result = run_bt(["package", "Ready", "--check", "--json"], bt_env, separate_stderr=True)
         assert result.returncode == 0, result.stderr

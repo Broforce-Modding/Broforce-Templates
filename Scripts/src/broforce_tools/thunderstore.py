@@ -57,7 +57,7 @@ class PackageInputError(Exception):
     pass
 
 
-class PromptCancelled(typer.Exit):
+class PromptCanceled(typer.Exit):
     pass
 
 
@@ -725,7 +725,7 @@ def do_init_thunderstore(
     def ask(message: str, hint: str, **kwargs) -> str:
         answer = prompts.text(message, hint, **kwargs)
         if answer is None:
-            raise PromptCancelled()
+            raise PromptCanceled()
         return answer
 
     if namespace is not None:
@@ -979,7 +979,7 @@ def _install_folder(project: Project) -> str:
 def _ask_yes_no(question: str, hint: str, default: bool) -> bool:
     answer = prompts.confirm(question, hint, default=default)
     if answer is None:
-        raise PromptCancelled()
+        raise PromptCanceled()
     return answer
 
 
@@ -1439,7 +1439,7 @@ def _read_package(
             else:
                 if not _ask_yes_no(f"Continue packaging with version {version}?",
                                    "Pass --allow-outdated-changelog to package anyway.", False):
-                    print(f"\n{Colors.CYAN}Packaging cancelled.{Colors.ENDC}")
+                    print(f"\n{Colors.CYAN}Packaging canceled.{Colors.ENDC}")
                     print(f"Update {changelog_name} to version {version} before packaging.")
                     raise typer.Exit()
 
@@ -1462,7 +1462,7 @@ def _read_package(
                     validate=lambda text: validate_package_name(text)[0]
                 )
                 if namespace is None:
-                    raise PromptCancelled()
+                    raise PromptCanceled()
                 manifest_data['author'] = namespace
                 print(f"{Colors.GREEN}Author set to: {namespace}{Colors.ENDC}")
             else:
@@ -1547,7 +1547,7 @@ def _write_package(project: Project, plan: _PackagePlan, overwrite: bool, non_in
             raise typer.Exit(1)
         else:
             if not _ask_yes_no("Overwrite existing package?", "Pass --overwrite to replace it.", True):
-                print(f"\n{Colors.CYAN}Packaging cancelled.{Colors.ENDC}")
+                print(f"\n{Colors.CYAN}Packaging canceled.{Colors.ENDC}")
                 print(f"To create a new package, update the version in {changelog_name or 'manifest.json'}")
                 raise typer.Exit()
 

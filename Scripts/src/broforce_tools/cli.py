@@ -63,7 +63,7 @@ from .thunderstore import (
     CACHE_DURATION,
     FETCH_RETRY_INTERVAL,
     DependencyVersionsUnavailable,
-    PromptCancelled,
+    PromptCanceled,
     add_changelog_entry,
     check_missing_required,
     check_package,
@@ -212,8 +212,8 @@ def _run_batch(projects: list[Project], action, failures: Optional[list[str]] = 
         try:
             with exit_on_os_error():
                 action(project, **kwargs)
-        except PromptCancelled:
-            print(f"\n{Colors.WARNING}Cancelled; {len(projects) - index - 1} project(s) not attempted{Colors.ENDC}")
+        except PromptCanceled:
+            print(f"\n{Colors.WARNING}Canceled; {len(projects) - index - 1} project(s) not attempted{Colors.ENDC}")
             break
         except typer.Exit as e:
             (failures if e.exit_code else skipped).append(project.name)
@@ -1075,7 +1075,7 @@ def main_callback(
 
 
 def _ask(answer):
-    """The answer of a prompt, exiting when it was cancelled."""
+    """The answer of a prompt, exiting when it was canceled."""
     if answer is None:
         raise typer.Exit()
     return answer

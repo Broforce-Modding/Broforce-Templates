@@ -1,4 +1,4 @@
-"""Behaviour of Scripts/src/broforce_tools/sync.py run as a script over a fake repos root.
+"""Behavior of Scripts/src/broforce_tools/sync.py run as a script over a fake repos root.
 
 The tests drive the script as a subprocess and assert on exit codes, file
 contents and the stable key phrases of its output, so they hold for any

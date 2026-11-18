@@ -1,7 +1,7 @@
 # Makefile.common - Shared build infrastructure for Broforce mods
 # Source: Broforce-Templates/Scripts/Makefile.common
 # Synced to repos via sync.py
-# Revision: 3
+# Revision: 4
 
 # Required variables (must be set before including this file):
 #   PROJECT_NAME  - Display name for help text
@@ -166,7 +166,7 @@ ifeq ($(IS_WSL)$(filter Windows_NT,$(OS)),)
     _JB_FRAMEWORK := $(if $(_MONO),$(realpath $(dir $(_MONO))../lib/mono/2.0-api))
 endif
 _JB_PROPERTIES := Configuration=Release$(if $(_JB_FRAMEWORK),;FrameworkPathOverride=$(_JB_FRAMEWORK))
-# Normalise the list: drop spaces around ";" and a trailing ";", so a multi-line value works
+# Normalize the list: drop spaces around ";" and a trailing ";", so a multi-line value works
 _CLEANUP_EXCLUDE_LIST = $(patsubst %;,%,$(subst ;$(_space),;,$(subst $(_space);,;,$(strip $(CLEANUP_EXCLUDE)))))
 _CLEANUP_EXCLUDE_FLAG = $(if $(_CLEANUP_EXCLUDE_LIST),--exclude="$(_CLEANUP_EXCLUDE_LIST)")
 # Drops paths jb would exclude: jb's * stops at /, its ** crosses it, **/ may match no directory, and case is ignored. jb exits 3 when --include leaves nothing
@@ -186,7 +186,7 @@ _DROP_EXCLUDED = awk -v ex="$(_CLEANUP_EXCLUDE_LIST)" 'function m(s, p, i, c) { 
 LAUNCH_PROJECT ?= $(shell d=$$(dirname $(SOLUTION)); \
   p=$$(grep -m1 '\.csproj"' $(SOLUTION) 2>/dev/null | sed 's/.*= "[^"]*", "\([^"]*\)".*/\1/; s/[\]/\//g'); \
   if [ -n "$$p" ] && [ "$$d" != "." ]; then printf '%s/%s' "$$d" "$$p"; else printf '%s' "$$p"; fi)
-# Quotes are stripped first so a quoted path with spaces is still recognised as a solution
+# Quotes are stripped first so a quoted path with spaces is still recognized as a solution
 IS_SOLUTION := $(filter %.sln,$(subst ",,$(SOLUTION)))
 
 # Default target shows help

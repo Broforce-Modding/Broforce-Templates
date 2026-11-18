@@ -10,7 +10,7 @@ from broforce_tools import thunderstore
 from broforce_tools.cli import _run_batch, app
 from broforce_tools.config import get_cache_file
 from broforce_tools.project import Project
-from broforce_tools.thunderstore import PromptCancelled
+from broforce_tools.thunderstore import PromptCanceled
 from conftest import make_mod as _mod
 
 runner = CliRunner()
@@ -58,12 +58,12 @@ class TestRunBatch:
         _run_batch(self._projects("A"), action)
         assert "skipped: A" in capsys.readouterr().out
 
-    def test_cancelled_prompt_stops_the_batch(self):
+    def test_canceled_prompt_stops_the_batch(self):
         ran = []
 
         def action(project):
             ran.append(project.name)
-            raise PromptCancelled()
+            raise PromptCanceled()
 
         _run_batch(self._projects("A", "B"), action)
         assert ran == ["A"]

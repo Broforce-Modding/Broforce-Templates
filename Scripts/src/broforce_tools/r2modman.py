@@ -74,8 +74,8 @@ class ProfileTarget:
 
 def profile_in(broforce_path: str) -> Optional[ProfileTarget]:
     """The profile a BroforcePath ending profiles/<name>/UMM names, in either slash style, else None."""
-    normalised = broforce_path.replace('\\', '/').rstrip('/')
-    match = re.match(r'^(.+)/profiles/([^/]+)/UMM$', normalised, re.IGNORECASE if is_windows() else 0)
+    normalized = broforce_path.replace('\\', '/').rstrip('/')
+    match = re.match(r'^(.+)/profiles/([^/]+)/UMM$', normalized, re.IGNORECASE if is_windows() else 0)
     return ProfileTarget(Path(match.group(1)), match.group(2)) if match else None
 
 
