@@ -12,6 +12,7 @@ Setup, Unity Mod Manager, logs and debugging, multiplayer testing and Thundersto
 - A wardrobe's or JSON bro's placeholder images are listed in its type's `placeholder_files`, and `bt package` warns while a project still holds one unchanged; renaming or adding one changes that list.
 - Templates resolve references through `$(LibPath)` (default BroforceMods' `libs/`, which has no subfolders: put a new DLL directly in it) and `$(BroMakerLibPath)`. This repo's `libs/` is a copy no project references.
 - Test a template change outside any real repo: with the live `bt` from `nix develop` in `Scripts/` (an installed `bt` uses its bundled templates), run `bt create -t <type> -n <name> -a <author> -o <absolute path of an existing empty dir> -y --no-thunderstore`, then `make <target> INSTALL=no LibPath=<this repo>/libs` there, adding `BroforcePath=<a UMM folder with BroMaker installed>` for a bro.
+- Install a mod built from source only through its build, never by copying a DLL by hand into `_ModContent/` or the game.
 
 ## Ecosystem
 
@@ -28,19 +29,28 @@ Setup, Unity Mod Manager, logs and debugging, multiplayer testing and Thundersto
 ## Logging
 
 - Never call `UnityEngine.Debug.Log`: its output never reaches the Unity Mod Manager (UMM) log.
-- Log through `Main.mod.Logger.Log(...)` in a UMM mod, `BMLogger.Log(...)` in a BroMaker bro.
+- Log through `Main.mod.Logger.Log(...)` in a UMM mod, `this.Log(...)` (BroMakerLib's `ICustomHero` extension) in a BroMaker bro's hero class and `BMLogger.Log(...)` in its other classes.
 - For file logging, extend RocketLib's logger; never write ad-hoc file output in a mod.
 
 ## Logs
 
 - **UMM log** (UMM's and every mod logger's output): `UMM/Core/Log.txt` in the r2modman profile the game ran with, under `%AppData%\r2modmanPlus-local\Broforce\profiles\<profile>\` on Windows, and on Linux `~/.config/r2modmanPlus-local/Broforce/profiles/<profile>/` for native r2modman or `~/.var/app/io.github.ebkr.r2modman/config/r2modmanPlus-local/Broforce/profiles/<profile>/` for Flatpak r2modman.
 - `bt log` prints the UMM log, `<BroforcePath>/Core/Log.txt` from the props, or with `--profile <name>` (or no `BroforcePath`, then `Default`) that profile's, under the native folder (`$XDG_CONFIG_HOME`, default `~/.config`) when its `r2modmanPlus-local` exists, else the Flatpak one when Flatpak r2modman is installed. `--mod <Id>` keeps that mod's lines and the unprefixed lines after them, `--tail N` the last N, `-f` follows across game starts.
-- **Unity player log** (the engine's log from process start, rotated each launch): read it when the UMM log is missing, for engine errors and for native crashes. Windows `%USERPROFILE%\AppData\LocalLow\Free Lives\Broforce\output_log.txt`; native Linux `~/.config/unity3d/Free Lives/Broforce/Player.log`; Proton `<Steam library>/steamapps/compatdata/274190/pfx/drive_c/users/steamuser/AppData/LocalLow/Free Lives/Broforce/output_log.txt`.
+- **Unity player log** (the engine's log from process start, overwritten each launch): read it when the UMM log is missing, for engine errors and for native crashes. Windows `%USERPROFILE%\AppData\LocalLow\Free Lives\Broforce\output_log.txt`; native Linux `~/.config/unity3d/Free Lives/Broforce/Player.log`; Proton `<Steam library>/steamapps/compatdata/274190/pfx/drive_c/users/steamuser/AppData/LocalLow/Free Lives/Broforce/output_log.txt`.
+
+## In-game testing
+
+- Before reporting a game run, account for every crash, error, exception and BroMaker Issues entry its log holds: trace it to its cause in source, or show it in a vanilla or default-branch run of the same steps.
+- Never crash the game on purpose, or drive it with a load normal play doesn't produce.
 
 ## Code style
 
 - Comment only a genuinely complex algorithm or an engine or runtime gotcha the code can't show: at most two lines, at the point of use, never wrapped to a column width. No labels, rationale, ordering or coupling notes, contracts, restatements, deletions or history; keep existing label comments.
 - No doc blocks on files, classes, methods or fields, except a one-sentence XML `///` comment on a public API another project calls.
+
+## Commits
+
+- A commit is one subject line with no body: an imperative verb first, naming at most its two largest changes, with no trailing period.
 
 ## Changelogs
 
@@ -53,6 +63,11 @@ Setup, Unity Mod Manager, logs and debugging, multiplayer testing and Thundersto
 
 - Repo docs (`AGENTS.md` files, READMEs, tool descriptions, changelogs) state the current contract only: no other project's defects, transitional caveats or fixes in progress.
 - A change to a `bt` command, a flag or the build files' behavior updates the BroforceMods wiki's [`bt` page](https://github.com/alexneargarder/BroforceMods/wiki/Using-the-broforce-tools-Script) or [The-Build-System](https://github.com/alexneargarder/BroforceMods/wiki/The-Build-System) in the same change, except `bt stamp` and the `.build-stamp*.json` files, documented only in `bt stamp --help` and the `AGENTS.md` files under `Scripts/`.
+
+## Releases
+
+- Unity Mod Manager comes from Thunderstore as a dependency of every mod package: never point install instructions at a Nexus Mods UMM page or a manual UMM install.
+- Mod READMEs and Thunderstore pages, `ThunderstorePackage/README.md` included, link the end-user setup guide: https://steamcommunity.com/sharedfiles/filedetails/?id=2434812447
 
 ## Index
 
