@@ -69,7 +69,7 @@ The flags for each `bt` command below are on the BroforceMods wiki's [Using the 
 
 4. Install Unity Mod Manager into r2modman's Default profile, along with RocketLib and BroMaker if your mod uses them. [Setting Up Your Profile and Repo](https://github.com/alexneargarder/BroforceMods/wiki/Setting-Up-a-Development-Environment#setting-up-your-profile-and-repo) on Setting Up a Development Environment goes over doing that in r2modman.
 
-   If you're an agent, or you're only using a terminal, install Unity Mod Manager with `bt` instead when the Default profile doesn't have a `UMM` folder yet:
+   If you're an agent, or you're only using a terminal, install Unity Mod Manager with `bt` instead when the Default profile doesn't have it yet, which means its `UMM` folder is missing or has no `Core` folder in it:
 
    ```bash
    bt install UMM-UMM

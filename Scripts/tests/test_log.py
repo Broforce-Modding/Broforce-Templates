@@ -81,6 +81,18 @@ class TestPrint:
         assert result.exit_code == 0, result.output
         assert result.stdout.splitlines() == UMM_LINES
 
+    @pytest.mark.parametrize("data_folder", ["Broforce_beta_Data", "Broforce_Data"])
+    def test_game_folder_broforce_path_reads_the_log_beside_its_managed_unity_mod_manager(self, env, data_folder):
+        game = env.tmp / "steamapps" / "common" / "Broforce"
+        (env.cwd.parent / "LocalBroforcePath.props").write_text(
+            f"<Project><PropertyGroup><BroforcePath>{game}</BroforcePath></PropertyGroup></Project>", encoding="utf-8")
+        umm = game / data_folder / "Managed" / "UnityModManager"
+        write_log(umm / "Log.txt", ["[Manager] game folder"])
+        (umm / "UnityModManager.dll").write_bytes(b"")
+        result = bt_log()
+        assert result.exit_code == 0, result.output
+        assert result.stdout.splitlines() == ["[Manager] game folder"]
+
     def test_crlf_lines_print_without_the_carriage_return(self, env):
         env.log.parent.mkdir(parents=True)
         env.log.write_bytes(b"[A] one\r\n[A] two\r\n")
@@ -129,7 +141,33 @@ class TestPrint:
         assert result.exit_code == 1
         assert "Error: '../x' is not a profile name" in result.stdout
 
-    def test_a_missing_log_is_an_error_naming_the_path(self, env):
+    def test_a_missing_log_in_a_profile_without_umm_names_installing_it(self, env):
+        result = bt_log()
+        assert result.exit_code == 1
+        assert result.stdout.splitlines() == [
+            f"Error: no UMM log at {env.log}; that profile has no Unity Mod Manager "
+            f"({env.log.parent / 'UnityModManager.dll'} does not exist): bt install UMM-UMM"]
+
+    def test_a_missing_log_in_a_named_profile_without_umm_names_installing_it_there(self, env):
+        log = env.log.parent.parent.parent.parent / "Other" / "UMM" / "Core" / "Log.txt"
+        log.parent.parent.parent.mkdir(parents=True)
+        result = bt_log("--profile", "Other")
+        assert result.exit_code == 1
+        assert result.stdout.splitlines() == [
+            f"Error: no UMM log at {log}; that profile has no Unity Mod Manager "
+            f"({log.parent / 'UnityModManager.dll'} does not exist): bt install UMM-UMM --profile Other"]
+
+    def test_a_missing_log_outside_a_profile_names_only_the_path(self, env):
+        game = env.tmp / "steam" / "Broforce"
+        (env.cwd.parent / "LocalBroforcePath.props").write_text(
+            f"<Project><PropertyGroup><BroforcePath>{game}</BroforcePath></PropertyGroup></Project>", encoding="utf-8")
+        result = bt_log()
+        assert result.exit_code == 1
+        assert result.stdout.splitlines() == [f"Error: no UMM log at {game / 'Core' / 'Log.txt'}"]
+
+    def test_a_missing_log_beside_umm_names_only_the_path(self, env):
+        env.log.parent.mkdir(parents=True)
+        (env.log.parent / "UnityModManager.dll").write_bytes(b"")
         result = bt_log()
         assert result.exit_code == 1
         assert result.stdout.splitlines() == [f"Error: no UMM log at {env.log}"]
@@ -184,7 +222,9 @@ class TestPrint:
         log = env.home / ".config" / "r2modmanPlus-local" / "Broforce" / "profiles" / "Default" / "UMM" / "Core" / "Log.txt"
         result = bt_log()
         assert result.exit_code == 1
-        assert result.stdout.splitlines() == [f"Error: no UMM log at {log}"]
+        assert result.stdout.splitlines() == [
+            f"Error: no UMM log at {log}; that profile has no Unity Mod Manager "
+            f"({log.parent / 'UnityModManager.dll'} does not exist): bt install UMM-UMM"]
 
     def test_tail_counts_the_mods_lines(self, env):
         write_log(env.log, UMM_LINES)

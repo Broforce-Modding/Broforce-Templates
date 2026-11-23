@@ -12,18 +12,27 @@ from .templates import resolve_build_props
 POLL_SECONDS = 0.25
 STEAM_APP_ID = '274190'
 PLAYER_LOG_DIR = ('Free Lives', 'Broforce')
+# Unity Mod Manager's own installer puts it in the game's Managed folder, and it writes Log.txt beside its DLL
+GAME_FOLDER_UMM_DIRS = (('Broforce_beta_Data', 'Managed', 'UnityModManager'),
+                        ('Broforce_Data', 'Managed', 'UnityModManager'))
 poll_wait = time.sleep
 
 
 def log_path(start_dir: str, profile: Optional[str]) -> Path:
-    """UMM's Log.txt: <BroforcePath>/Core/Log.txt when a props file sets BroforcePath and no profile is named,
-    else UMM/Core/Log.txt of the profile install's rule picks.
+    """UMM's Log.txt: when a props file sets BroforcePath and no profile is named, the one beside a game folder's
+    <Data>/Managed/UnityModManager/UnityModManager.dll, else <BroforcePath>/Core/Log.txt; otherwise
+    UMM/Core/Log.txt of the profile install's rule picks.
 
     Raises r2modman.InstallError when the profile cannot be picked.
     """
     props = resolve_build_props(start_dir)
     if profile is None and props.is_set_by_props('BroforcePath'):
-        return Path(props.get('BroforcePath')) / 'Core' / 'Log.txt'
+        root = Path(props.get('BroforcePath'))
+        for parts in GAME_FOLDER_UMM_DIRS:
+            folder = root.joinpath(*parts)
+            if (folder / 'UnityModManager.dll').is_file():
+                return folder / 'Log.txt'
+        return root / 'Core' / 'Log.txt'
     return r2modman.select_profile(start_dir, profile).path / 'UMM' / 'Core' / 'Log.txt'
 
 

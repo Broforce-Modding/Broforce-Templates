@@ -13,8 +13,10 @@ from .colors import ARROW, CHECK, CROSS, WARNING_ICON, Colors
 from .config import get_config_file, get_configured_repos, get_nix_config_file
 from .paths import TemplatesDirNotFound, get_repos_parent, get_templates_dir, is_windows
 from .project import detect_current_repo, find_projects, repo_name_of
+from .project_types import PROJECT_TYPES
 from .templates import LIBPATH_USER_SET, LOCAL_PROPS_NAME, BuildProps, repo_of, resolve_build_props
-from .thunderstore import CSPROJ_LIBRARY_DEPENDENCIES, THUNDERSTORE_PACKAGES, referenced_libraries
+from .thunderstore import (CSPROJ_LIBRARY_DEPENDENCIES, THUNDERSTORE_PACKAGES, compare_versions, parse_version,
+                           referenced_libraries)
 
 PASS, WARN, FAIL = 'pass', 'warn', 'fail'
 
@@ -113,6 +115,10 @@ def _broforce_path_check(build: BuildProps, repo_path: str) -> Check:
             fix = (f"set BroforcePath in {os.path.join(repo_path, LOCAL_PROPS_NAME)} to the Broforce folder, "
                    f"or to an r2modman profile's UMM folder")
         return Check('BroforcePath', FAIL, message, fix)
+    umm = os.path.join(broforce_path, 'Core', 'UnityModManager.dll')
+    if r2modman.profile_in(broforce_path) and not os.path.isfile(umm):
+        return Check('BroforcePath', FAIL, f"{broforce_path} has no Unity Mod Manager: {umm} does not exist",
+                     "bt install UMM-UMM")
     if not os.path.isdir(os.path.join(broforce_path, 'Mods')):
         return Check('BroforcePath', WARN, f"{broforce_path} has no UMM Mods folder",
                      "bt install a library, or launch the game once through r2modman")
@@ -166,6 +172,12 @@ def _library_checks(build: BuildProps, repos_parent: str, repo_entry: str) -> li
         version, problem = installed_version(dll)
         if version is None:
             checks.append(Check(library, FAIL, f"{problem} ({referenced})", fix))
+            continue
+        minimum = PROJECT_TYPES['bro']['min_library_versions'][library] if library == 'BroMakerLib' else None
+        if minimum and parse_version(version) and compare_versions(version, minimum) < 0:
+            checks.append(Check(library, FAIL, f"{version} at {dll}, below {minimum}, the lowest the templates build "
+                                               f"against ({referenced})",
+                                f"{fix}, to update {library} {version} to {minimum} or later"))
             continue
         checks.append(Check(library, PASS, f"{version} at {dll}"))
     return checks
@@ -266,6 +278,16 @@ def _toolchain_check(repo_path: str) -> Check:
     found = shutil.which(command) if command else None
     label = f"MSBUILD {value}" if named else "msbuild"
     if found:
+        base = os.path.basename(found).lower()
+        mono = None if base == 'dotnet' or base.endswith('.exe') else shutil.which('mono')
+        if mono:
+            real = os.path.realpath(mono)
+            mscorlib = os.path.join(os.path.dirname(os.path.dirname(real)), 'lib', 'mono', '2.0-api', 'mscorlib.dll')
+            if not os.path.isfile(mscorlib):
+                return Check('toolchain', FAIL, f"{label} ({found}), but mono {real} has no .NET 2.0 reference "
+                                                f"assemblies: {mscorlib} does not exist",
+                             "install mono's .NET 2.0 reference assemblies (lib/mono/2.0-api), which the build "
+                             "compiles against")
         return Check('toolchain', PASS, f"{label} ({found})")
     return Check('toolchain', FAIL, f"{command or value} is not on PATH" + (" (from MSBUILD)" if named else ''),
                  "install mono's msbuild, or set MSBUILD to a build command on PATH, such as "

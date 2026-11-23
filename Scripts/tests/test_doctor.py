@@ -38,9 +38,24 @@ def library(mods: Path, folder: str, name: str, version):
     return lib_dir / f"{name}.dll"
 
 
+def umm(profile: Path):
+    (profile / "Core").mkdir(parents=True, exist_ok=True)
+    (profile / "Core" / "UnityModManager.dll").write_bytes(b"")
+
+
+def mono_install(tmp: Path, bin_dir: Path, reference_assemblies: bool) -> Path:
+    prefix = tmp / "mono-prefix"
+    real = stand_in(prefix / "bin" / "mono-sgen", "exit 0")
+    (bin_dir / "mono").symlink_to(real)
+    if reference_assemblies:
+        (prefix / "lib" / "mono" / "2.0-api").mkdir(parents=True)
+        (prefix / "lib" / "mono" / "2.0-api" / "mscorlib.dll").write_bytes(b"")
+    return prefix
+
+
 class World:
     """A repo that passes every check: registered under repos_parent, props naming an r2modman profile holding
-    BroMakerLib 2.7.0 and RocketLib 2.4.3, a bro referencing both, BroforceMods/libs beside it, a stand-in msbuild
+    Unity Mod Manager, BroMakerLib 2.7.0 and RocketLib 2.4.3, a bro referencing both, BroforceMods/libs beside it, a stand-in msbuild
     alone on PATH, and the shared build files matching bt's bundle."""
 
     def __init__(self, tmp: Path, monkeypatch):
@@ -79,6 +94,7 @@ class World:
         (self.root / "BroforceMods" / "libs").mkdir(parents=True)
         self.repo.mkdir()
         self.write_props(BroforcePath=str(self.profile))
+        umm(self.profile)
         library(self.mods, "BroMaker-BroMaker", "BroMakerLib", "2.7.0")
         library(self.mods, "RocketLib-RocketLib", "RocketLib", "2.4.3")
         self.project("MyBro", ["BroMakerLib", "RocketLib"])
@@ -292,6 +308,13 @@ class TestEachCheckFailingAlone:
         check = self.assert_fails_alone(monkeypatch, capfd, "RocketLib", "bt install RocketLib-RocketLib")
         assert "referenced by MyBro" in check["message"]
 
+    def test_a_profile_without_unity_mod_manager_names_installing_umm(self, world, monkeypatch, capfd):
+        (world.profile / "Core" / "UnityModManager.dll").unlink()
+
+        check = self.assert_fails_alone(monkeypatch, capfd, "BroforcePath", "bt install UMM-UMM")
+        assert check["message"] == (f"{world.profile} has no Unity Mod Manager: "
+                                    f"{world.profile / 'Core' / 'UnityModManager.dll'} does not exist")
+
     def test_a_library_with_no_info_json(self, world, monkeypatch, capfd):
         (world.mods / "BroMaker-BroMaker" / "BroMakerLib" / "Info.json").unlink()
 
@@ -417,11 +440,31 @@ class TestLibraries:
         assert code == 0, document
         assert checks["BroMakerLib"]["message"] == f"2.7.0 at {lib_dir / 'BroMakerLib.dll'}"
 
+    @pytest.mark.parametrize("folder,name,package,version,minimum", [
+        ("BroMaker-BroMaker", "BroMakerLib", "BroMaker-BroMaker", "2.6.2", "2.7.0"),
+    ])
+    def test_a_library_below_the_templates_minimum_fails(self, world, monkeypatch, capfd, folder, name, package,
+                                                          version, minimum):
+        dll = library(world.mods, folder, name, version)
+
+        code, out, err = run_doctor(monkeypatch, capfd)
+
+        fix = f"bt install {package}, to update {name} {version} to {minimum} or later"
+        assert code == 1, out + err
+        assert fix_line(fix) in out
+        _, document, checks = checks_of(monkeypatch, capfd)
+        assert failing(document) == [name]
+        assert checks[name] == {"name": name, "status": "fail", "fix": fix,
+                                "message": f"{version} at {dll}, below {minimum}, the lowest the templates build "
+                                           f"against (referenced by MyBro)"}
+
     @pytest.mark.parametrize("folder,name,version", [
-        ("BroMaker-BroMaker", "BroMakerLib", "2.6.2"),
+        ("BroMaker-BroMaker", "BroMakerLib", "2.7.0"),
+        ("BroMaker-BroMaker", "BroMakerLib", "2.10.0"),
         ("RocketLib-RocketLib", "RocketLib", "2.4.2"),
     ])
-    def test_a_library_below_a_templates_minimum_passes(self, world, monkeypatch, capfd, folder, name, version):
+    def test_a_library_at_or_above_its_minimum_or_without_one_passes(self, world, monkeypatch, capfd, folder, name,
+                                                                     version):
         dll = library(world.mods, folder, name, version)
 
         code, document, checks = checks_of(monkeypatch, capfd)
@@ -442,7 +485,7 @@ class TestLibraries:
 class TestProfileWithoutMods:
     def test_warns_and_exits_0(self, world, monkeypatch, capfd):
         empty = world.profile.parent.parent / "Empty" / "UMM"
-        empty.mkdir(parents=True)
+        umm(empty)
         world.write_props(BroforcePath=str(empty),
                           BroMakerLibPath=str(world.mods / "BroMaker-BroMaker/BroMakerLib/BroMakerLib.dll"),
                           RocketLibPath=str(world.mods / "RocketLib-RocketLib/RocketLib/RocketLib.dll"))
@@ -463,6 +506,54 @@ class TestToolchain:
 
         assert checks["toolchain"] == {"name": "toolchain", "status": "pass",
                                        "message": f"msbuild ({world.bin / 'msbuild'})", "fix": None}
+
+    def test_mono_without_its_2_0_reference_assemblies_fails(self, world, monkeypatch, capfd):
+        prefix = mono_install(world.tmp, world.bin, reference_assemblies=False)
+        mscorlib = prefix / "lib" / "mono" / "2.0-api" / "mscorlib.dll"
+
+        code, out, err = run_doctor(monkeypatch, capfd)
+
+        fix = "install mono's .NET 2.0 reference assemblies (lib/mono/2.0-api), which the build compiles against"
+        assert code == 1, out + err
+        assert fix_line(fix) in out
+        _, document, checks = checks_of(monkeypatch, capfd)
+        assert failing(document) == ["toolchain"]
+        assert checks["toolchain"] == {
+            "name": "toolchain", "status": "fail", "fix": fix,
+            "message": f"msbuild ({world.bin / 'msbuild'}), but mono {prefix / 'bin' / 'mono-sgen'} has no .NET 2.0 "
+                       f"reference assemblies: {mscorlib} does not exist"}
+
+    def test_mono_with_its_2_0_reference_assemblies_passes(self, world, monkeypatch, capfd):
+        mono_install(world.tmp, world.bin, reference_assemblies=True)
+
+        code, document, checks = checks_of(monkeypatch, capfd)
+
+        assert code == 0, document
+        assert checks["toolchain"] == {"name": "toolchain", "status": "pass",
+                                       "message": f"msbuild ({world.bin / 'msbuild'})", "fix": None}
+
+    def test_dotnet_as_msbuild_is_not_held_to_monos_reference_assemblies(self, world, monkeypatch, capfd):
+        mono_install(world.tmp, world.bin, reference_assemblies=False)
+        stand_in(world.bin / "dotnet", "exit 0")
+        monkeypatch.setenv("MSBUILD", "dotnet msbuild -restore")
+
+        code, document, checks = checks_of(monkeypatch, capfd)
+
+        assert code == 0, document
+        assert checks["toolchain"]["status"] == "pass"
+
+    def test_a_windows_msbuild_exe_on_wsl_is_not_held_to_monos_reference_assemblies(self, world, monkeypatch, capfd):
+        world.proc_version.write_text("Linux version 6.6.87.2-microsoft-standard-WSL2\n")
+        mono_install(world.tmp, world.bin, reference_assemblies=False)
+        msbuild_exe = world.tmp / "Program Files" / "MSBuild" / "MSBuild.exe"
+        stand_in(msbuild_exe, "exit 0")
+        monkeypatch.setenv("MSBUILD", str(msbuild_exe))
+
+        code, document, checks = checks_of(monkeypatch, capfd)
+
+        assert code == 0, document
+        assert checks["toolchain"] == {"name": "toolchain", "status": "pass",
+                                       "message": f"MSBUILD {msbuild_exe} ({msbuild_exe})", "fix": None}
 
     def test_msbuild_naming_another_command_on_linux(self, world, monkeypatch, capfd):
         (world.bin / "msbuild").unlink()

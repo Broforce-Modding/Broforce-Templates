@@ -54,7 +54,7 @@ export BROFORCE_CACHE_DIR=$(mktemp -d)
 ./result/bin/bt init-thunderstore NewMod -y -d "Test description"
 
 # Clean up
-rm result
+rm -r result test-fixtures/repos/TestRepo/Releases/NewMod
 unset BROFORCE_CONFIG_DIR BROFORCE_REPOS_PARENT BROFORCE_CACHE_DIR
 ```
 

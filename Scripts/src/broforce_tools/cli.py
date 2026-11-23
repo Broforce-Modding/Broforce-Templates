@@ -1572,7 +1572,7 @@ def init_repo(
 def install(
     package_name: str = typer.Argument(..., metavar="OWNER-NAME", help="The Thunderstore package, as Owner-Name (bt search lists them)", autocompletion=_complete_none),
     version: Optional[str] = typer.Option(None, "--version", help="Install this version instead of the latest", autocompletion=_complete_none),
-    profile: Optional[str] = typer.Option(None, "--profile", help="r2modman profile to install into (default: the one BroforcePath names, else Default)", autocompletion=_complete_none),
+    profile: Optional[str] = typer.Option(None, "--profile", help="r2modman profile to install into (default: the one BroforcePath names, or Default when no BroforcePath is set)", autocompletion=_complete_none),
 ):
     """Install a Thunderstore package and its dependencies into an r2modman profile, as r2modman does."""
     init_colors()
@@ -1617,7 +1617,12 @@ def log_cmd(
         except KeyboardInterrupt:
             raise typer.Exit(0)
     if not path.is_file():
-        print(f"{Colors.FAIL}Error: no UMM log at {path}{Colors.ENDC}")
+        dll = path.parent / 'UnityModManager.dll'
+        hint = ''
+        if r2modman.profile_in(str(path.parent.parent)) and not dll.is_file():
+            install = 'bt install UMM-UMM' + (f' --profile {shlex.quote(profile)}' if profile else '')
+            hint = f"; that profile has no Unity Mod Manager ({dll} does not exist): {install}"
+        print(f"{Colors.FAIL}Error: no UMM log at {path}{hint}{Colors.ENDC}")
         raise typer.Exit(1)
     lines = select(umm_log.read_lines(path))
     _print_log_lines(umm_log.last_lines(lines, tail))

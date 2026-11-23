@@ -1,7 +1,7 @@
 # Makefile.common - Shared build infrastructure for Broforce mods
 # Source: Broforce-Templates/Scripts/Makefile.common
 # Synced to repos via sync.py
-# Revision: 5
+# Revision: 6
 
 # Required variables (must be set before including this file):
 #   PROJECT_NAME  - Display name for help text
@@ -47,6 +47,7 @@
 
 _empty :=
 _space := $(_empty) $(_empty)
+_SETUP_GUIDE := https://github.com/alexneargarder/Broforce-Templates/blob/master/ONBOARDING.md
 _comma := ,
 _hash := \#
 
@@ -71,21 +72,30 @@ ifdef IS_WSL
     # WSL: Use Windows MSBuild via /mnt/c path (override if your VS installation differs)
     MSBUILD ?= /mnt/c/Program Files/Microsoft Visual Studio/2022/Community/MSBuild/Current/Bin/MSBuild.exe
     _RESTORE_FLAG := -restore
+    _MSBUILD_INSTALL := Install Visual Studio 2022 or its Build Tools on Windows, or set MSBUILD to the path of your MSBuild.exe
     # A Linux jb loads the Windows MSBuild's restore with no framework and deletes live usings
     JB ?= jb.exe
 else ifeq ($(OS),Windows_NT)
     # Windows: the recipes need a POSIX shell (Git Bash, MSYS2), where a bare msbuild names the MSBuild folder beside MSBuild.exe
     MSBUILD ?= msbuild.exe
     _RESTORE_FLAG := -restore
+    _MSBUILD_INSTALL := Install Visual Studio 2022 or its Build Tools and put MSBuild.exe's folder on PATH, or set MSBUILD, such as MSBUILD=\"dotnet msbuild -restore\" with the .NET SDK
 else
     # Native Linux/macOS: Use msbuild from PATH
     MSBUILD ?= msbuild
+    _MSBUILD_INSTALL := Install mono's msbuild, or set MSBUILD to a build command on PATH, such as MSBUILD=\"dotnet msbuild -restore\"
     # Under mono each build starts its own Roslyn compiler server, and some never exit
     UseSharedCompilation ?= false
     export UseSharedCompilation
 endif
 
 _MSBUILD_CMD := $(if $(wildcard $(subst $(_space),\ ,$(MSBUILD))),"$(MSBUILD)",$(MSBUILD))
+_MSBUILD_TOOL := $(if $(filter %.exe %.EXE,$(lastword $(MSBUILD))),$(MSBUILD),$(firstword $(MSBUILD)))
+_CHECK_MSBUILD = $(if $(wildcard $(subst $(_space),\ ,$(MSBUILD))),,@command -v "$(_MSBUILD_TOOL)" >/dev/null 2>&1 || { \
+	echo "Error: '$(_MSBUILD_TOOL)' not found."; \
+	echo "$(_MSBUILD_INSTALL)."; \
+	echo "Setup guide: $(_SETUP_GUIDE)"; \
+	exit 1; })
 
 # Dash switches: MSYS (Git Bash) rewrites a native program's /p:... or /nologo argument as a path
 # Visual Studio's MSBuild finds the .NET 3.5 reference assemblies only through the restored PackageReference; a repeated -restore is allowed
@@ -258,6 +268,7 @@ endef
 ifneq ($(strip $(DISCOVER_TARGETS)),)
 .PHONY: $(DISCOVER_TARGETS)
 $(DISCOVER_TARGETS):
+	$(_CHECK_MSBUILD)
 	$(if $(_MULTI_GOAL),$(call _BUILDS,printf '%s\n' "$(call _csproj_for,$@)",$(_BUILD_ONLY_FLAGS),"$(call _csproj_for,$@)"),@$(call _MSB,"$(call _csproj_for,$@)" $(MSBUILD_FLAGS) $(LAUNCH_FLAGS) $(INSTALL_FLAGS) $(LAUNCH_ARGS_FLAGS)))
 endif
 
@@ -273,18 +284,22 @@ else
 
 .PHONY: build
 build:
+	$(_CHECK_MSBUILD)
 	$(call _BUILDS,$(_EACH_PROJECT) | cut -f2,$(_BUILD_ONLY_FLAGS),"$(_FIRST_CSPROJ)")
 
 .PHONY: build-no-launch
 build-no-launch:
+	$(_CHECK_MSBUILD)
 	$(call _BUILDS,$(_EACH_PROJECT) | cut -f2,$(_NO_LAUNCH_FLAGS),)
 
 .PHONY: clean
 clean:
+	$(_CHECK_MSBUILD)
 	$(_CLEAN_EACH)
 
 .PHONY: rebuild
 rebuild: clean
+	$(_CHECK_MSBUILD)
 	$(call _BUILDS,$(_EACH_PROJECT) | cut -f2,$(_BUILD_ONLY_FLAGS),"$(_FIRST_CSPROJ)")
 
 endif # discovery non-empty
@@ -664,6 +679,7 @@ cleanup-changed: export _CLEANUP_CHANGED_SH = $(_CLEANUP_UNEXPORT) $(_CLEANUP_CH
 cleanup:
 	$(_CHECK_JB)
 	$(_CHECK_SETTINGS)
+	$(_CHECK_MSBUILD)
 	@eval "$$_CLEANUP_PREFLIGHT_SH"
 	@if [ -n "$(_PROJECT_TABLE)" ] && [ -z "$(PROJECT)" ] && [ -z "$(ALL)" ]; then \
 	  echo "Error: unscoped 'make cleanup' touches every project in this repo."; \
@@ -738,6 +754,7 @@ _CLEANUP_CHANGED_BODY = B=HEAD; \
 cleanup-changed:
 	$(_CHECK_JB)
 	$(_CHECK_SETTINGS)
+	$(_CHECK_MSBUILD)
 	@eval "$$_CLEANUP_PREFLIGHT_SH"
 	@$(_CLEANUP_UNEXPORT) git rev-parse --verify -q HEAD >/dev/null || { echo "Error: cleanup-changed compares against HEAD, so it needs a git repository with a commit."; exit 1; }
 	@eval "$$_CLEANUP_CHANGED_SH"
@@ -753,6 +770,7 @@ _COMPAT_ARGS = $(call _compat_paths,--corpus,$(CORPUS)) $(call _compat_paths,--w
 ifneq ($(and $(strip $(SOLUTION)),$(if $(_PROJECT_TABLE),,1)),)
 compat-check:
 	$(_CHECK_BT)
+	$(_CHECK_MSBUILD)
 	@$(call _MSB,$(SOLUTION) $(MSBUILD_FLAGS) $(_NO_LAUNCH_FLAGS) -p:SkipInstall=true </dev/null)
 	@$(BT) compat-check "$(COMPAT_PROJECT)" $(_COMPAT_ARGS)
 else
@@ -827,17 +845,21 @@ endif
 
 .PHONY: build
 build:
+	$(_CHECK_MSBUILD)
 	$(_SOLUTION_BUILD)
 
 .PHONY: build-no-launch
 build-no-launch:
+	$(_CHECK_MSBUILD)
 	@$(call _MSB,$(SOLUTION) $(MSBUILD_FLAGS) $(_NO_LAUNCH_FLAGS) $(INSTALL_FLAGS) $(LAUNCH_ARGS_FLAGS))
 
 .PHONY: clean
 clean:
+	$(_CHECK_MSBUILD)
 	@$(call _MSB,$(SOLUTION) -t:Clean $(MSBUILD_FLAGS) $(INSTALL_FLAGS) $(LAUNCH_ARGS_FLAGS))
 
 .PHONY: rebuild
 rebuild: clean
+	$(_CHECK_MSBUILD)
 	$(_SOLUTION_BUILD)
 endif
