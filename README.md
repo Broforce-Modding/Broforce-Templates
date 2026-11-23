@@ -2,6 +2,8 @@
 
 Templates and tools for creating Broforce mods and custom bros.
 
+If you're new to Broforce modding, start with the [getting started guide](ONBOARDING.md).
+
 ## broforce-tools
 
 The `bt` commands are on the [`bt` page](https://github.com/alexneargarder/BroforceMods/wiki/Using-the-broforce-tools-Script) of the BroforceMods wiki, and build setup (the props file, building and project layout) is on [The Build System](https://github.com/alexneargarder/BroforceMods/wiki/The-Build-System) page.

@@ -1,8 +1,8 @@
-# Broforce modding repos
+# Broforce-Templates
 
 Templates: `Bro Template/` (uses BroMakerLib), `Mod Template/`, `Wardrobe Template/`, `JSON Bro Template/` (no code; its bro uses BroMakerLib), `ThunderstorePackage/`. `Scripts/` holds the build files synced to the repos on this build system (`python3 Scripts/src/broforce_tools/sync.py`, or `bt update-build-files` into the current repo) and the `bt` CLI, which sets up repos for the build system, creates projects from the templates, packages them for Thunderstore and installs Thunderstore packages into an r2modman profile. Mods ship as Thunderstore packages installed through r2modman.
 
-Setup, Unity Mod Manager, logs and debugging, multiplayer testing and Thunderstore releases are documented only in the [BroforceMods wiki](https://github.com/alexneargarder/BroforceMods/wiki); clone `https://github.com/alexneargarder/BroforceMods.wiki.git` to search it locally.
+Setup, Unity Mod Manager, logs and debugging, multiplayer testing and Thunderstore releases are documented in the [BroforceMods wiki](https://github.com/alexneargarder/BroforceMods/wiki); clone `https://github.com/alexneargarder/BroforceMods.wiki.git` to search it locally.
 
 ## Templates
 
@@ -10,21 +10,9 @@ Setup, Unity Mod Manager, logs and debugging, multiplayer testing and Thundersto
 - Before writing anything, `bt create` checks the template holds every placeholder in its type's `anchors` (and `rocketlib_anchors` with `-r`), and `bt init-thunderstore` checks `ThunderstorePackage/README.md` for `README_ANCHORS`; a miss exits 1 with nothing written, so a placeholder removed from a template comes out of that list too.
 - `bt create -r` inserts the RocketLib reference before the project file's `<Reference Include="UnityModManager">` line at that line's indentation, its `<HintPath>` at the next line's, and leaves a file already referencing RocketLib; keep that line in the Mod and Bro templates, with its child element on the next line.
 - A wardrobe's or JSON bro's placeholder images are listed in its type's `placeholder_files`, and `bt package` warns while a project still holds one unchanged; renaming or adding one changes that list.
-- Templates resolve references through `$(LibPath)` (default BroforceMods' `libs/`, which has no subfolders: put a new DLL directly in it) and `$(BroMakerLibPath)`. This repo's `libs/` is a copy no project references.
+- Templates resolve references through `$(LibPath)` (default BroforceMods' `libs/`, which has no subfolders: put a new DLL directly in it) and `$(BroMakerLibPath)`. This repo's `libs/` is a copy that `bt` points `LibPath` at only when no BroforceMods clone sits beside the repo.
 - Test a template change outside any real repo: with the live `bt` from `nix develop` in `Scripts/` (an installed `bt` uses its bundled templates), run `bt create -t <type> -n <name> -a <author> -o <absolute path of an existing empty dir> -y --no-thunderstore`, then `make <target> INSTALL=no LibPath=<this repo>/libs` there, adding `BroforcePath=<a UMM folder with BroMaker installed>` for a bro.
 - Install a mod built from source only through its build, never by copying a DLL by hand into `_ModContent/` or the game.
-
-## Ecosystem
-
-- **[Unity Mod Manager fork](https://github.com/alexneargarder/unity-mod-manager)**: the loader; RocketLib, BroMakerLib and mods using neither reference `UnityModManager.dll` directly.
-- **[RocketLib](https://github.com/Gorzontrok/RocketLib)**: shared library (menus, settings, custom triggers, fixes to the game's RPC handling, loggers, UI), on UnityModManager only.
-- **[Bro-Maker](https://github.com/Gorzontrok/Bro-Maker)** (BroMakerLib): framework for custom playable bros, on RocketLib; guides in its [wiki](https://github.com/Gorzontrok/Bro-Maker/wiki).
-- **[unity-inspector-mcp](https://github.com/alexneargarder/unity-inspector-mcp)**: MCP server for inspecting and controlling the running game, paired over TCP with BroforceMods' `Unity Inspector Mod`.
-- **[r2modmanPlus fork](https://github.com/alexneargarder/r2modmanPlus)**: the mod manager whose local Broforce profiles builds install into.
-- **[BroforceMods](https://github.com/alexneargarder/BroforceMods)**: mods laid out as `<Name>/<Name>/`, packages in `Releases/<Name>/`, reference DLLs in `libs/`.
-- **[Mods-Broforce](https://github.com/Gorzontrok/Mods-Broforce)**: its `make build` covers the ten projects importing `BroforceModBuild.targets` (SkipIntro, ExpendablesBrosInGame, FilteredBros, 007_Patch, DresserMod, AutoEnterPassword, OnlyPockettedSpecialAmmo, SearchLocalCampaignFaster, SmallerHUD, ShowAvatarFaceHugger); the rest don't import it, most keeping hardcoded references, and its top-level `RocketLib/` holds stale release zips, not RocketLib source.
-- **[CustomBros](https://github.com/Gorzontrok/CustomBros)**, **[VojkanBroforceMods](https://github.com/VojkanSE87/BroforceMods)**, **[BroforceOverhaulProject](https://github.com/Gorzontrok/BroforceOverhaulProject)**: other mod collections.
-- **[Broforce-Source](https://github.com/alexneargarder/Broforce-Source)**: `decompile.py` decompiles the game's `Assembly-CSharp.dll` from a local install into a C# source tree with folder docs and an IL dump. Mods compile against the copy in each repo's `libs/`. [Broforce-Docs](https://github.com/alexneargarder/Broforce-Docs) holds XML API docs for the game classes, which the script inlines into the tree by default.
 
 ## Logging
 
@@ -63,6 +51,7 @@ Setup, Unity Mod Manager, logs and debugging, multiplayer testing and Thundersto
 
 - Repo docs (`AGENTS.md` files, READMEs, tool descriptions, changelogs) state the current contract only: no other project's defects, transitional caveats or fixes in progress.
 - A change to a `bt` command, a flag or the build files' behavior updates the BroforceMods wiki's [`bt` page](https://github.com/alexneargarder/BroforceMods/wiki/Using-the-broforce-tools-Script) or [The-Build-System](https://github.com/alexneargarder/BroforceMods/wiki/The-Build-System) in the same change, except `bt stamp` and the `.build-stamp*.json` files, documented only in `bt stamp --help` and the `AGENTS.md` files under `Scripts/`.
+- A change to `bt`, the templates or the build files updates what `ONBOARDING.md` says about them in the same PR.
 
 ## Releases
 
