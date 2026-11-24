@@ -1,6 +1,7 @@
 """bt init-repo, and create seeding a repo new to the build system through the same path."""
 import json
 import os
+import subprocess
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from types import SimpleNamespace
@@ -10,7 +11,7 @@ from typer.testing import CliRunner
 
 from broforce_tools import sync
 from broforce_tools.cli import app
-from broforce_tools.templates import resolve_build_props
+from broforce_tools.templates import LICENSE_TEXT, resolve_build_props
 from conftest import run_bt
 
 runner = CliRunner()
@@ -340,3 +341,220 @@ class TestCreate:
         assert "--game-path applies only to a repo new to the build system" in result.output
         assert ("bt init-repo" in result.output) is not with_props
         assert (create_world.repo / "LocalBroforcePath.props").exists() is with_props
+
+
+LICENSE_LINE = "Created LICENSE (GPL-3.0)"
+
+
+def license_source() -> bytes:
+    return Path(LICENSE_TEXT).read_bytes()
+
+
+def create_type(type_name: str, *args):
+    return runner.invoke(app, ["create", "-t", type_name, "-n", "Fresh", "-a", "A", "-o", "TestRepo", "-y",
+                               "--no-thunderstore", *args])
+
+
+class TestLicense:
+    @pytest.mark.parametrize("name,expected", [
+        ("LICENSE", True), ("LICENSE.md", True), ("license.txt", True), ("Licence", True), ("COPYING", True),
+        ("LICENSE-MIT", True), ("UNLICENSE", True), ("README.md", False), ("MyLicense.txt", False),
+    ])
+    def test_detection(self, create_world, name, expected):
+        (create_world.repo / name).write_text("x")
+        result = init_repo(str(create_world.repo), "--game-path", str(create_world.tmp / "game"))
+        assert result.exit_code == 0, result.output
+        assert (LICENSE_LINE not in result.output) is expected
+        if expected:
+            assert (create_world.repo / name).read_text() == "x"
+        else:
+            assert (create_world.repo / "LICENSE").read_bytes() == license_source()
+
+    def test_a_licenses_folder_counts(self, create_world):
+        (create_world.repo / "LICENSES").mkdir()
+        result = init_repo(str(create_world.repo), "--game-path", str(create_world.tmp / "game"))
+        assert result.exit_code == 0, result.output
+        assert LICENSE_LINE not in result.output
+        assert not (create_world.repo / "LICENSE").exists()
+
+    def test_init_repo_writes_the_gpl_text(self, env):
+        result = init_repo(str(env.repo), "--game-path", str(env.tmp / "game"))
+        assert result.exit_code == 0, result.output
+        assert (env.repo / "LICENSE").read_bytes() == license_source()
+        assert result.output.count(LICENSE_LINE) == 1
+        assert "LICENSE" in next(line for line in result.output.splitlines() if "Wrote:" in line)
+
+    @pytest.mark.parametrize("existing", ["LICENSE.md", "license.txt", "COPYING", "LICENSES/"])
+    @pytest.mark.parametrize("command", ["init-repo", "create"])
+    def test_a_repo_with_a_license_is_left_as_it_is(self, create_world, command, existing):
+        repo = create_world.repo
+        if existing.endswith("/"):
+            (repo / existing).mkdir()
+            (repo / existing / "MIT.txt").write_text("mine")
+        else:
+            (repo / existing).write_text("mine")
+        result = (init_repo(str(repo), "--game-path", str(create_world.tmp / "game")) if command == "init-repo"
+                  else create_type("mod"))
+        assert result.exit_code == 0, result.output
+        assert not (repo / "LICENSE").exists()
+        assert LICENSE_LINE not in result.output
+        kept = repo / existing / "MIT.txt" if existing.endswith("/") else repo / existing
+        assert kept.read_text() == "mine"
+
+    def test_init_repo_lists_an_existing_license_as_left_as_it_was(self, create_world):
+        (create_world.repo / "COPYING").write_text("mine")
+        result = init_repo(str(create_world.repo), "--game-path", str(create_world.tmp / "game"))
+        assert result.exit_code == 0, result.output
+        kept = next(line for line in result.output.splitlines() if "Left as they were:" in line)
+        assert "COPYING" in kept
+        assert "LICENSE" not in next(line for line in result.output.splitlines() if "Wrote:" in line)
+
+    def test_init_repo_no_license_lists_no_license(self, create_world):
+        (create_world.repo / "COPYING").write_text("mine")
+        result = init_repo(str(create_world.repo), "--game-path", str(create_world.tmp / "game"), "--no-license")
+        assert result.exit_code == 0, result.output
+        assert "COPYING" not in next(line for line in result.output.splitlines() if "Left as they were:" in line)
+
+    @pytest.mark.parametrize("name", ["LicenseTool", "copying-tool", "Unlicensed"])
+    def test_a_project_named_like_a_license_still_gets_the_license(self, create_world, name):
+        result = runner.invoke(app, ["create", "-t", "mod", "-n", name, "-a", "A", "-o", "TestRepo", "-y",
+                                     "--no-thunderstore"])
+        assert result.exit_code == 0, result.output
+        assert (create_world.repo / name).is_dir()
+        assert (create_world.repo / "LICENSE").read_bytes() == license_source()
+
+    def test_init_repo_no_license_writes_nothing(self, env):
+        result = init_repo(str(env.repo), "--game-path", str(env.tmp / "game"), "--no-license")
+        assert result.exit_code == 0, result.output
+        assert not (env.repo / "LICENSE").exists()
+        assert LICENSE_LINE not in result.output
+
+    def test_create_no_license_writes_nothing(self, create_world):
+        result = create_type("mod", "--no-license")
+        assert result.exit_code == 0, result.output
+        assert not (create_world.repo / "LICENSE").exists()
+        assert LICENSE_LINE not in result.output
+
+    def test_a_create_that_seeds_writes_it_once(self, create_world):
+        result = create_type("mod")
+        assert result.exit_code == 0, result.output
+        assert "Copied Scripts/BroforceModBuild.targets" in result.output
+        assert (create_world.repo / "LICENSE").read_bytes() == license_source()
+        assert result.output.count(LICENSE_LINE) == 1
+
+    @pytest.mark.parametrize("type_name", ["wardrobe", "json-bro"])
+    def test_create_without_code_writes_it(self, create_world, type_name):
+        result = create_type(type_name)
+        assert result.exit_code == 0, result.output
+        assert (create_world.repo / "LICENSE").read_bytes() == license_source()
+        assert result.output.count(LICENSE_LINE) == 1
+
+    def test_a_create_failing_its_anchor_check_writes_none(self, create_world, monkeypatch):
+        monkeypatch.setattr("broforce_tools.cli.missing_anchors", lambda *args: ["AUTHOR_NAME"])
+        result = create_type("mod")
+        assert result.exit_code == 1
+        assert "missing the anchor 'AUTHOR_NAME'" in result.output
+        assert not (create_world.repo / "LICENSE").exists()
+
+
+USER_NAME, USER_EMAIL = "Me", "me@example.com"
+
+
+@pytest.fixture
+def git_env(create_world, monkeypatch):
+    """git reading only an empty global config under tmp, with no identity from the environment."""
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(create_world.tmp / "gitconfig"))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    for var in ("GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL", "EMAIL",
+                "GIT_DIR", "GIT_WORK_TREE"):
+        monkeypatch.delenv(var, raising=False)
+    return create_world
+
+
+def git(repo: Path, *args: str) -> None:
+    subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True)
+
+
+def set_identity(name=USER_NAME, email=USER_EMAIL) -> None:
+    for key, value in (("user.name", name), ("user.email", email)):
+        if value:
+            subprocess.run(["git", "config", "--global", key, value], check=True)
+
+
+def commit_as(repo: Path, name: str, email: str) -> None:
+    git(repo, "-c", "user.name=Committer", "-c", "user.email=committer@example.com",
+        "commit", "--allow-empty", "-q", "-m", "c", "--author", f"{name} <{email}>")
+
+
+def run_license_command(world, command: str):
+    if command == "init-repo":
+        return init_repo(str(world.repo), "--game-path", str(world.tmp / "game"))
+    return create_type("mod")
+
+
+def skipped_line(repo: Path, author: str) -> str:
+    return f"No LICENSE written: {repo} has commits by {author}, so its code isn't all yours to license."
+
+
+@pytest.mark.parametrize("command", ["init-repo", "create"])
+class TestLicenseInARepoWithOtherAuthors:
+    def test_a_commit_by_another_author_writes_none(self, git_env, command):
+        set_identity()
+        git(git_env.repo, "init", "-q")
+        commit_as(git_env.repo, USER_NAME, USER_EMAIL)
+        commit_as(git_env.repo, "Someone Else", "else@example.com")
+        result = run_license_command(git_env, command)
+        assert result.exit_code == 0, result.output
+        assert not (git_env.repo / "LICENSE").exists()
+        assert LICENSE_LINE not in result.output
+        assert result.output.count(skipped_line(git_env.repo, "Someone Else")) == 1
+        if command == "init-repo":
+            for label in ("Wrote:", "Left as they were:"):
+                assert "LICENSE" not in next(line for line in result.output.splitlines() if label in line)
+
+    @pytest.mark.parametrize("name,email", [(USER_NAME, "other@example.com"), ("Old Name", USER_EMAIL.upper())],
+                             ids=["name", "email"])
+    def test_only_the_users_commits_write_it(self, git_env, command, name, email):
+        set_identity()
+        git(git_env.repo, "init", "-q")
+        commit_as(git_env.repo, name, email)
+        result = run_license_command(git_env, command)
+        assert result.exit_code == 0, result.output
+        assert (git_env.repo / "LICENSE").read_bytes() == license_source()
+        assert result.output.count(LICENSE_LINE) == 1
+
+    def test_a_repo_with_no_commits_writes_it(self, git_env, command):
+        git(git_env.repo, "init", "-q")
+        result = run_license_command(git_env, command)
+        assert result.exit_code == 0, result.output
+        assert (git_env.repo / "LICENSE").read_bytes() == license_source()
+
+    def test_a_folder_that_is_not_a_git_repo_writes_it(self, git_env, command):
+        result = run_license_command(git_env, command)
+        assert result.exit_code == 0, result.output
+        assert (git_env.repo / "LICENSE").read_bytes() == license_source()
+
+    def test_a_folder_inside_another_repo_writes_it(self, git_env, command):
+        git(git_env.repos, "init", "-q")
+        commit_as(git_env.repos, "Someone Else", "else@example.com")
+        result = run_license_command(git_env, command)
+        assert result.exit_code == 0, result.output
+        assert (git_env.repo / "LICENSE").read_bytes() == license_source()
+
+    def test_with_no_identity_configured_a_commit_writes_none(self, git_env, command):
+        git(git_env.repo, "init", "-q")
+        commit_as(git_env.repo, USER_NAME, USER_EMAIL)
+        result = run_license_command(git_env, command)
+        assert result.exit_code == 0, result.output
+        assert not (git_env.repo / "LICENSE").exists()
+        assert skipped_line(git_env.repo, USER_NAME) in result.output
+
+    def test_no_license_prints_no_note(self, git_env, command):
+        git(git_env.repo, "init", "-q")
+        commit_as(git_env.repo, "Someone Else", "else@example.com")
+        args = ("--no-license",)
+        result = (init_repo(str(git_env.repo), "--game-path", str(git_env.tmp / "game"), *args)
+                  if command == "init-repo" else create_type("mod", *args))
+        assert result.exit_code == 0, result.output
+        assert not (git_env.repo / "LICENSE").exists()
+        assert "No LICENSE written" not in result.output

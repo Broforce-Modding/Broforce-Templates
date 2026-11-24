@@ -100,12 +100,12 @@ class TestInitRepo:
         calls = record("init_repo")
         result = menu(("select", "init-repo"), ("text", f"  {tmp_path / 'New'}  "))
         assert result.exit_code == 0, result.output
-        assert calls == [{"path": str(tmp_path / "New"), "game_path": None}]
+        assert calls == [{"path": str(tmp_path / "New"), "game_path": None, "no_license": False}]
 
     def test_empty_folder_means_the_cwd(self, menu, record):
         calls = record("init_repo")
         menu(("select", "init-repo"), ("text", ""))
-        assert calls == [{"path": None, "game_path": None}]
+        assert calls == [{"path": None, "game_path": None, "no_license": False}]
 
     def test_asks_the_game_path_only_when_init_repo_would(self, menu, bt_env, tmp_path):
         target = tmp_path / "Fresh"

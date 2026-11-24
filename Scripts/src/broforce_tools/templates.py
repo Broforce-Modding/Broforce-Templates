@@ -72,6 +72,11 @@ def write_default_gitignore(repo_path: str) -> list[str]:
     return missing
 
 
+LICENSE_NAME = 'LICENSE'
+DEFAULT_LICENSE_ID = 'GPL-3.0'
+LICENSE_TEXT = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'gpl-3.0.txt')
+
+
 def ensure_local_props_ignored(repo_path: str) -> bool:
     try:
         result = subprocess.run(

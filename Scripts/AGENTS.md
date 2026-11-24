@@ -91,6 +91,7 @@ The five canonical build files are `Scripts/BroforceModBuild.targets`, `Scripts/
 ## bt packaging
 
 - `setup.py`'s `build_py` copies the five template folders (`TEMPLATE_DIRS`) and the five build files into `src/broforce_tools/templates/`. It loads `sync.py` by file path for the build-file list, so the package's `__init__.py` (which needs `typer` and `questionary`) never runs at build time. A non-Python file ships only when `[tool.setuptools.package-data]` names it; dotfiles such as `templates/.editorconfig` need naming explicitly.
+- `src/broforce_tools/gpl-3.0.txt` is gnu.org's GPL-3.0 text, which `bt` writes as a repo's `LICENSE`; the root `LICENSE` is that text, byte for byte, followed by the template permission, and a test checks it.
 - The flake's `bt` sets `BROFORCE_TEMPLATES_DIR` to that bundle, so an installed `bt` never reads the live checkout. `nix develop` in `Scripts/` gives a `bt` running the live source; after `nix build .`, delete the `result` link.
 - Project and repo names in the completions come from the hidden `bt __complete <mode>`.
 

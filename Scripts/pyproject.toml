@@ -24,7 +24,7 @@ build-backend = "setuptools.build_meta"
 where = ["src"]
 
 [tool.setuptools.package-data]
-broforce_tools = ["templates/**/*", "templates/.editorconfig", "compat_runner.cs"]
+broforce_tools = ["templates/**/*", "templates/.editorconfig", "compat_runner.cs", "gpl-3.0.txt"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

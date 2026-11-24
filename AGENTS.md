@@ -12,6 +12,7 @@ Setup, Unity Mod Manager, logs and debugging, multiplayer testing and Thundersto
 - A wardrobe's or JSON bro's placeholder images are listed in its type's `placeholder_files`, and `bt package` warns while a project still holds one unchanged; renaming or adding one changes that list.
 - Templates resolve references through `$(LibPath)` (default BroforceMods' `libs/`, which has no subfolders: put a new DLL directly in it) and `$(BroMakerLibPath)`. This repo's `libs/` is a copy that `bt` points `LibPath` at only when no BroforceMods clone sits beside the repo.
 - Test a template change outside any real repo: with the live `bt` from `nix develop` in `Scripts/` (an installed `bt` uses its bundled templates), run `bt create -t <type> -n <name> -a <author> -o <absolute path of an existing empty dir> -y --no-thunderstore`, then `make <target> INSTALL=no LibPath=<this repo>/libs` there, adding `BroforcePath=<a UMM folder with BroMaker installed>` for a bro.
+- The additional permission at the end of the root `LICENSE`, after the GPL-3.0 text, lists the files `bt` copies or writes into a repo, apart from the `LICENSE` it writes, and names the template parts that aren't the copyright holder's own work: a change that adds, renames or removes such a part, or such a file, updates it.
 - Install a mod built from source only through its build, never by copying a DLL by hand into `_ModContent/` or the game.
 
 ## Logging

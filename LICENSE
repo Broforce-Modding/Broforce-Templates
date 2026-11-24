@@ -672,3 +672,27 @@ may consider it more useful to permit linking proprietary applications with
 the library.  If this is what you want to do, use the GNU Lesser General
 Public License instead of this License.  But first, please read
 <https://www.gnu.org/licenses/why-not-lgpl.html>.
+
+Additional permission for template files
+
+This is an additional permission under section 7 of the GNU General Public License version 3, the license of Broforce-Templates given above.
+
+The copyright holder of Broforce-Templates gives anyone permission to use, copy, modify and distribute the files listed under Covered files, and works based on them, under any license they choose and without the conditions of the GNU General Public License.
+
+Paths are the files' paths in Broforce-Templates, and in a project "bt create" made, the template's name ("Bro Template", "JSON Bro Template", and "BroTemplate" in file names, which keeps only the name's letters, digits and underscores, with an underscore added before a leading digit) becomes the project's name.
+
+Covered files
+
+These are the files bt copies or writes into a repository, apart from the "LICENSE" file bt writes, which holds only the GNU General Public License text above:
+
+  - the template projects "bt create" copies: "Bro Template/", "Mod Template/", "Wardrobe Template/" and "JSON Bro Template/"
+  - "ThunderstorePackage/README.md" and "ThunderstorePackage/icon.png", which "bt create" and "bt init-thunderstore" copy into a project's release folder
+  - the build files "bt init-repo", "bt create" and "bt update-build-files" copy: "Scripts/BroforceModBuild.targets", "Scripts/Makefile.common", "Scripts/BroforceMods.DotSettings", "Scripts/LocalBroforcePath.example.props" and ".editorconfig"
+  - the files bt generates in a repository: the "Makefile", the lines it adds to ".gitignore", "LocalBroforcePath.props", "Changelog.md" and the Thunderstore "manifest.json"
+
+Not covered
+
+This permission covers only the copyright holder's own work. It does not cover:
+
+  - the placeholder sprites "sprite.png", "avatar.png", "cutscene.png", "gunSprite.png" and "special.png" in "Bro Template/Bro Template/_ModContent/" and in "JSON Bro Template/", ten files in all, which are Broforce's own art
+  - the "StartCustomMelee", "AnimateCustomMelee" and "RunCustomMeleeMovement" methods in "Bro Template/Bro Template/BroTemplate.cs", which follow the game's code

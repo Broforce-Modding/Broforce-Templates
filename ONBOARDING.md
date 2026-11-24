@@ -85,9 +85,11 @@ The flags for each `bt` command below are on the BroforceMods wiki's [Using the 
    bt init-repo <parent>/<repo>
    ```
 
-   It works on a new folder, a repo you already have or a fork, and creates the folder if it doesn't exist. It adds the shared build files under `Scripts/` and at the repo root, a `Makefile`, the `.gitignore` lines the build needs and `LocalBroforcePath.props`, which points the build at your r2modman profile's `UMM` folder. It never overwrites a file that's already there. It doesn't run `git init`, create a project or add a license, so run `git init` yourself in a new folder. To build into a profile other than Default, pass that profile's `UMM` folder with `--game-path`. If `bt`'s `repos_parent`, the folder it looks for your repos in, isn't set yet, it sets it to `<parent>`.
+   It works on a new folder, a repo you already have or a fork, and creates the folder if it doesn't exist. It adds the shared build files under `Scripts/` and at the repo root, a `Makefile`, the `.gitignore` lines the build needs and `LocalBroforcePath.props`, which points the build at your r2modman profile's `UMM` folder. It never overwrites a file that's already there. It doesn't run `git init` or create a project, so run `git init` yourself in a new folder. To build into a profile other than Default, pass that profile's `UMM` folder with `--game-path`. If `bt`'s `repos_parent`, the folder it looks for your repos in, isn't set yet, it sets it to `<parent>`.
 
-   If you publish your repo, add a `LICENSE` file so others know whether they can reuse your code. Check a repo's license before you copy its code into your mod, since it sets the terms for using that code.
+   When the repo doesn't have a license file, `bt init-repo` also adds a `LICENSE` with the GPL-3.0 text, and `bt create` does the same. Neither touches a repo that already has one, `bt` leaves the `LICENSE` out by itself in a repo with commits by anyone else, such as a fork, and `--no-license` on either command skips it. The permission at the end of [Broforce-Templates' `LICENSE`](https://github.com/alexneargarder/Broforce-Templates/blob/master/LICENSE) lets your repo use any license for the files `bt` adds to it, apart from the parts it leaves out. If you want a different license, pass `--no-license` (or replace the `LICENSE`) and add your own.
+
+   Check a repo's license before you copy its code into your mod, since it sets the terms for using that code.
 
 6. Check the setup from inside your repo before you build anything:
 

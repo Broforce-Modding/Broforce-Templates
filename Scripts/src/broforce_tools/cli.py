@@ -44,6 +44,9 @@ from .project import (
     repos_for_named_lookup,
 )
 from .templates import (
+    DEFAULT_LICENSE_ID,
+    LICENSE_NAME,
+    LICENSE_TEXT,
     LOCAL_PROPS_NAME,
     TemplateAnchorError,
     add_rocketlib_reference,
@@ -295,6 +298,12 @@ def select_projects_interactive(
         return []
 
 
+_LICENSE_NAME_PREFIXES = ('license', 'licence', 'copying', 'unlicense')
+
+NO_LICENSE_HELP = ("Skip the license in any repo. By default a repo with no LICENSE*, LICENCE*, COPYING* or "
+                   "UNLICENSE* entry, in any case, at its root gets a GPL-3.0 LICENSE, and one with commits by "
+                   "other authors is skipped by itself")
+
 _PROJECT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._-]*$")
 
 _MAKEFILE_COMMON_TARGETS = frozenset({
@@ -410,9 +419,55 @@ def _local_props_text(repo_path: str, broforce_path: str, template_dir: str, rep
         raise typer.Exit(1)
 
 
+def _license_entry(repo_path: str) -> Optional[str]:
+    """The first entry at the repo's root, file or folder, named like a license; None when there is none."""
+    return next((name for name in sorted(os.listdir(repo_path))
+                 if name.lower().startswith(_LICENSE_NAME_PREFIXES)), None)
+
+
+def _other_author(repo_path: str) -> Optional[str]:
+    """An author of a commit reachable from HEAD matching neither git's user.name nor user.email, or None when
+    every commit is the user's or repo_path isn't the top level of a git repo."""
+    def git(*args: str) -> Optional[str]:
+        try:
+            result = subprocess.run(['git', '-C', repo_path, *args], capture_output=True, text=True,
+                                    encoding='utf-8', errors='replace', timeout=30)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        return result.stdout if result.returncode == 0 else None
+
+    def normalized(path: str) -> str:
+        return os.path.normcase(os.path.realpath(path))
+
+    toplevel = git('rev-parse', '--show-toplevel')
+    if toplevel is None or normalized(toplevel.strip()) != normalized(repo_path):
+        return None
+    name = (git('config', 'user.name') or '').strip()
+    email = (git('config', 'user.email') or '').strip().lower()
+    for line in (git('log', '--no-show-signature', '--format=%an%x00%ae') or '').splitlines():
+        author, _, author_email = line.partition('\0')
+        if not ((name and author == name) or (email and author_email.lower() == email)):
+            return author
+    return None
+
+
+def _write_license(repo_path: str, other_author: Optional[str]) -> bool:
+    """Write the bundled GPL-3.0 text as repo_path's LICENSE, or with other_author say why none is written;
+    return whether it was written."""
+    if other_author is not None:
+        print(f"{Colors.WARNING}No {LICENSE_NAME} written: {repo_path} has commits by {other_author}, "
+              f"so its code isn't all yours to license.{Colors.ENDC}")
+        return False
+    copy_file(LICENSE_TEXT, os.path.join(repo_path, LICENSE_NAME))
+    print(f"{Colors.GREEN}Created {LICENSE_NAME} ({DEFAULT_LICENSE_ID}){Colors.ENDC}")
+    return True
+
+
 def _seed_build_system(repo_path: str, repo_name: str, template_dir: str, repos_parent: str,
-                       game_path: Optional[str] = None, ask_game_path: bool = False) -> SeedResult:
-    """Seed a repo with the synced files, a Makefile, the default .gitignore lines and LocalBroforcePath.props.
+                       game_path: Optional[str] = None, ask_game_path: bool = False,
+                       write_license: bool = False) -> SeedResult:
+    """Seed a repo with the synced files, a Makefile, the default .gitignore lines, LocalBroforcePath.props,
+    and with write_license the GPL-3.0 LICENSE when the repo has no license file and no other author's commits.
 
     The props are written only when a BroforcePath is found: game_path, the Default profile, or with
     ask_game_path the user's answer. No existing file is overwritten.
@@ -474,6 +529,13 @@ def _seed_build_system(repo_path: str, repo_name: str, template_dir: str, repos_
             print(f"{Colors.WARNING}Warning: LibPath {lib_path} does not exist, so the build will warn BRO0003. "
                   f"Clone BroforceMods beside this repo, or set LibPath in {LOCAL_PROPS_NAME} to the libs folder "
                   f"of a BroforceMods or Broforce-Templates clone.{Colors.ENDC}")
+
+    if write_license:
+        existing_license = _license_entry(repo_path)
+        if existing_license:
+            result.kept.append(existing_license)
+        elif _write_license(repo_path, _other_author(repo_path)):
+            result.written.append(LICENSE_NAME)
 
     print(f"{Colors.CYAN}Run bt doctor in {repo_path} to check that it is set up to build.{Colors.ENDC}")
     return result
@@ -542,6 +604,7 @@ def do_create_project(
     no_thunderstore: bool = False,
     with_rocketlib: bool = False,
     game_path: Optional[str] = None,
+    no_license: bool = False,
 ) -> None:
     """Create a new project from templates."""
     template_dir = get_templates_dir()
@@ -780,6 +843,9 @@ def do_create_project(
             print(f'{Colors.CYAN}To write {LOCAL_PROPS_NAME} here: bt init-repo "{output_repo_path}" '
                   f'--game-path <the game\'s UMM folder>{Colors.ENDC}')
 
+    write_license = not no_license and _license_entry(output_repo_path) is None
+    license_author = _other_author(output_repo_path) if write_license else None
+
     try:
         os.makedirs(newReleaseFolder, exist_ok=True)
         copyanything(templatePath, newRepoPath, exclude_built=True)
@@ -824,6 +890,9 @@ def do_create_project(
 
         with open(changelogPath, 'w', encoding='utf-8') as changelogFile:
             changelogFile.write(changelogContent)
+
+        if write_license:
+            _write_license(output_repo_path, license_author)
 
         print(f"\n{Colors.GREEN}{Colors.BOLD}Success! Created new {template_type} '{newName}'{Colors.ENDC}")
         if output_repo:
@@ -1083,7 +1152,7 @@ def _ask(answer):
 
 def _menu_init_repo() -> None:
     path = _ask(prompts.text("Repo folder:", "Run: bt init-repo [<path>].", default=os.getcwd()))
-    init_repo(path=path.strip() or None, game_path=None)
+    init_repo(path=path.strip() or None, game_path=None, no_license=False)
 
 
 def _menu_update_build_files() -> None:
@@ -1134,10 +1203,12 @@ def create(
     no_thunderstore: bool = typer.Option(False, "--no-thunderstore", help="Skip Thunderstore metadata setup"),
     with_rocketlib: bool = typer.Option(False, "--with-rocketlib", "-r", help="Add RocketLib dependency"),
     game_path: Optional[str] = typer.Option(None, "--game-path", help="BroforcePath for the LocalBroforcePath.props a repo new to the build system gets: the game's UMM folder (default: r2modman's Default profile, when it exists)"),
+    no_license: bool = typer.Option(False, "--no-license", help=NO_LICENSE_HELP),
 ):
-    """Create a new project from templates."""
+    """Create a new project from templates, giving a repo with no license file and no other author's commits the GPL-3.0 LICENSE."""
     init_colors()
-    do_create_project(type, name, author, output_repo, non_interactive, no_thunderstore, with_rocketlib, game_path)
+    do_create_project(type, name, author, output_repo, non_interactive, no_thunderstore, with_rocketlib, game_path,
+                      no_license)
 
 
 @app.command("init-thunderstore")
@@ -1546,8 +1617,9 @@ def _init_repo_config(repo_path: str, repos_parent: str, set_repos_parent: bool)
 def init_repo(
     path: Optional[str] = typer.Argument(None, help="The repo folder (default: the current folder); created if missing"),
     game_path: Optional[str] = typer.Option(None, "--game-path", help="BroforcePath for LocalBroforcePath.props: the game's UMM folder (default: r2modman's Default profile, else a prompt)"),
+    no_license: bool = typer.Option(False, "--no-license", help=NO_LICENSE_HELP),
 ):
-    """Set up a repo for the build system: shared build files, Makefile, .gitignore, LocalBroforcePath.props, and bt's config."""
+    """Set up a repo for the build system: shared build files, Makefile, .gitignore, LocalBroforcePath.props, a GPL-3.0 LICENSE when the repo has no license file and no other author's commits, and bt's config."""
     init_colors()
     repo_path = os.path.abspath(os.path.expanduser(path or os.getcwd()))
     try:
@@ -1559,7 +1631,7 @@ def init_repo(
     repos_parent = os.path.dirname(repo_path) if set_repos_parent else str(get_repos_parent())
 
     result = _seed_build_system(repo_path, os.path.basename(repo_path), template_dir, repos_parent,
-                                game_path, ask_game_path=True)
+                                game_path, ask_game_path=True, write_license=not no_license)
     print(f"\n{Colors.CYAN}Set up {repo_path}{Colors.ENDC}")
     print(f"  Wrote: {', '.join(result.written) or 'nothing'}")
     print(f"  Left as they were: {', '.join(result.kept) or 'nothing'}")

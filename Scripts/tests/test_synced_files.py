@@ -4,7 +4,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from broforce_tools import cli, sync
+from broforce_tools import cli, sync, templates
 
 SCRIPTS = Path(__file__).parent.parent
 REPO_ROOT = SCRIPTS.parent
@@ -64,6 +64,16 @@ def test_the_bundle_holds_every_synced_file_at_its_templates_path(tmp_path, monk
     bundle = tmp_path / 'src' / 'broforce_tools' / 'templates'
     for f in sync.SYNCED_FILES + (extra,):
         assert (bundle / f.templates).read_bytes() == (REPO_ROOT / f.templates).read_bytes(), f.templates
+
+
+def test_the_package_ships_the_gpl_text():
+    pyproject = (SCRIPTS / 'pyproject.toml').read_text(encoding='utf-8')
+    assert '"gpl-3.0.txt"' in pyproject
+    assert Path(templates.LICENSE_TEXT).is_file()
+
+
+def test_the_root_license_starts_with_the_gpl_text():
+    assert (REPO_ROOT / 'LICENSE').read_bytes().startswith(Path(templates.LICENSE_TEXT).read_bytes())
 
 
 def test_setup_py_loads_the_file_list_without_importing_the_package():

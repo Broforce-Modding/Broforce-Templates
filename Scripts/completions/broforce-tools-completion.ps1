@@ -80,7 +80,7 @@ function _bt_complete {
                 _bt_complete_paths $wordToComplete
             } elseif ($wordToComplete -like '-*') {
                 $flags = @('-t', '--type', '-n', '--name', '-a', '--author', '-o', '--output-repo',
-                           '-r', '--with-rocketlib', '-y', '--non-interactive', '--no-thunderstore', '--game-path', '--help', '-h')
+                           '-r', '--with-rocketlib', '-y', '--non-interactive', '--no-thunderstore', '--game-path', '--no-license', '--help', '-h')
                 _bt_complete_list $flags $wordToComplete 'ParameterName'
             }
         }
@@ -141,7 +141,7 @@ function _bt_complete {
         }
         'init-repo' {
             if ($wordToComplete -like '-*') {
-                _bt_complete_list @('--game-path', '--help', '-h') $wordToComplete 'ParameterName'
+                _bt_complete_list @('--game-path', '--no-license', '--help', '-h') $wordToComplete 'ParameterName'
             } else {
                 _bt_complete_paths $wordToComplete
             }

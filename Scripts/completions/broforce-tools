@@ -35,7 +35,7 @@ _broforce_tools_completions()
                 local IFS=$'\n'
                 COMPREPLY=($(compgen -d -- "$cur"))
             elif [[ "$cur" == -* ]]; then
-                COMPREPLY=($(compgen -W "-t --type -n --name -a --author -o --output-repo -r --with-rocketlib -y --non-interactive --no-thunderstore --game-path --help -h" -- "$cur"))
+                COMPREPLY=($(compgen -W "-t --type -n --name -a --author -o --output-repo -r --with-rocketlib -y --non-interactive --no-thunderstore --game-path --no-license --help -h" -- "$cur"))
             fi
             ;;
         init-thunderstore)
@@ -98,7 +98,7 @@ _broforce_tools_completions()
             ;;
         init-repo)
             if [[ "$cur" == -* ]]; then
-                COMPREPLY=($(compgen -W "--game-path --help -h" -- "$cur"))
+                COMPREPLY=($(compgen -W "--game-path --no-license --help -h" -- "$cur"))
             else
                 compopt -o filenames 2>/dev/null
                 local IFS=$'\n'

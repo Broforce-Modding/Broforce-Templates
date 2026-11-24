@@ -245,7 +245,7 @@ class TestCreateSeedsBuildSystem:
         _create("-t", "mod", "-n", "TestMod")
         result = runner.invoke(app, ["init-thunderstore", "TestMod", "-y", "-n", "TestAuthor", "-d", "d"])
         assert result.exit_code == 0, result.output
-        for rel, _ in SHARED_FILES + [("Releases/TestMod/icon.png", None)]:
+        for rel, _ in SHARED_FILES + [("Releases/TestMod/icon.png", None), ("LICENSE", None)]:
             assert (bundle_env["repo"] / rel).stat().st_mode & stat.S_IWUSR, rel
 
     def test_existing_makefile_and_files_are_kept(self, bundle_env):
@@ -390,6 +390,7 @@ class TestCreateDriftWarning:
                         ignore=shutil.ignore_patterns("bin", "obj"))
         (templates / "Scripts").mkdir()
         (templates / "Scripts" / "BroforceModBuild.targets").write_text("<Project/>")
+        shutil.copyfile(os.path.join(create_env["templates_dir"], "LICENSE"), templates / "LICENSE")
         monkeypatch.setenv("BROFORCE_TEMPLATES_DIR", str(templates))
         result = runner.invoke(app, ["create", "-t", "mod", "-n", "TestMod", "-a", "TestAuthor",
                                      "-o", "Broforce-Templates", "-y", "--no-thunderstore"])
