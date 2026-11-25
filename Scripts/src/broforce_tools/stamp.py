@@ -282,7 +282,16 @@ def _locked(lock_path: Path):
             lock_wait(LOCK_POLL)
 
 
+def _stat(path: Path) -> os.stat_result:
+    try:
+        return os.stat(path)
+    except OSError as e:
+        raise StampError(f"cannot read: {e.strerror or e}")
+
+
 def remap_stamp_file(path: Path, resolver: Resolver) -> Optional[Remap]:
+    # A read can move the access time, so the times come from before it
+    times = _stat(path)
     data = read_stamp_bytes(path)
     if remapped_bytes(data, path, resolver) is None:
         return None
@@ -291,10 +300,9 @@ def remap_stamp_file(path: Path, resolver: Resolver) -> Optional[Remap]:
     except OSError as e:
         raise StampError(f"cannot open {install_lock_path(path)}: {e.strerror or e}")
     try:
-        try:
-            times = os.stat(path)
-        except OSError as e:
-            raise StampError(f"cannot read: {e.strerror or e}")
+        current = _stat(path)
+        if (current.st_ino, current.st_mtime_ns, current.st_size) != (times.st_ino, times.st_mtime_ns, times.st_size):
+            times = current
         data = read_stamp_bytes(path)
         result = remapped_bytes(data, path, resolver)
         if result is None:

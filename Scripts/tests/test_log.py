@@ -1,14 +1,18 @@
 """bt log: Unity Mod Manager's Log.txt, printed and followed by name."""
+import errno
+import io
 import os
+import subprocess
 import sys
 from pathlib import Path
 
 import pytest
 from typer.testing import CliRunner
 
-from broforce_tools import umm_log
+from broforce_tools import cli, r2modman, umm_log
+from broforce_tools.thunderstore import is_closed_pipe
 from broforce_tools.cli import app
-from conftest import run_bt
+from conftest import SRC_DIR, WINDOWS, fake_platform, run_bt
 
 runner = CliRunner()
 
@@ -34,6 +38,7 @@ def env(tmp_path, monkeypatch):
     (repo / "LocalBroforcePath.props").write_text(
         f"<Project><PropertyGroup><BroforcePath>{game}</BroforcePath></PropertyGroup></Project>", encoding="utf-8")
     monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
     monkeypatch.setenv("APPDATA", str(tmp_path / "appdata"))
     monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
     monkeypatch.delenv("BroforcePath", raising=False)
@@ -45,6 +50,7 @@ def env(tmp_path, monkeypatch):
     e = Env()
     e.tmp, e.home, e.cwd = tmp_path, home, cwd
     e.log = game / "Core" / "Log.txt"
+    e.root = (tmp_path / "appdata" if WINDOWS else home / ".config") / "r2modmanPlus-local" / "Broforce"
     return e
 
 
@@ -100,7 +106,7 @@ class TestPrint:
 
     def test_profile_without_props_reads_that_profiles_log_under_the_standard_root(self, env):
         (env.cwd.parent / "LocalBroforcePath.props").unlink()
-        log = env.home / ".config" / "r2modmanPlus-local" / "Broforce" / "profiles" / "Work" / "UMM" / "Core" / "Log.txt"
+        log = env.root / "profiles" / "Work" / "UMM" / "Core" / "Log.txt"
         write_log(log, ["[Manager] work profile"])
         result = bt_log("--profile", "Work")
         assert result.exit_code == 0, result.output
@@ -110,13 +116,14 @@ class TestPrint:
         (env.cwd.parent / "LocalBroforcePath.props").write_text(
             f"<Project><PropertyGroup><BroforcePath>{env.tmp / 'steam' / 'Broforce'}</BroforcePath>"
             "</PropertyGroup></Project>", encoding="utf-8")
-        log = env.home / ".config" / "r2modmanPlus-local" / "Broforce" / "profiles" / "Work" / "UMM" / "Core" / "Log.txt"
+        log = env.root / "profiles" / "Work" / "UMM" / "Core" / "Log.txt"
         write_log(log, ["[Manager] work profile"])
         result = bt_log("--profile", "Work")
         assert result.exit_code == 0, result.output
         assert result.stdout.splitlines() == ["[Manager] work profile"]
 
     def test_profile_follows_xdg_config_home(self, env, monkeypatch):
+        monkeypatch.setattr(r2modman, "is_windows", lambda: False)
         (env.cwd.parent / "LocalBroforcePath.props").unlink()
         xdg = env.tmp / "xdg"
         monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg))
@@ -156,6 +163,16 @@ class TestPrint:
         assert result.stdout.splitlines() == [
             f"Error: no UMM log at {log}; that profile has no Unity Mod Manager "
             f"({log.parent / 'UnityModManager.dll'} does not exist): bt install UMM-UMM --profile Other"]
+
+    @pytest.mark.parametrize("windows, quoted", [(True, '"Other Profile"'), (False, "'Other Profile'")],
+                             ids=["windows", "posix"])
+    def test_the_install_hint_quotes_a_profile_name_for_the_platforms_shell(self, env, monkeypatch, windows, quoted):
+        fake_platform(monkeypatch, windows)
+        log = env.log.parent.parent.parent.parent / "Other Profile" / "UMM" / "Core" / "Log.txt"
+        log.parent.parent.parent.mkdir(parents=True)
+        result = bt_log("--profile", "Other Profile")
+        assert result.exit_code == 1
+        assert result.stdout.splitlines()[0].endswith(f"does not exist): bt install UMM-UMM --profile {quoted}")
 
     def test_a_missing_log_outside_a_profile_names_only_the_path(self, env):
         game = env.tmp / "steam" / "Broforce"
@@ -209,7 +226,7 @@ class TestPrint:
     def test_no_props_broforce_path_reads_the_default_profile_under_the_standard_root(self, env):
         (env.cwd.parent / "LocalBroforcePath.props").write_text(
             "<Project><PropertyGroup><LibPath>/libs</LibPath></PropertyGroup></Project>", encoding="utf-8")
-        log = env.home / ".config" / "r2modmanPlus-local" / "Broforce" / "profiles" / "Default" / "UMM" / "Core" / "Log.txt"
+        log = env.root / "profiles" / "Default" / "UMM" / "Core" / "Log.txt"
         write_log(log, ["[Manager] default profile"])
         write_log(env.home / ".steam" / "steam" / "steamapps" / "common" / "Broforce" / "Core" / "Log.txt",
                   ["[Manager] steam folder"])
@@ -219,7 +236,7 @@ class TestPrint:
 
     def test_no_props_and_no_default_profile_log_names_its_path(self, env):
         (env.cwd.parent / "LocalBroforcePath.props").unlink()
-        log = env.home / ".config" / "r2modmanPlus-local" / "Broforce" / "profiles" / "Default" / "UMM" / "Core" / "Log.txt"
+        log = env.root / "profiles" / "Default" / "UMM" / "Core" / "Log.txt"
         result = bt_log()
         assert result.exit_code == 1
         assert result.stdout.splitlines() == [
@@ -396,8 +413,188 @@ class TestFollow:
         assert open_at_poll == [[], []]
 
 
+class FailingHandles:
+    """open_shared and os for umm_log, failing the next poll's fstat or read with an errno once armed."""
+
+    def __init__(self, monkeypatch):
+        self.stage, self.code = None, None
+        real_open = umm_log.open_shared
+        handles = self
+
+        class Handle:
+            def __init__(self, inner):
+                self.inner = inner
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                self.inner.close()
+
+            def fileno(self):
+                return self.inner.fileno()
+
+            def seek(self, offset):
+                return self.inner.seek(offset)
+
+            def read(self):
+                handles.fail("read")
+                return self.inner.read()
+
+        class Os:
+            def __getattr__(self, name):
+                return getattr(os, name)
+
+            def fstat(self, fd):
+                handles.fail("fstat")
+                return os.fstat(fd)
+
+        monkeypatch.setattr(umm_log, "open_shared", lambda path: Handle(real_open(path)))
+        monkeypatch.setattr(umm_log, "os", Os())
+
+    def arm(self, stage, code):
+        self.stage, self.code = stage, code
+
+    def fail(self, stage):
+        if self.stage == stage:
+            self.stage = None
+            raise OSError(self.code, os.strerror(self.code))
+
+
+class TestFollowReplacedHandle:
+    @pytest.mark.parametrize("stage", ["fstat", "read"])
+    @pytest.mark.parametrize("name", ["ENOENT", "ENODATA", "ESTALE"])
+    def test_a_replaced_file_is_read_again_from_its_start(self, env, monkeypatch, stage, name):
+        if not hasattr(errno, name):
+            pytest.skip(f"errno has no {name} here")
+        handles = FailingHandles(monkeypatch)
+        write_log(env.log, ["[A] old"])
+        step_through(monkeypatch, [
+            lambda: handles.arm(stage, getattr(errno, name)),
+            lambda: write_log(env.log, ["[A] new"]),
+        ])
+        result = bt_log("-f")
+        assert result.exit_code == 0, result.output
+        assert result.stdout.splitlines() == ["[A] old", "[A] new"]
+
+    @pytest.mark.parametrize("stage", ["fstat", "read"])
+    def test_another_error_ends_the_follow(self, env, monkeypatch, stage):
+        handles = FailingHandles(monkeypatch)
+        write_log(env.log, ["[A] old"])
+        step_through(monkeypatch, [lambda: handles.arm(stage, errno.EIO), lambda: None])
+        result = bt_log("-f")
+        assert result.exit_code == 1
+        assert result.stdout.splitlines()[-1].startswith("Error: ")
+
+    @pytest.mark.skipif(WINDOWS, reason="Windows waits for a refused open")
+    def test_a_refused_open_ends_the_follow_outside_windows_and_wsl(self, env, monkeypatch):
+        write_log(env.log, ["[A] old"])
+        real_open = umm_log.open_shared
+        refused = []
+
+        def open_shared(path):
+            if refused:
+                raise PermissionError(errno.EACCES, "Permission denied", str(path))
+            return real_open(path)
+
+        monkeypatch.setattr(umm_log, "open_shared", open_shared)
+        step_through(monkeypatch, [lambda: refused.append(True), lambda: None])
+        result = bt_log("-f")
+        assert result.exit_code == 1
+        assert result.stdout.splitlines()[-1] == f"Error: {env.log}: Permission denied"
+
+
 @pytest.mark.parametrize("script", ["broforce-tools", "broforce-tools-completion.ps1"])
 def test_log_and_its_flags_are_in_the_completions(script):
     text = (Path(__file__).parent.parent / "completions" / script).read_text(encoding="utf-8")
     assert all(word in text for word in ("'log'" if script.endswith(".ps1") else " log\"", "--profile", "--tail",
                                           "--mod", "--follow"))
+
+
+def run_with_closed_stdout(args, cwd, read_lines=0):
+    """bt with stdout a pipe whose reader closes after read_lines lines; returns (exit code, stderr)."""
+    proc = subprocess.Popen([sys.executable, "-m", "broforce_tools", *args], cwd=str(cwd),
+                            env=dict(os.environ, PYTHONPATH=str(SRC_DIR)), stdin=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    for _ in range(read_lines):
+        proc.stdout.readline()
+    proc.stdout.close()
+    try:
+        _, err = proc.communicate(timeout=30)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        pytest.fail(f"bt {' '.join(args)} kept running after its reader left")
+    return proc.returncode, err.decode()
+
+
+class TestClosedPipe:
+    @pytest.mark.parametrize("args", [["log"], ["log", "-f"]])
+    def test_a_long_log_ends_quietly_when_the_reader_leaves(self, env, args):
+        write_log(env.log, [f"line {i}" for i in range(200000)])
+        code, err = run_with_closed_stdout(args, env.cwd, read_lines=3)
+        assert code == 1
+        assert "Error" not in err and "BrokenPipeError" not in err and "Traceback" not in err
+
+    def test_output_flushed_at_exit_ends_quietly(self, env):
+        code, err = run_with_closed_stdout(["config", "path"], env.cwd)
+        assert code == 1
+        assert "BrokenPipeError" not in err and "Exception ignored" not in err
+
+
+class WindowsClosedPipe(io.TextIOBase):
+    """stdout as Windows leaves it once the pipe's reader is gone: a write, or only the flush, fails with EINVAL."""
+
+    def __init__(self, fd, fail_on_write=True):
+        self.fd, self.fail_on_write = fd, fail_on_write
+
+    def write(self, text):
+        if self.fail_on_write:
+            raise OSError(errno.EINVAL, "Invalid argument")
+        return len(text)
+
+    def flush(self):
+        raise OSError(errno.EINVAL, "Invalid argument")
+
+    def fileno(self):
+        return self.fd
+
+    def isatty(self):
+        return False
+
+    def close(self):
+        pass
+
+
+class TestClosedPipeOnWindows:
+    @pytest.fixture
+    def closed_stdout(self, monkeypatch, tmp_path):
+        target = open(tmp_path / "stdout", "w")
+        yield lambda **kwargs: monkeypatch.setattr(sys, "stdout", WindowsClosedPipe(target.fileno(), **kwargs))
+        target.close()
+
+    def run(self, monkeypatch, *args):
+        monkeypatch.setattr(sys, "argv", ["bt", *args])
+        with pytest.raises(SystemExit) as exit_info:
+            cli.run()
+        return exit_info.value.code
+
+    @pytest.mark.parametrize("args, fail_on_write", [(["log"], True), (["config", "path"], False)],
+                             ids=["log-write", "final-flush"])
+    def test_einval_ends_quietly_on_windows(self, env, monkeypatch, capsys, closed_stdout, args, fail_on_write):
+        monkeypatch.setattr("broforce_tools.thunderstore.is_windows", lambda: True)
+        write_log(env.log, UMM_LINES)
+        closed_stdout(fail_on_write=fail_on_write)
+        assert self.run(monkeypatch, *args) == 1
+        assert "Traceback" not in capsys.readouterr().err
+
+    def test_einval_from_stdout_is_not_a_closed_pipe_elsewhere(self, env, monkeypatch, closed_stdout):
+        monkeypatch.setattr("broforce_tools.thunderstore.is_windows", lambda: False)
+        write_log(env.log, UMM_LINES)
+        closed_stdout()
+        with pytest.raises(OSError):
+            self.run(monkeypatch, "log")
+
+    def test_a_files_einval_stays_a_file_error(self, monkeypatch):
+        monkeypatch.setattr("broforce_tools.thunderstore.is_windows", lambda: True)
+        assert is_closed_pipe(OSError(errno.EINVAL, "Invalid argument"))
+        assert not is_closed_pipe(OSError(errno.EINVAL, "Invalid argument", "Log.txt"))

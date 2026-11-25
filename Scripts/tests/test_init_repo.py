@@ -9,10 +9,10 @@ from types import SimpleNamespace
 import pytest
 from typer.testing import CliRunner
 
-from broforce_tools import sync
+from broforce_tools import r2modman, sync
 from broforce_tools.cli import app
 from broforce_tools.templates import LICENSE_TEXT, resolve_build_props
-from conftest import run_bt
+from conftest import run_bt, shell_quoted
 
 runner = CliRunner()
 
@@ -23,7 +23,7 @@ BRO0003_FIX = "Clone BroforceMods beside this repo, or set LibPath in LocalBrofo
 
 
 @pytest.fixture
-def env(tmp_path, monkeypatch, isolated_home):
+def env(tmp_path, monkeypatch, isolated_home, r2modman_config):
     """An empty repos folder, an empty bt config with no repos_parent, and the real templates."""
     repos = tmp_path / "repos"
     repos.mkdir()
@@ -33,7 +33,8 @@ def env(tmp_path, monkeypatch, isolated_home):
     monkeypatch.setenv("BROFORCE_TEMPLATES_DIR", str(TEMPLATES))
     monkeypatch.delenv("BROFORCE_REPOS_PARENT", raising=False)
     monkeypatch.setenv("NO_COLOR", "1")
-    return SimpleNamespace(tmp=tmp_path, repos=repos, config=config, home=isolated_home, repo=repos / "NewRepo")
+    return SimpleNamespace(tmp=tmp_path, repos=repos, config=config, home=isolated_home, repo=repos / "NewRepo",
+                           r2modman_config=r2modman_config)
 
 
 def make_profile(config_home: Path) -> Path:
@@ -60,7 +61,8 @@ def init_repo(*args):
 def xdg(request, env, monkeypatch):
     """XDG_CONFIG_HOME unset or set; returns the folder r2modman's root sits under."""
     if request.param == "unset":
-        return env.home / ".config"
+        return env.r2modman_config
+    monkeypatch.setattr(r2modman, "is_windows", lambda: False)
     xdg_home = env.tmp / "xdg"
     monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg_home))
     return xdg_home
@@ -85,7 +87,7 @@ class TestFiles:
         assert props_value(env.repo, "BroforcePath") == umm.as_posix()
 
     def test_game_path_wins_over_the_default_profile(self, env):
-        make_profile(env.home / ".config")
+        make_profile(env.r2modman_config)
         game = env.tmp / "game"
         init_repo(str(env.repo), "--game-path", str(game))
         assert props_value(env.repo, "BroforcePath") == game.as_posix()
@@ -303,7 +305,7 @@ class TestCreate:
         assert "bt init-repo" not in result.output
 
     def test_a_found_profile_writes_the_props(self, create_world):
-        umm = make_profile(create_world.home / ".config")
+        umm = make_profile(create_world.r2modman_config)
         result = create()
         assert result.exit_code == 0, result.output
         assert props_value(create_world.repo, "BroforcePath") == umm.as_posix()
@@ -315,7 +317,7 @@ class TestCreate:
         for rel in SEEDED:
             assert (create_world.repo / rel).is_file(), rel
         assert user_config(create_world) == {"repos_parent": str(create_world.repos), "repos": []}
-        assert f'bt init-repo "{create_world.repo}"' in result.output.split("Next steps:")[1]
+        assert f"bt init-repo {shell_quoted(create_world.repo)} --game-path" in result.output.split("Next steps:")[1]
 
     def test_neither_never_prompts_without_a_terminal(self, create_world):
         result = run_bt(["create", "-t", "mod", "-n", "PipeMod", "-a", "A", "-o", "TestRepo", "--no-thunderstore",
@@ -512,8 +514,9 @@ class TestLicenseInARepoWithOtherAuthors:
             for label in ("Wrote:", "Left as they were:"):
                 assert "LICENSE" not in next(line for line in result.output.splitlines() if label in line)
 
-    @pytest.mark.parametrize("name,email", [(USER_NAME, "other@example.com"), ("Old Name", USER_EMAIL.upper())],
-                             ids=["name", "email"])
+    @pytest.mark.parametrize("name,email", [(USER_NAME, "other@example.com"), (USER_NAME.upper(), "other@example.com"),
+                                            ("Old Name", USER_EMAIL.upper())],
+                             ids=["name", "name-in-another-case", "email"])
     def test_only_the_users_commits_write_it(self, git_env, command, name, email):
         set_identity()
         git(git_env.repo, "init", "-q")

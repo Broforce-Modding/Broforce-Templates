@@ -47,7 +47,7 @@ class TestTemplate:
     def test_mod_file_names_the_bro_and_no_assemblies(self):
         mod = json.loads((TEMPLATE / "JSONBroTemplate.mod.json").read_text())
         assert mod["CustomBros"] == ["JSONBroTemplate.json"]
-        assert mod["BroMakerVersion"] == "BROMAKER_VERSION"
+        assert "BroMakerVersion" not in mod
         assert mod["Author"] == "AUTHOR_NAME"
         assert "Assemblies" not in mod
 
@@ -67,8 +67,7 @@ class TestCreate:
         project = bt_env / "Cool Bro"
         assert sorted(p.name for p in project.iterdir()) == sorted(["CoolBro.json", "CoolBro.mod.json", *PNGS])
         mod = json.loads((project / "CoolBro.mod.json").read_text())
-        assert mod == {"Version": "1.0.0", "BroMakerVersion": STUB_DEPENDENCY_VERSIONS["BroMaker"], "Name": "Cool Bro",
-                       "Author": "A", "CustomBros": ["CoolBro.json"]}
+        assert mod == {"Version": "1.0.0", "Name": "Cool Bro", "Author": "A", "CustomBros": ["CoolBro.json"]}
         bro = json.loads((project / "CoolBro.json").read_text())
         assert bro["name"] == "Cool Bro"
         assert bro["cutscene"]["heading"] == "Cool Bro"
@@ -157,23 +156,17 @@ class TestPackage:
         assert "Warning: sprite.png is still the JSON Bro Template's placeholder sprite.png" in result.output
         assert "avatar.png is still" not in result.output
 
-    def test_declared_version_above_the_dependency_is_refused(self, bt_env):
+    def test_declared_bromaker_version_neither_floors_nor_refuses(self, bt_env):
         releases = create_with_metadata(bt_env)
         edit_json(bt_env / "Cool Bro" / "CoolBro.mod.json", BroMakerVersion="9.0.0")
-        result = runner.invoke(app, ["package", "Cool Bro", "-y"])
-        assert result.exit_code == 1
-        assert f"CoolBro.mod.json declares BroMakerVersion 9.0.0, above the BroMaker " \
-               f"{STUB_DEPENDENCY_VERSIONS['BroMaker']} manifest.json depends on" in result.output
-        assert not list(releases.glob("*.zip"))
-
-    def test_declared_version_raises_the_bromaker_dependency(self, bt_env):
-        releases = create_with_metadata(bt_env)
-        edit_json(bt_env / "Cool Bro" / "CoolBro.mod.json", BroMakerVersion="2.0.0")
         edit_json(releases / "manifest.json", dependencies=["UMM-UMM-1.0.0", "BroMaker-BroMaker-1.0.0"])
         result = runner.invoke(app, ["package", "Cool Bro", "-y", "--no-update-deps"])
         assert result.exit_code == 0, result.output
+        assert (releases / "Tester-Cool_Bro-1.0.0.zip").is_file()
         assert json.loads((releases / "manifest.json").read_text())["dependencies"] == [
-            "UMM-UMM-1.0.0", "BroMaker-BroMaker-2.0.0"]
+            "UMM-UMM-1.0.0", "BroMaker-BroMaker-1.0.0"]
+        assert "BroMakerVersion" not in result.output
+        assert "the mod needs" not in result.output
 
 
 def _install_as_the_wheel_would(tmp_path: Path, monkeypatch) -> Path:

@@ -97,7 +97,7 @@ class TestPackageCommand:
         result = runner.invoke(app, ["package", "BareMod", "-y"])
         assert result.exit_code == 1
         assert "has no Thunderstore metadata" in result.output
-        assert 'bt init-thunderstore "BareMod"' in result.output
+        assert "bt init-thunderstore BareMod\n" in result.output
 
 
 class TestDepsCommand:

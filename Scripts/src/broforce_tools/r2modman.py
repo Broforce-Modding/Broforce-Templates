@@ -3,9 +3,11 @@
 The install rules, cache layout and mods.yml format follow r2modman's source at tag v3.2.20; a change
 to any of them in r2modman has to follow here.
 """
+import functools
 import os
 import re
 import shutil
+import subprocess
 import tempfile
 import time
 from dataclasses import dataclass
@@ -14,7 +16,8 @@ from typing import Optional
 
 import yaml
 
-from .paths import is_windows
+from .paths import is_windows, is_wsl
+from .project import is_windows_path, local_path
 from .templates import resolve_build_props
 from .thunderstore import download_package, fetch_community_listing, latest_version, umask_mode
 
@@ -33,6 +36,7 @@ DEFAULT_ROUTE = 'UMM/Mods'
 UNINSTALL_SEARCH_DIRS = ('BepInEx', 'shimloader', 'UMM')
 
 MODS_FILE = 'mods.yml'
+WSL_CMD_TIMEOUT = 10
 INSTALLATION_STATE = ('_state', 'installation_state.yml')
 INSTALLATION_STATE_SEED = 'currentState: []\n'
 
@@ -41,11 +45,34 @@ class InstallError(Exception):
     """An install that cannot go ahead; the message is the user-facing reason."""
 
 
+WSL_CMD = '/mnt/c/Windows/System32/cmd.exe'
+
+
+@functools.lru_cache(maxsize=None)
+def wsl_windows_env(name: str) -> Optional[str]:
+    """Windows' value of the environment variable name, as WSL mounts it, else None."""
+    # Interop runs cmd.exe; with interop off, or no cmd.exe, the exec fails
+    try:
+        # /u writes UTF-16-LE to a pipe; without it cmd.exe writes the console code page, losing what it can't encode
+        result = subprocess.run([shutil.which('cmd.exe') or WSL_CMD, '/u', '/d', '/c', f'echo %{name}%'],
+                                stdin=subprocess.DEVNULL, capture_output=True, timeout=WSL_CMD_TIMEOUT)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    value = result.stdout.decode('utf-16-le', errors='replace').strip()
+    if result.returncode or not value or '%' in value:
+        return None
+    return local_path(value)
+
+
 def standard_root() -> Path:
-    """The folder r2modman keeps Broforce's cache and profiles in: native r2modman's, else Flatpak r2modman's."""
+    """The folder r2modman keeps Broforce's cache and profiles in: Windows r2modman's on Windows and WSL,
+    else native r2modman's, else Flatpak r2modman's."""
     if is_windows():
         appdata = os.environ.get('APPDATA')
         return (Path(appdata) if appdata else Path.home() / 'AppData' / 'Roaming') / DATA_FOLDER / GAME_FOLDER
+    appdata = wsl_windows_env('APPDATA') if is_wsl() else None
+    if appdata:
+        return Path(appdata) / DATA_FOLDER / GAME_FOLDER
     xdg = os.environ.get('XDG_CONFIG_HOME')
     native = (Path(xdg) if xdg else Path.home() / '.config') / DATA_FOLDER
     flatpak = Path.home() / '.var' / 'app' / FLATPAK_APP_ID
@@ -55,7 +82,8 @@ def standard_root() -> Path:
 
 
 def _same_path(a: Path, b: Path) -> bool:
-    return os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
+    a, b = os.path.normcase(os.path.abspath(a)), os.path.normcase(os.path.abspath(b))
+    return a.lower() == b.lower() if is_windows_path(a) and is_windows_path(b) else a == b
 
 
 @dataclass(frozen=True)
@@ -75,7 +103,8 @@ class ProfileTarget:
 def profile_in(broforce_path: str) -> Optional[ProfileTarget]:
     """The profile a BroforcePath ending profiles/<name>/UMM names, in either slash style, else None."""
     normalized = broforce_path.replace('\\', '/').rstrip('/')
-    match = re.match(r'^(.+)/profiles/([^/]+)/UMM$', normalized, re.IGNORECASE if is_windows() else 0)
+    flags = re.IGNORECASE if is_windows() or is_windows_path(normalized) else 0
+    match = re.match(r'^(.+)/profiles/([^/]+)/UMM$', normalized, flags)
     return ProfileTarget(Path(match.group(1)), match.group(2)) if match else None
 
 
@@ -86,7 +115,7 @@ def select_profile(start_dir: str, profile_name: Optional[str]) -> ProfileTarget
         raise InstallError(f"'{profile_name}' is not a profile name")
 
     props = resolve_build_props(start_dir)
-    broforce_path = props.get('BroforcePath') if props.is_set_by_props('BroforcePath') else None
+    broforce_path = local_path(props.get('BroforcePath')) if props.is_set_by_props('BroforcePath') else None
     named = profile_in(broforce_path) if broforce_path else None
 
     if named:
@@ -353,6 +382,17 @@ def read_mod_list(profile: Path) -> list:
     if not isinstance(mods, list) or not all(isinstance(m, dict) for m in mods):
         raise InstallError(f"{path} is not a list of mods")
     return mods
+
+
+def disabled_in(broforce_path: str, full_name: str) -> Optional[ProfileTarget]:
+    profile = profile_in(local_path(broforce_path))
+    if profile is None:
+        return None
+    try:
+        mods = read_mod_list(profile.path)
+    except (InstallError, OSError):
+        return None
+    return profile if any(m.get('name') == full_name and m.get('enabled') is False for m in mods) else None
 
 
 def write_mod_list(profile: Path, mods: list) -> None:

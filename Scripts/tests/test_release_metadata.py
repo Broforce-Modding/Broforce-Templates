@@ -97,7 +97,7 @@ class TestChangelogWithoutManifest:
         make_mod(bt_env, "Bare", manifest=False)
         result = runner.invoke(app, ["changelog", "show", "Bare"])
         assert result.exit_code == 1
-        assert 'bt init-thunderstore "Bare"' in result.output
+        assert "bt init-thunderstore Bare " in result.output
 
 
 def test_project_changelog_path_is_none_without_one(bt_env):

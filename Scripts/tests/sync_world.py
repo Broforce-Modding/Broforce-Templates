@@ -8,6 +8,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 from typing import Dict, Optional
 
@@ -112,7 +113,7 @@ class World:
                 if p.is_file() and ".git" not in p.relative_to(directory).parts}
 
     def run_script(self, *args, env: Optional[Dict[str, str]] = None) -> subprocess.CompletedProcess:
-        result = subprocess.run(["python3", str(self.templates / "Scripts" / "src" / "broforce_tools" / "sync.py"), "--repo", CONSUMER, *args],
+        result = subprocess.run([sys.executable, str(self.templates / "Scripts" / "src" / "broforce_tools" / "sync.py"), "--repo", CONSUMER, *args],
                                 cwd=str(self.tmp), env=env or self.env, capture_output=True, text=True)
         result.all = result.stdout + result.stderr
         return result

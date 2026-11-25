@@ -2,6 +2,7 @@
 import errno
 import os
 import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -11,15 +12,17 @@ from broforce_tools import prompts
 from broforce_tools.cli import _run_batch, app
 from broforce_tools.project import Project
 from broforce_tools.thunderstore import os_error_text
-from conftest import make_mod
+from conftest import READ_ONLY_FOLDERS_UNSUPPORTED, RUNNING_AS_ROOT, WINDOWS, make_mod
 
 runner = CliRunner()
 
-pytestmark = pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory permissions")
+pytestmark = pytest.mark.skipif(RUNNING_AS_ROOT, reason="root ignores directory permissions")
 
 
 @pytest.fixture
 def read_only(request):
+    if WINDOWS:
+        pytest.skip(READ_ONLY_FOLDERS_UNSUPPORTED)
     paths = []
 
     def lock(path):
@@ -80,10 +83,12 @@ class TestCommandsReportFileErrors:
         make_mod(bt_env, "Solo")
         editor = tmp_path / "editor"
         editor.write_text("not executable")
+        with pytest.raises(OSError) as refused:
+            subprocess.run([str(editor)])
         monkeypatch.setenv("EDITOR", str(editor))
         monkeypatch.setattr(prompts, "has_terminal", lambda: True)
         result = runner.invoke(app, ["changelog", "edit", "Solo"])
-        assert_error_line(result, editor)
+        assert_error_line(result, editor, refused.value.strerror)
 
     def test_config_edit_in_a_read_only_config_folder(self, bt_env, tmp_path, monkeypatch, read_only):
         config_dir = tmp_path / "fresh-config"
@@ -131,7 +136,7 @@ class TestOsErrorText:
         source, target = str(tmp_path / "missing.zip"), str(tmp_path / "out.zip")
         with pytest.raises(OSError) as excinfo:
             os.replace(source, target)
-        assert os_error_text(excinfo.value) == f"{source} -> {target}: No such file or directory"
+        assert os_error_text(excinfo.value) == f"{source} -> {target}: {excinfo.value.strerror}"
 
     def test_an_error_without_a_filename_says_file_operation(self):
         assert os_error_text(OSError(errno.EIO, "Input/output error")) == "file operation: Input/output error"

@@ -47,15 +47,58 @@ def _migrate_old_windows_config() -> None:
         pass
 
 
-def _load_json_file(path: Path) -> Optional[dict]:
-    """Load a JSON file, returning None on any error."""
+def _is_str_list(value) -> bool:
+    return isinstance(value, list) and all(isinstance(item, str) for item in value)
+
+
+def _is_str(value) -> bool:
+    return isinstance(value, str)
+
+
+KEY_SHAPES = [
+    ('repos', _is_str_list, "a list of repo names or paths"),
+    ('ignore', lambda value: isinstance(value, dict) and all(_is_str_list(projects) for projects in value.values()),
+     "an object mapping each repo to a list of project names"),
+    ('defaults', lambda value: isinstance(value, dict), "an object"),
+    ('defaults.namespace', _is_str, "a string"),
+    ('defaults.website_url', _is_str, "a string"),
+    ('repos_parent', _is_str, "a string"),
+    ('release_dir', _is_str, "a string"),
+    ('templates_dir', _is_str, "a string"),
+]
+
+
+def _read_json_object(path: Path) -> tuple[Optional[dict], Optional[str]]:
     if not path.exists():
-        return None
+        return None, None
     try:
         with open(path, 'r', encoding='utf-8-sig') as f:
-            return json.load(f)
-    except (json.JSONDecodeError, OSError):
-        return None
+            data = json.load(f)
+    except (OSError, ValueError) as e:
+        return None, f"cannot be read: {e}"
+    if not isinstance(data, dict):
+        return None, "does not hold a JSON object"
+    first_problem = None
+    for key, is_valid, shape in KEY_SHAPES:
+        section, _, subkey = key.partition('.')
+        holder = data
+        if subkey:
+            holder = data.get(section)
+            if not isinstance(holder, dict):
+                continue
+        name = subkey or section
+        if name in holder and not is_valid(holder[name]):
+            del holder[name]
+            first_problem = first_problem or f'"{key}" must be {shape}'
+    return data, first_problem
+
+
+def _load_json_file(path: Path) -> Optional[dict]:
+    return _read_json_object(path)[0]
+
+
+def config_file_problem(path: Path) -> Optional[str]:
+    return _read_json_object(path)[1]
 
 
 def _merge_configs(base: dict, override: dict) -> dict:
@@ -147,9 +190,9 @@ def save_config(config: dict) -> bool:
 
 
 def get_configured_repos() -> list[str]:
-    """Get list of configured repos."""
-    config = load_config()
-    return config.get('repos', [])
+    """The configured repos, a Windows-form path as local_path() gives it."""
+    from .project import local_path
+    return [local_path(repo) for repo in load_config().get('repos', [])]
 
 
 def get_ignored_projects(repo_name: str) -> list[str]:
@@ -170,5 +213,6 @@ def get_release_dir() -> Optional[str]:
     config = load_config()
     release_dir = config.get('release_dir')
     if release_dir:
-        return str(Path(release_dir).expanduser())
+        from .project import local_path
+        return str(Path(local_path(release_dir)).expanduser())
     return None

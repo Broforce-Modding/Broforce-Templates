@@ -11,7 +11,7 @@ from broforce_tools.config import load_config
 from broforce_tools import paths
 from broforce_tools.paths import get_repos_parent
 from broforce_tools.project import detect_current_repo, find_project_by_name
-from conftest import make_mod
+from conftest import fake_platform, make_mod, shell_quoted
 
 runner = CliRunner()
 
@@ -40,9 +40,10 @@ class TestAbsoluteRepos:
         runner.invoke(app, ["config", "add-repo", str(outside_repo)])
         monkeypatch.chdir(outside_repo / "FarMod")
         repos_parent = str(outside_repo.parent.parent / "repos")
-        assert detect_current_repo(repos_parent) == str(outside_repo).replace("\\", "/")
+        entry = str(outside_repo).replace("\\", "/")
+        assert detect_current_repo(repos_parent) == entry
         project = find_project_by_name(repos_parent, "FarMod")
-        assert project.project_dir == os.path.join(str(outside_repo), "FarMod")
+        assert project.project_dir == os.path.join(entry, "FarMod")
 
     def test_create_into_an_unregistered_repo_path_prints_the_add_repo_step(self, bt_env, tmp_path):
         target = tmp_path / "elsewhere" / "NewRepo"
@@ -50,7 +51,7 @@ class TestAbsoluteRepos:
         result = runner.invoke(app, ["create", "-t", "wardrobe", "-n", "Outfit", "-a", "A", "-o", str(target), "-y"])
         assert result.exit_code == 0, result.output
         assert (target / "Outfit").is_dir()
-        assert f"bt config add-repo {target}" in result.output
+        assert f"bt config add-repo {shell_quoted(target)}" in result.output
 
 
 class TestReposParentFallback:
@@ -104,16 +105,24 @@ class TestCreateNextSteps:
         return runner.invoke(app, ["create", "-a", "A", "-o", "TestRepo", "-y", *args])
 
     def test_non_interactive_create_prints_next_steps_with_the_make_target(self, bt_env, monkeypatch):
-        monkeypatch.setattr("broforce_tools.cli.is_windows", lambda: False)
+        fake_platform(monkeypatch, windows=False)
         result = self._create("-t", "mod", "-n", "Step Mod")
         assert result.exit_code == 0, result.output
         assert "Next steps:" in result.output
         assert f"make step-mod in {bt_env}" in result.output
-        assert f'bt init-repo "{bt_env}" --game-path' in result.output.split("Next steps:")[1]
-        assert 'bt init-thunderstore "Step Mod"' in result.output
+        assert f"bt init-repo {shell_quoted(bt_env, windows=False)} --game-path" in result.output.split("Next steps:")[1]
+        assert "bt init-thunderstore 'Step Mod' when" in result.output
+
+    def test_windows_quotes_the_names_in_its_steps_for_cmd_and_powershell(self, bt_env, monkeypatch):
+        fake_platform(monkeypatch, windows=True)
+        result = self._create("-t", "mod", "-n", "Step Mod")
+        assert result.exit_code == 0, result.output
+        steps = result.output.split("Next steps:")[1]
+        assert f"bt init-repo {shell_quoted(bt_env, windows=True)} --game-path" in steps
+        assert 'bt init-thunderstore "Step Mod" when' in steps
 
     def test_windows_names_visual_studio_msbuild_and_make_from_git_bash(self, bt_env, monkeypatch):
-        monkeypatch.setattr("broforce_tools.cli.is_windows", lambda: True)
+        fake_platform(monkeypatch, windows=True)
         result = self._create("-t", "mod", "-n", "Win Mod")
         steps = result.output.split("Next steps:")[1]
         assert (f'Build it in {bt_env}: open Win Mod/Win Mod.sln in Visual Studio, build with msbuild -restore '
@@ -121,35 +130,35 @@ class TestCreateNextSteps:
                 f'win-mod with msbuild on PATH\n') in steps
 
     def test_windows_names_the_sdk_only_route(self, bt_env, monkeypatch):
-        monkeypatch.setattr("broforce_tools.cli.is_windows", lambda: True)
+        fake_platform(monkeypatch, windows=True)
         result = self._create("-t", "mod", "-n", "WinMod")
         steps = result.output.split("Next steps:")[1]
-        assert (f'With only the .NET SDK, build it in {bt_env} with dotnet build "WinMod/WinMod/WinMod.csproj", '
+        assert (f'With only the .NET SDK, build it in {bt_env} with dotnet build WinMod/WinMod/WinMod.csproj, '
                 f'or from Git Bash with make winmod MSBUILD="dotnet msbuild -restore"\n') in steps
 
     def test_windows_without_a_makefile_names_no_make_route(self, bt_env, monkeypatch):
-        monkeypatch.setattr("broforce_tools.cli.is_windows", lambda: True)
+        fake_platform(monkeypatch, windows=True)
         (bt_env / "Scripts").mkdir()
         (bt_env / "Scripts" / "BroforceModBuild.targets").write_text("<Project/>")
         result = self._create("-t", "mod", "-n", "BareMod")
         steps = result.output.split("Next steps:")[1]
         assert (f'Build it in {bt_env}: open BareMod/BareMod.sln in Visual Studio, or build with msbuild -restore '
-                f'"BareMod/BareMod/BareMod.csproj" from a Developer PowerShell for VS\n') in steps
+                f'BareMod/BareMod/BareMod.csproj from a Developer PowerShell for VS\n') in steps
         assert (f'With only the .NET SDK, build it in {bt_env} with dotnet build '
-                f'"BareMod/BareMod/BareMod.csproj"\n') in steps
+                f'BareMod/BareMod/BareMod.csproj\n') in steps
         assert "make " not in steps and "MSBUILD=" not in steps
 
     def test_linux_does_not_name_the_sdk_only_route(self, bt_env, monkeypatch):
-        monkeypatch.setattr("broforce_tools.cli.is_windows", lambda: False)
+        fake_platform(monkeypatch, windows=False)
         result = self._create("-t", "mod", "-n", "LinMod")
         assert "dotnet" not in result.output.split("Next steps:")[1]
 
     def test_linux_repo_without_a_makefile_names_msbuild(self, bt_env, monkeypatch):
-        monkeypatch.setattr("broforce_tools.cli.is_windows", lambda: False)
+        fake_platform(monkeypatch, windows=False)
         (bt_env / "Scripts").mkdir()
         (bt_env / "Scripts" / "BroforceModBuild.targets").write_text("<Project/>")
-        result = self._create("-t", "mod", "-n", "BareMod")
-        assert 'msbuild "BareMod/BareMod/BareMod.csproj"' in result.output
+        result = self._create("-t", "mod", "-n", "Bare Mod")
+        assert "msbuild 'Bare Mod/Bare Mod/Bare Mod.csproj' in" in result.output
 
     def test_props_found_above_the_repo_drop_the_props_step(self, bt_env):
         (bt_env.parent / "BroforceGlobal.props").write_text("<Project/>")

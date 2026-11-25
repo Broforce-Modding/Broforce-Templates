@@ -97,7 +97,8 @@ The five canonical build files are `Scripts/BroforceModBuild.targets`, `Scripts/
 
 ## bt tests
 
-- Run `pytest Scripts/tests/` inside `nix develop`; the compat-runner tests skip without mono and a C# compiler.
+- Run `pytest Scripts/tests/` inside `nix develop`; outside Windows the compat-runner tests skip without mono and a C# compiler, and on Windows they compile with the .NET Framework's `csc`.
+- The suite also runs natively on Windows and under WSL. An autouse fixture makes `bt` in process see plain Linux outside Windows and puts a failing `cmd.exe` first on `PATH`, so no test reads Windows' environment (`%APPDATA%`, `%USERPROFILE%`); a test that fakes WSL patches `paths.PROC_VERSION` itself. A test skips on Windows only for behavior that can't occur there, or that the test has no way to set up there, with a reason naming why.
 - Never run `bt` against real project files while developing; point it at the fixtures:
   ```bash
   cd Scripts

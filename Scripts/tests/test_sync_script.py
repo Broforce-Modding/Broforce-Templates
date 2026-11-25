@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List
@@ -41,6 +42,7 @@ class FakeRoot:
     templates: Path
     scripts: Path
     env: Dict[str, str]
+    python: List[str] = field(default_factory=lambda: [sys.executable])
     differing: Dict[str, List[str]] = field(default_factory=dict)
     unchanged: Dict[str, List[str]] = field(default_factory=dict)
     missing: Dict[str, List[str]] = field(default_factory=dict)
@@ -69,7 +71,7 @@ class FakeRoot:
     def run(self, *args, script=None, cwd=None):
         script = script or self.scripts / "src" / "broforce_tools" / "sync.py"
         result = subprocess.run(
-            ["python3", str(script), *args],
+            [*self.python, str(script), *args],
             cwd=str(cwd or self.tmp), env=self.env, capture_output=True, text=True,
         )
         repos_line = re.search(r"^\s*repos:\s+(.+)$", result.stdout, re.M)
@@ -407,7 +409,7 @@ def test_repo_path_syncs_a_worktree_of_the_consumer_and_leaves_the_shared_checko
     assert has_line(result.stdout, rf"^BroforceMods \({re.escape(str(wt))}\)$")
     assert has_line(result.stdout, rf"^\s+BroforceMods \({re.escape(str(wt))}\): 5 updated, 0 unchanged$")
     # The shared checkout is another worktree of the same repo and still differs.
-    assert has_line(result.stdout, rf"^\s+worktree\s+{re.escape(str(fake.repo('BroforceMods')))} differs: ")
+    assert has_line(result.stdout, rf"^\s+worktree\s+{re.escape(fake.repo('BroforceMods').as_posix())} differs: ")
 
 
 def test_repo_path_skips_the_off_branch_check(fake):
@@ -635,7 +637,7 @@ def test_a_run_from_a_templates_worktree_writes_the_worktrees_canonical_copies(f
 # ---------------------------------------------------------------- how the script is named on the command line
 
 def _run_path(fake, script, cwd, *args):
-    result = subprocess.run(["python3", script, *args], cwd=str(cwd), env=fake.env, capture_output=True, text=True)
+    result = subprocess.run([*fake.python, script, *args], cwd=str(cwd), env=fake.env, capture_output=True, text=True)
     result.all = result.stdout + result.stderr
     return result
 
@@ -678,7 +680,7 @@ def test_a_symlinked_checkout_run_by_relative_path_finds_the_consumers_beside_th
         (root / name).symlink_to(fake.repo(name))
     env = {**fake.env, "PWD": str(link)}
 
-    result = subprocess.run(["python3", "Scripts/src/broforce_tools/sync.py", "--dry-run"], cwd=str(link), env=env,
+    result = subprocess.run([*fake.python, "Scripts/src/broforce_tools/sync.py", "--dry-run"], cwd=str(link), env=env,
                             capture_output=True, text=True)
 
     out = result.stdout + result.stderr
@@ -709,12 +711,12 @@ def test_other_worktrees_whose_copy_differs_are_listed_and_never_written(fake):
     assert result.returncode == 0
     assert fake.snapshot(stale) == stale_before
     assert fake.snapshot(current) == current_before
-    line = re.search(rf"^\s+worktree\s+{re.escape(str(stale))} differs: (.*)$", result.stdout, re.M)
+    line = re.search(rf"^\s+worktree\s+{re.escape(stale.as_posix())} differs: (.*)$", result.stdout, re.M)
     assert line, result.stdout
     assert "Scripts/BroforceModBuild.targets" in line.group(1)
     assert UNCHANGED_FILE not in line.group(1)  # already canonical in the worktree
     assert "(not synced)" in line.group(1)
-    assert not has_line(result.stdout, rf"^\s+worktree\s+{re.escape(str(current))} ")
+    assert not has_line(result.stdout, rf"^\s+worktree\s+{re.escape(current.as_posix())} ")
     assert has_line(result.stdout, r"^\s+1 other worktree\(s\) differ from canonical")
 
 
@@ -726,7 +728,7 @@ def test_a_worktree_lacking_a_file_is_not_listed_for_it(fake):
 
     result = fake.run("--repo", "Mods-Broforce")
 
-    line = re.search(rf"^\s+worktree\s+{re.escape(str(wt))} differs: (.*)$", result.stdout, re.M)
+    line = re.search(rf"^\s+worktree\s+{re.escape(wt.as_posix())} differs: (.*)$", result.stdout, re.M)
     assert line, result.stdout
     assert "Scripts/Makefile.common" in line.group(1)
     assert "BroforceModBuild.targets" not in line.group(1)

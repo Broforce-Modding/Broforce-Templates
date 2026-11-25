@@ -20,6 +20,7 @@ from .colors import ARROW, CHECK, Colors, init_colors
 from .compat import do_compat_check
 from .paths import TemplatesDirNotFound
 from .config import (
+    config_file_problem,
     get_config_file,
     get_configured_repos,
     get_defaults,
@@ -29,19 +30,22 @@ from .config import (
     nix_managed_option,
     save_config,
 )
-from .paths import get_repos_parent, get_templates_dir, get_config_dir, is_windows
-from .project_types import DECLARES_BROMAKER_VERSION, PROJECT_TYPES, get_required_anchors, get_type_names
+from .paths import get_repos_parent, get_templates_dir, get_config_dir, is_windows, is_wsl, shell_quote
+from .project_types import PROJECT_TYPES, get_required_anchors, get_type_names
 from .project import (
     Project,
+    build_path,
     count_projects_in_repo,
     detect_current_repo,
     find_project_by_name,
     find_projects,
     get_repos_to_search,
     is_repo_path,
+    local_path,
     repo_entry,
     repo_name_of,
     repos_for_named_lookup,
+    same_repo_entry,
 )
 from .templates import (
     DEFAULT_LICENSE_ID,
@@ -78,6 +82,7 @@ from .thunderstore import (
     do_init_thunderstore,
     do_package,
     format_age,
+    is_closed_pipe,
     get_cache_file,
     get_dependency_versions,
     get_latest_version_entries,
@@ -100,6 +105,8 @@ from .thunderstore import (
     read_json_file,
     read_version_metadata,
     referenced_libraries,
+    validate_website_url,
+    website_url_check,
 )
 
 app = typer.Typer(
@@ -183,6 +190,13 @@ def _repos_parent() -> str:
     except TemplatesDirNotFound as e:
         print(f"{Colors.FAIL}Error: {e}{Colors.ENDC}")
         raise typer.Exit(1)
+
+
+def _optional_repos_parent() -> Optional[str]:
+    try:
+        return str(get_repos_parent())
+    except TemplatesDirNotFound:
+        return None
 
 
 def _fail_no_repos() -> None:
@@ -374,12 +388,14 @@ class SeedResult:
 
 
 def _normalize_game_path(path: str) -> str:
-    return os.path.abspath(os.path.expanduser(path)).replace('\\', '/')
+    if is_wsl() and re.match(r'^[A-Za-z]:[\\/]', path):
+        return path.replace('\\', '/')
+    return build_path(os.path.abspath(os.path.expanduser(path)).replace('\\', '/'))
 
 
 def _default_profile_game_path() -> Optional[str]:
     umm = r2modman.standard_root() / 'profiles' / r2modman.DEFAULT_PROFILE / 'UMM'
-    return umm.as_posix() if umm.is_dir() else None
+    return build_path(umm.as_posix()) if umm.is_dir() else None
 
 
 def _game_path_for_props(game_path: Optional[str], ask: bool) -> Optional[str]:
@@ -442,11 +458,11 @@ def _other_author(repo_path: str) -> Optional[str]:
     toplevel = git('rev-parse', '--show-toplevel')
     if toplevel is None or normalized(toplevel.strip()) != normalized(repo_path):
         return None
-    name = (git('config', 'user.name') or '').strip()
-    email = (git('config', 'user.email') or '').strip().lower()
+    name = (git('config', 'user.name') or '').strip().casefold()
+    email = (git('config', 'user.email') or '').strip().casefold()
     for line in (git('log', '--no-show-signature', '--format=%an%x00%ae') or '').splitlines():
         author, _, author_email = line.partition('\0')
-        if not ((name and author == name) or (email and author_email.lower() == email)):
+        if not ((name and author.casefold() == name) or (email and author_email.casefold() == email)):
             return author
     return None
 
@@ -525,7 +541,7 @@ def _seed_build_system(repo_path: str, repo_name: str, template_dir: str, repos_
         result.written.append(LOCAL_PROPS_NAME)
         print(f"{Colors.GREEN}Wrote {LOCAL_PROPS_NAME} with BroforcePath {broforce_path}{Colors.ENDC}")
         lib_path = resolve_build_props(scripts_dir).get('LibPath')
-        if not lib_path or not os.path.isdir(lib_path):
+        if not lib_path or not os.path.isdir(local_path(lib_path)):
             print(f"{Colors.WARNING}Warning: LibPath {lib_path} does not exist, so the build will warn BRO0003. "
                   f"Clone BroforceMods beside this repo, or set LibPath in {LOCAL_PROPS_NAME} to the libs folder "
                   f"of a BroforceMods or Broforce-Templates clone.{Colors.ENDC}")
@@ -547,36 +563,42 @@ def _print_next_steps(output_repo_path: str, name: str, template_type: str, type
     if type_info["has_code"]:
         build = resolve_build_props(os.path.join(output_repo_path, 'Scripts'))
         if not build.props_files:
-            steps.append(f'Write {LOCAL_PROPS_NAME}: bt init-repo "{output_repo_path}" --game-path <the game\'s UMM folder>, '
+            steps.append(f'Write {LOCAL_PROPS_NAME}: bt init-repo {shell_quote(output_repo_path)} --game-path <the game\'s UMM folder>, '
                          f'or run bt install UMM-UMM first and bt init-repo finds its profile')
         packages = dict(CSPROJ_LIBRARY_DEPENDENCIES)
         referenced = referenced_libraries(os.path.join(output_repo_path, name))
         for library, minimum in type_info.get("min_library_versions", {}).items():
             if library not in referenced:
                 continue
-            dll = build.get(f'{library}Path') or ''
+            dll = local_path(build.get(f'{library}Path') or '')
             version = doctor.installed_version(dll)[0] if os.path.isfile(dll) else None
             if version is not None and compare_versions(version, minimum) >= 0:
                 continue
             if version is not None:
                 print(f"{Colors.WARNING}Warning: {library} {version} at {dll} is below {minimum}, the minimum the "
                       f"{template_type} builds against{Colors.ENDC}")
-            steps.append(f"Install {library} {minimum} or later, which the {template_type} builds against: "
-                         f"bt install {'-'.join(THUNDERSTORE_PACKAGES[packages[library]])}")
+            package = '-'.join(THUNDERSTORE_PACKAGES[packages[library]])
+            disabled = r2modman.disabled_in(build.get('BroforcePath') or '', package)
+            if disabled:
+                steps.append(f"Enable {package} in r2modman's {disabled.name} profile: the {template_type} builds "
+                             f"against {library} {minimum} or later")
+            else:
+                steps.append(f"Install {library} {minimum} or later, which the {template_type} builds against: "
+                             f"bt install {package}")
         csproj = '/'.join([name, name, f"{name}.csproj"])
         has_makefile = os.path.isfile(os.path.join(output_repo_path, 'Makefile'))
         if is_windows():
             target = _make_target_name(name)
-            msbuild = f'build with msbuild -restore "{csproj}" from a Developer PowerShell for VS'
+            msbuild = f'build with msbuild -restore {shell_quote(csproj)} from a Developer PowerShell for VS'
             routes = (f'{msbuild}, or from Git Bash run make {target} with msbuild on PATH' if has_makefile
                       else f'or {msbuild}')
             steps.append(f'Build it in {output_repo_path}: open {name}/{name}.sln in Visual Studio, {routes}')
             make = f', or from Git Bash with make {target} MSBUILD="dotnet msbuild -restore"' if has_makefile else ''
-            steps.append(f'With only the .NET SDK, build it in {output_repo_path} with dotnet build "{csproj}"{make}')
+            steps.append(f'With only the .NET SDK, build it in {output_repo_path} with dotnet build {shell_quote(csproj)}{make}')
         elif has_makefile:
             steps.append(f"Build it: make {_make_target_name(name)} in {output_repo_path}")
         else:
-            steps.append(f'Build it: msbuild "{csproj}" in {output_repo_path}')
+            steps.append(f'Build it: msbuild {shell_quote(csproj)} in {output_repo_path}')
         steps.append(f"The build installs it into BroforcePath; launch Broforce to test your {template_type}")
     elif template_type == "json-bro":
         pngs = ", ".join(type_info["placeholder_files"])
@@ -587,7 +609,7 @@ def _print_next_steps(output_repo_path: str, name: str, template_type: str, type
         steps.append("Edit the .fa.json file to set the Wearer and sprite")
         steps.append("Replace placeholder.png with your sprite")
     if not thunderstore_done:
-        steps.append(f'Run bt init-thunderstore "{name}" when ready to publish')
+        steps.append(f'Run bt init-thunderstore {shell_quote(name)} when ready to publish')
 
     print(f"\n{Colors.CYAN}Next steps:{Colors.ENDC}")
     for number, step in enumerate(steps, 1):
@@ -697,7 +719,7 @@ def do_create_project(
 
     if not os.path.exists(output_repo_path):
         print(f"{Colors.FAIL}Error: Output repository does not exist: {output_repo_path}{Colors.ENDC}")
-        print(f"{Colors.WARNING}Create it with bt init-repo \"{output_repo_path}\", "
+        print(f"{Colors.WARNING}Create it with bt init-repo {shell_quote(output_repo_path)}, "
               f"or pass -o an existing repo's name or path.{Colors.ENDC}")
         raise typer.Exit(1)
 
@@ -792,13 +814,6 @@ def do_create_project(
     # Check for missing required values in non-interactive mode
     check_missing_required(missing)
 
-    bromaker_version = None
-    if template_type in DECLARES_BROMAKER_VERSION:
-        try:
-            bromaker_version = get_dependency_versions()['BroMaker']
-        except DependencyVersionsUnavailable as e:
-            fail_dependency_versions(e)
-
     # Optional: add RocketLib dependency for mods
     if not with_rocketlib and not non_interactive and template_type == "mod":
         with_rocketlib = prompts.confirm("Add RocketLib dependency?",
@@ -840,7 +855,7 @@ def do_create_project(
         print(f"{Colors.WARNING}Note: --game-path applies only to a repo new to the build system, so it was "
               f"not used here.{Colors.ENDC}")
         if not resolve_build_props(os.path.join(output_repo_path, 'Scripts')).props_files:
-            print(f'{Colors.CYAN}To write {LOCAL_PROPS_NAME} here: bt init-repo "{output_repo_path}" '
+            print(f'{Colors.CYAN}To write {LOCAL_PROPS_NAME} here: bt init-repo {shell_quote(output_repo_path)} '
                   f'--game-path <the game\'s UMM folder>{Colors.ENDC}')
 
     write_license = not no_license and _license_entry(output_repo_path) is None
@@ -861,9 +876,6 @@ def do_create_project(
             find_replace(newRepoPath, type_info["class_prefix"], newNameNoSpaces, fileType)
 
             find_replace(newRepoPath, "AUTHOR_NAME", json.dumps(authorName, ensure_ascii=False)[1:-1], fileType)
-
-        if template_type in DECLARES_BROMAKER_VERSION:
-            find_replace(newRepoPath, "BROMAKER_VERSION", bromaker_version, "*.json")
 
         if type_info["has_code"]:
             regenerate_guids(newRepoPath)
@@ -903,9 +915,9 @@ def do_create_project(
             csproj_rel = '/'.join([newName, newName, f"{newName}.csproj"])
             print(f"\n{Colors.WARNING}This repo's Makefile builds only the projects in PROJECTS. Add:{Colors.ENDC}")
             print(f"  {_make_target_name(newName)}={csproj_rel}")
-        if repo_name_of(output_repo_name) not in get_configured_repos():
+        if not any(same_repo_entry(repos_parent, r, repo_name_of(output_repo_name)) for r in get_configured_repos()):
             print(f"\n{Colors.CYAN}{repo_name_of(output_repo_name)} is not in bt's configured repos. To find its "
-                  f"projects from any folder: bt config add-repo {os.path.abspath(os.path.join(repos_parent, repo_name_of(output_repo_name)))}{Colors.ENDC}")
+                  f"projects from any folder: bt config add-repo {shell_quote(os.path.abspath(os.path.join(repos_parent, repo_name_of(output_repo_name))))}{Colors.ENDC}")
 
         if setup_thunderstore:
             print()
@@ -992,7 +1004,7 @@ def _changelog_of(project: Project) -> str:
     if project.has_thunderstore_metadata:
         print(f"Create Changelog.md in {project.get_releases_path()} with a header like: ## v1.0.0 (unreleased)")
     else:
-        print(f'Run: bt init-thunderstore "{project.name}" (it creates Changelog.md)')
+        print(f'Run: bt init-thunderstore {shell_quote(project.name)} (it creates Changelog.md)')
     raise typer.Exit(1)
 
 
@@ -1000,15 +1012,21 @@ def _open_in_editor(path: str) -> None:
     fallback = 'notepad' if is_windows() else 'nano'
     editor = os.environ.get('EDITOR', os.environ.get('VISUAL', fallback))
     print(f"{Colors.CYAN}Opening {path} in {editor}...{Colors.ENDC}")
+    command = _split_editor(editor, fallback) + [path]
     try:
-        subprocess.run(_split_editor(editor, fallback) + [path], check=True)
+        subprocess.run(command, check=True)
     except FileNotFoundError:
-        print(f"{Colors.FAIL}Error: Editor '{editor.split()[0]}' not found{Colors.ENDC}")
+        print(f"{Colors.FAIL}Error: Editor '{command[0]}' not found{Colors.ENDC}")
         print(f"Set the EDITOR environment variable to your preferred editor")
         raise typer.Exit(1)
     except subprocess.CalledProcessError as e:
         print(f"{Colors.FAIL}Error: Editor exited with code {e.returncode}{Colors.ENDC}")
         raise typer.Exit(1)
+    except OSError as e:
+        # Windows reports a program it can't start without naming it
+        if e.filename is None:
+            e.filename = command[0]
+        raise
 
 
 def _require_menu_terminal(ctx: typer.Context, command: str) -> None:
@@ -1050,7 +1068,6 @@ def main_callback(
         return
 
     _require_menu_terminal(ctx, "bt")
-    repos_parent = _repos_parent()
 
     print(f"{Colors.HEADER}Broforce Mod Tools{Colors.ENDC}\n")
 
@@ -1096,12 +1113,12 @@ def main_callback(
     elif choice == "list":
         list_projects(all_repos=False, json_output=False)
     elif choice == "init":
-        selected = select_projects_interactive(repos_parent, 'init', use_all_repos=False)
+        selected = select_projects_interactive(_repos_parent(), 'init', use_all_repos=False)
         if not selected:
             raise typer.Exit()
         _run_batch(selected, do_init_thunderstore)
     elif choice == "package":
-        selected = select_projects_interactive(repos_parent, 'package', use_all_repos=False)
+        selected = select_projects_interactive(_repos_parent(), 'package', use_all_repos=False)
         if not selected:
             raise typer.Exit()
         _run_batch(selected, do_package)
@@ -1140,7 +1157,7 @@ def main_callback(
     elif choice == "log":
         _menu_log()
     elif choice == "config":
-        _interactive_config(repos_parent)
+        _interactive_config(_optional_repos_parent())
 
 
 def _ask(answer):
@@ -1515,7 +1532,7 @@ def unreleased(
 @exit_on_os_error()
 def compat_check(
     project_name: str = typer.Argument(..., help="The library project: RocketLib or BroMakerLib", autocompletion=_complete_project_names_with_metadata),
-    corpus: Optional[list[str]] = typer.Option(None, "--corpus", help="Directory of <Namespace-Name>/<version>/ packages to use instead of downloading from Thunderstore (repeatable)"),
+    corpus: Optional[list[str]] = typer.Option(None, "--corpus", help="Directory of <Namespace-Name>/<version>/ packages to use instead of downloading from Thunderstore, taking each package's highest version Thunderstore lists (repeatable)"),
     with_dlls: Optional[list[str]] = typer.Option(None, "--with", help="RocketLib.dll, BroMakerLib.dll or dnlib.dll to use instead of the published one (repeatable)"),
     libs: Optional[str] = typer.Option(None, "--libs", help="Directory holding the game assemblies (default: <repos_parent>/BroforceMods/libs)"),
 ):
@@ -1594,7 +1611,7 @@ def _init_repo_config(repo_path: str, repos_parent: str, set_repos_parent: bool)
     When the NixOS module owns repos, the repo is left unregistered, with the refusal printed as a warning.
     """
     if set_repos_parent:
-        config = load_user_config()
+        config = _user_config_to_change()
         config['repos_parent'] = repos_parent
         if not save_config(config):
             print(f"{Colors.FAIL}Error: Failed to save config file{Colors.ENDC}")
@@ -1602,14 +1619,14 @@ def _init_repo_config(repo_path: str, repos_parent: str, set_repos_parent: bool)
         print(f"{Colors.GREEN}Set 'repos_parent' = {repos_parent}{Colors.ENDC}")
 
     entry = repo_entry(repos_parent, repo_path)
-    if entry in get_configured_repos():
+    if any(same_repo_entry(repos_parent, r, entry) for r in get_configured_repos()):
         print(f"{Colors.BLUE}'{entry}' is already in configured repos{Colors.ENDC}")
         return
     refusal = _nix_managed_refusal('repos')
     if refusal:
         print(f"{Colors.WARNING}Warning: {refusal}{Colors.ENDC}")
         return
-    _add_configured_repo(entry)
+    _add_configured_repo(entry, repos_parent)
 
 
 @app.command("init-repo")
@@ -1621,7 +1638,8 @@ def init_repo(
 ):
     """Set up a repo for the build system: shared build files, Makefile, .gitignore, LocalBroforcePath.props, a GPL-3.0 LICENSE when the repo has no license file and no other author's commits, and bt's config."""
     init_colors()
-    repo_path = os.path.abspath(os.path.expanduser(path or os.getcwd()))
+    _user_config_to_change()
+    repo_path = os.path.abspath(os.path.expanduser(local_path(path or os.getcwd())))
     try:
         template_dir = str(get_templates_dir())
     except TemplatesDirNotFound as e:
@@ -1692,7 +1710,7 @@ def log_cmd(
         dll = path.parent / 'UnityModManager.dll'
         hint = ''
         if r2modman.profile_in(str(path.parent.parent)) and not dll.is_file():
-            install = 'bt install UMM-UMM' + (f' --profile {shlex.quote(profile)}' if profile else '')
+            install = 'bt install UMM-UMM' + (f' --profile {shell_quote(profile)}' if profile else '')
             hint = f"; that profile has no Unity Mod Manager ({dll} does not exist): {install}"
         print(f"{Colors.FAIL}Error: no UMM log at {path}{hint}{Colors.ENDC}")
         raise typer.Exit(1)
@@ -2156,11 +2174,7 @@ def config_callback(ctx: typer.Context):
         return
     init_colors()
     _require_menu_terminal(ctx, "bt config")
-    try:
-        repos_parent = str(get_repos_parent())
-    except TemplatesDirNotFound:
-        repos_parent = None
-    _interactive_config(repos_parent)
+    _interactive_config(_optional_repos_parent())
     raise typer.Exit()
 
 
@@ -2171,6 +2185,12 @@ CONFIG_SETTABLE_KEYS = {
     'defaults.namespace': 'Default Thunderstore namespace/author',
     'defaults.website_url': 'Default website URL for Thunderstore packages',
 }
+
+CONFIG_PATH_KEYS = frozenset({'repos_parent', 'release_dir', 'templates_dir'})
+
+
+def _config_path_value(value: str) -> str:
+    return os.path.abspath(os.path.expanduser(local_path(value)))
 
 
 def _nix_managed_refusal(key: str) -> Optional[str]:
@@ -2189,11 +2209,20 @@ def _refuse_if_nix_managed(key: str) -> None:
         raise typer.Exit(1)
 
 
-def _add_configured_repo(repo_name: str) -> list[str]:
+def _user_config_to_change() -> dict:
+    config_file = get_config_file()
+    problem = config_file_problem(config_file)
+    if problem:
+        print(f"{Colors.FAIL}Error: {config_file} {problem}{Colors.ENDC}")
+        raise typer.Exit(1)
+    return load_user_config()
+
+
+def _add_configured_repo(repo_name: str, repos_parent: str) -> list[str]:
     """Append repo_name to the user config's repos unless it is there; return that list."""
-    config = load_user_config()
+    config = _user_config_to_change()
     repos = config.get('repos', [])
-    if repo_name in repos:
+    if any(same_repo_entry(repos_parent, r, repo_name) for r in repos):
         print(f"{Colors.BLUE}'{repo_name}' is already in configured repos{Colors.ENDC}")
         return repos
     repos.append(repo_name)
@@ -2272,7 +2301,15 @@ def config_set(
 
     _refuse_if_nix_managed(key)
 
-    config = load_user_config()
+    if key == 'defaults.website_url':
+        valid, rule = validate_website_url(value)
+        if not valid:
+            print(f"{Colors.FAIL}Error: defaults.website_url '{value}': {rule}{Colors.ENDC}")
+            raise typer.Exit(1)
+
+    config = _user_config_to_change()
+    if value and key in CONFIG_PATH_KEYS:
+        value = _config_path_value(value)
 
     if '.' in key:
         section, subkey = key.split('.', 1)
@@ -2305,10 +2342,12 @@ def config_add_repo(
     """Add a repo to the configured repos list: by name under repos_parent, by absolute path elsewhere."""
     init_colors()
     _refuse_if_nix_managed('repos')
+    try:
+        repos_parent = str(get_repos_parent())
+    except TemplatesDirNotFound:
+        repos_parent = ''
     if name is None or (isinstance(name, str) and name == ''):
-        try:
-            repos_parent = str(get_repos_parent())
-        except TemplatesDirNotFound:
+        if not repos_parent:
             print(f"{Colors.FAIL}Error: Cannot auto-detect repo without repos_parent configured{Colors.ENDC}")
             print(f"Either specify a repo path or run {Colors.CYAN}bt config set repos_parent <path>{Colors.ENDC} first")
             raise typer.Exit(1)
@@ -2319,19 +2358,15 @@ def config_add_repo(
             print(f"Run from within a repo directory, or specify: bt config add-repo <path>")
             raise typer.Exit(1)
     elif is_repo_path(name):
-        path = os.path.abspath(os.path.expanduser(name))
+        path = os.path.abspath(os.path.expanduser(local_path(name)))
         if not os.path.isdir(path):
             print(f"{Colors.FAIL}Error: {path} is not a directory{Colors.ENDC}")
             raise typer.Exit(1)
-        try:
-            repos_parent = str(get_repos_parent())
-        except TemplatesDirNotFound:
-            repos_parent = ''
         repo_name = repo_entry(repos_parent, path) if repos_parent else path.replace('\\', '/')
     else:
         repo_name = name
 
-    repos = _add_configured_repo(repo_name)
+    repos = _add_configured_repo(repo_name, repos_parent)
 
     print(f"\n{Colors.CYAN}Configured repos:{Colors.ENDC}")
     for r in repos:
@@ -2345,16 +2380,19 @@ def config_remove_repo(
     """Remove a repo from the configured repos list."""
     init_colors()
     _refuse_if_nix_managed('repos')
+    try:
+        repos_parent = str(get_repos_parent())
+    except TemplatesDirNotFound:
+        repos_parent = ''
     if is_repo_path(name):
-        try:
-            name = repo_entry(str(get_repos_parent()), name)
-        except TemplatesDirNotFound:
-            name = os.path.abspath(os.path.expanduser(name)).replace('\\', '/')
-    config = load_user_config()
+        name = repo_entry(repos_parent, name) if repos_parent else \
+            os.path.abspath(os.path.expanduser(local_path(name))).replace('\\', '/')
+    config = _user_config_to_change()
     repos = config.get('repos', [])
+    stored = next((r for r in repos if same_repo_entry(repos_parent, r, name)), None)
 
-    if name in repos:
-        repos.remove(name)
+    if stored is not None:
+        repos.remove(stored)
         config['repos'] = repos
         if save_config(config):
             print(f"{Colors.GREEN}Removed '{name}' from configured repos{Colors.ENDC}")
@@ -2378,14 +2416,14 @@ def config_init(
     config_file = get_config_file()
 
     init_hint = "Set values one at a time with: bt config set <key> <value>."
+    _user_config_to_change()
     if config_file.exists():
         print(f"{Colors.BLUE}Config already exists: {config_file}{Colors.ENDC}")
         config = load_config()
         print(json.dumps(config, indent=2))
         if non_interactive:
             raise typer.Exit()
-        overwrite = prompts.confirm("Overwrite existing config?", init_hint, default=False)
-        if not overwrite:
+        if not _ask(prompts.confirm("Overwrite existing config?", init_hint, default=False)):
             raise typer.Exit()
 
     if non_interactive:
@@ -2411,16 +2449,14 @@ def config_init(
         repos_parent_str = load_config().get('repos_parent', '')
     else:
         default_parent = '~/repos' if not is_windows() else ''
-        repos_parent_str = prompts.text("Parent directory containing your mod repos:", init_hint,
-                                        default=default_parent)
-        if repos_parent_str is None:
-            raise typer.Exit()
+        repos_parent_str = _ask(prompts.text("Parent directory containing your mod repos:", init_hint,
+                                             default=default_parent))
         if repos_parent_str:
-            config['repos_parent'] = repos_parent_str
+            config['repos_parent'] = _config_path_value(repos_parent_str)
 
     # Auto-detect repos
     if ask_repos and repos_parent_str:
-        expanded = os.path.expanduser(repos_parent_str)
+        expanded = os.path.expanduser(local_path(repos_parent_str))
         if os.path.isdir(expanded):
             dirs = sorted([
                 d for d in os.listdir(expanded)
@@ -2428,27 +2464,29 @@ def config_init(
             ])
             if dirs:
                 print(f"\n{Colors.CYAN}Found directories:{Colors.ENDC}")
-                selected = prompts.checkbox("Select repos to add:", dirs, "Add repos with: bt config add-repo <path>.")
+                selected = _ask(prompts.checkbox("Select repos to add:", dirs,
+                                                 "Add repos with: bt config add-repo <path>."))
                 if selected:
                     config['repos'] = selected
 
     # Namespace
     if not skip_managed('defaults.namespace'):
-        namespace = prompts.text("Default Thunderstore namespace (author name):", init_hint, default='')
+        namespace = _ask(prompts.text("Default Thunderstore namespace (author name):", init_hint, default=''))
         if namespace:
             config.setdefault('defaults', {})['namespace'] = namespace
 
     # Website URL
     if not skip_managed('defaults.website_url'):
-        website = prompts.text("Default website URL (e.g., GitHub repo URL):", init_hint, default='')
+        website = _ask(prompts.text("Default website URL (e.g., GitHub repo URL):", init_hint, default='',
+                                    validate=website_url_check))
         if website:
             config.setdefault('defaults', {})['website_url'] = website
 
     # Release directory
     if not skip_managed('release_dir'):
-        release_dir = prompts.text("Central release directory (leave empty to skip):", init_hint, default='')
+        release_dir = _ask(prompts.text("Central release directory (leave empty to skip):", init_hint, default=''))
         if release_dir:
-            config['release_dir'] = release_dir
+            config['release_dir'] = _config_path_value(release_dir)
 
     if save_config(config):
         print(f"\n{Colors.GREEN}Config saved to: {config_file}{Colors.ENDC}")
@@ -2483,12 +2521,10 @@ def _interactive_config(repos_parent: Optional[str]):
     elif sub == "add":
         current = detect_current_repo(repos_parent) if repos_parent else None
         repo_name = repo_name_of(current) if current else None
-        if repo_name:
-            use_current = prompts.confirm(f"Add current repo '{repo_name}'?", hint, default=True)
-            if use_current:
-                config_add_repo(name=repo_name)
-                return
-        name = prompts.text("Repo name or path:", hint)
+        if repo_name and _ask(prompts.confirm(f"Add current repo '{repo_name}'?", hint, default=True)):
+            config_add_repo(name=repo_name)
+            return
+        name = _ask(prompts.text("Repo name or path:", hint))
         if name:
             config_add_repo(name=name)
     elif sub == "remove":
@@ -2511,7 +2547,19 @@ def run():
     if json_requested or not sys.stdout.isatty():
         # Rich help truncates long option names to fit its table; plain help prints them whole.
         app.rich_markup_mode = None
-    if json_requested:
-        # Click reports a usage error before any command runs, so the wrapper goes around the whole app
-        output.run_json(lambda: app(prog_name="bt", standalone_mode=False))
-    app(prog_name="bt")
+    try:
+        try:
+            if json_requested:
+                # Click reports a usage error before any command runs, so the wrapper goes around the whole app
+                output.run_json(lambda: app(prog_name="bt", standalone_mode=False))
+            app(prog_name="bt")
+        except SystemExit:
+            sys.stdout.flush()
+            raise
+    except OSError as e:
+        # Click quiets only EPIPE, not Windows' EINVAL for the same closed pipe
+        if not is_closed_pipe(e):
+            raise
+        # The reader closed the pipe (bt log | head); Python would report the failed flush again at exit
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        sys.exit(1)

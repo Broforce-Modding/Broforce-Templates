@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from typing import Optional
 
 from .config import get_configured_repos, get_ignored_projects
+from .paths import is_wsl
 from .project_types import PROJECT_TYPES, get_all_metadata_patterns
 
 
@@ -246,13 +247,15 @@ def _git_ignored_entries(repo_path: str, names: list[str]) -> set[str]:
     if not names:
         return set()
     try:
+        # NUL-separated: text mode writes \n as \r\n on Windows, and git would keep the \r in each path
         result = subprocess.run(
-            ['git', '-C', repo_path, 'check-ignore', '--stdin'],
-            input='\n'.join(names) + '\n', capture_output=True, text=True, timeout=10,
+            ['git', '-C', repo_path, 'check-ignore', '-z', '--stdin'],
+            input='\0'.join(names) + '\0', capture_output=True, text=True, encoding='utf-8', errors='replace',
+            timeout=10,
         )
     except (OSError, subprocess.SubprocessError):
         return set()
-    return {line.rstrip('/') for line in result.stdout.splitlines() if line}
+    return {entry.rstrip('/') for entry in result.stdout.split('\0') if entry}
 
 
 def _top_level_candidates(repo_path: str) -> list[str]:
@@ -481,6 +484,9 @@ def get_releases_path(
 # Repo detection
 # ---------------------------------------------------------------------------
 
+WSL_MOUNT = '/mnt'
+
+
 def _normalize_wsl_path(path: str) -> tuple[str, Optional[str]]:
     """Normalize a path for WSL/Windows cross-compatibility.
 
@@ -490,12 +496,33 @@ def _normalize_wsl_path(path: str) -> tuple[str, Optional[str]]:
     alt = None
     match = re.match(r'^([a-z]):/(.*)', path)
     if match:
-        path = f'/mnt/{match.group(1)}/{match.group(2)}'
+        path = f'{WSL_MOUNT}/{match.group(1)}/{match.group(2)}'
     else:
-        match = re.match(r'^/mnt/([a-z])/(.*)', path)
+        match = re.match(rf'^{re.escape(WSL_MOUNT)}/([a-z])/(.*)', path)
         if match:
             alt = f'{match.group(1)}:/{match.group(2)}'
     return path, alt
+
+
+def local_path(path: str) -> str:
+    forward = path.replace('\\', '/')
+    if not re.match(r'^[A-Za-z]:/', forward) or not is_wsl():
+        return path
+    return _normalize_wsl_path(forward[0].lower() + forward[1:])[0]
+
+
+def is_windows_path(path: str) -> bool:
+    """A path in Windows drive form, or under WSL in its /mnt/<drive>/ form."""
+    forward = path.replace('\\', '/')
+    return bool(re.match(r'^[A-Za-z]:/', forward)
+                or (is_wsl() and re.match(rf'^{re.escape(WSL_MOUNT)}/[A-Za-z](/|$)', forward)))
+
+
+def build_path(path: str) -> str:
+    alt = _normalize_wsl_path(path)[1]
+    if not alt or not is_wsl():
+        return path
+    return alt[0].upper() + alt[1:]
 
 
 def _is_within(path: str, root: str) -> bool:
@@ -530,10 +557,17 @@ def is_repo_path(value: str) -> bool:
 def repo_entry(repos_parent: str, value: str) -> str:
     if not is_repo_path(value):
         return value
-    path = os.path.abspath(os.path.expanduser(value))
+    path = os.path.abspath(os.path.expanduser(local_path(value)))
     if _parts_inside(path, repos_parent) == [os.path.basename(path)]:
         return os.path.basename(path)
     return path.replace('\\', '/')
+
+
+def same_repo_entry(repos_parent: Optional[str], stored: str, entry: str) -> bool:
+    """Whether a stored repos entry names the same repo as entry, a repo_entry() value."""
+    stored = local_path(stored)
+    stored = repo_entry(repos_parent, stored) if repos_parent else stored
+    return os.path.normcase(stored) == os.path.normcase(entry)
 
 
 def detect_current_repo(repos_parent: str) -> Optional[str]:

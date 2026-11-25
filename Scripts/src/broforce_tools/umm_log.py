@@ -1,4 +1,5 @@
 """Read and follow Unity Mod Manager's Log.txt."""
+import errno
 import os
 import re
 import time
@@ -6,7 +7,8 @@ from pathlib import Path
 from typing import Callable, Optional
 
 from . import r2modman
-from .paths import is_windows
+from .paths import is_windows, is_wsl
+from .project import local_path
 from .templates import resolve_build_props
 
 POLL_SECONDS = 0.25
@@ -27,7 +29,7 @@ def log_path(start_dir: str, profile: Optional[str]) -> Path:
     """
     props = resolve_build_props(start_dir)
     if profile is None and props.is_set_by_props('BroforcePath'):
-        root = Path(props.get('BroforcePath'))
+        root = Path(local_path(props.get('BroforcePath')))
         for parts in GAME_FOLDER_UMM_DIRS:
             folder = root.joinpath(*parts)
             if (folder / 'UnityModManager.dll').is_file():
@@ -37,10 +39,15 @@ def log_path(start_dir: str, profile: Optional[str]) -> Path:
 
 
 def player_log_paths() -> list[tuple[str, Path]]:
-    """(label, path) of each place Unity's player log for Broforce is written."""
+    """(label, path) of each place Unity's player log for Broforce is written: under WSL the Windows game's,
+    when Windows' %USERPROFILE% can be read."""
     if is_windows():
-        home = Path(os.environ.get('USERPROFILE') or Path.home())
-        return [('Unity player log', home.joinpath('AppData', 'LocalLow', *PLAYER_LOG_DIR, 'output_log.txt'))]
+        windows_home = os.environ.get('USERPROFILE') or str(Path.home())
+    else:
+        windows_home = r2modman.wsl_windows_env('USERPROFILE') if is_wsl() else None
+    if windows_home:
+        return [('Unity player log',
+                 Path(windows_home).joinpath('AppData', 'LocalLow', *PLAYER_LOG_DIR, 'output_log.txt'))]
     home = Path.home()
     proton_user = home.joinpath('.steam', 'steam', 'steamapps', 'compatdata', STEAM_APP_ID, 'pfx', 'drive_c',
                                 'users', 'steamuser')
@@ -84,8 +91,8 @@ def open_shared(path: Path):
     return open(path, 'rb')
 
 
-# A file UMM has deleted while another handle is open is refused on Windows until that handle closes
-_ABSENT = (FileNotFoundError, PermissionError) if is_windows() else (FileNotFoundError,)
+# Under WSL a handle to a file Windows deleted, or deleted and recreated, fails its fstat or read with these
+_REPLACED_ERRNOS = frozenset(getattr(errno, name) for name in ('ENOENT', 'ENODATA', 'ESTALE') if hasattr(errno, name))
 
 
 def _decode(line: bytes) -> str:
@@ -136,7 +143,8 @@ def follow(path: Path, write: Callable[[list[str]], None], tail: Optional[int] =
            select: Optional[ModFilter] = None) -> None:
     """Write the file's lines as they are appended, following it by name until interrupted.
 
-    A file whose st_ino changed, or that shrank, is read from its start; an absent one is waited for.
+    A file whose st_ino changed, or that shrank, is read from its start; an absent one, or one whose fstat or read
+    fails because it was replaced, is waited for.
     No handle is held between polls. tail limits the lines the first poll finds to the last tail of them.
     """
     select = select or ModFilter(None)
@@ -150,22 +158,31 @@ def follow(path: Path, write: Callable[[list[str]], None], tail: Optional[int] =
             pending = b''
 
     while True:
+        data = None
         try:
             handle = open_shared(path)
-        except _ABSENT:
+        # Windows refuses a file deleted while another handle is open, and WSL one a Windows handle doesn't share reads of
+        except ((FileNotFoundError, PermissionError) if is_windows() or is_wsl() else (FileNotFoundError,)):
+            pass
+        else:
+            try:
+                with handle:
+                    stat = os.fstat(handle.fileno())
+                    if stat.st_ino != ident or stat.st_size < offset:
+                        flush_pending()
+                        select.reset()
+                        offset = 0
+                    ident = stat.st_ino
+                    handle.seek(offset)
+                    data = handle.read()
+            except OSError as e:
+                if e.errno not in _REPLACED_ERRNOS:
+                    raise
+        if data is None:
             flush_pending()
             select.reset()
             offset, ident = 0, None
         else:
-            with handle:
-                stat = os.fstat(handle.fileno())
-                if stat.st_ino != ident or stat.st_size < offset:
-                    flush_pending()
-                    select.reset()
-                    offset = 0
-                ident = stat.st_ino
-                handle.seek(offset)
-                data = handle.read()
             offset += len(data)
             *complete, pending = (pending + data).split(b'\n')
             lines = select([_decode(line) for line in complete])

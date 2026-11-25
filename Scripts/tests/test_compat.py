@@ -1,4 +1,5 @@
 """Tests for bt compat-check: corpus reading, classification, report, errors and the C# runner."""
+import json
 import os
 import re
 import shutil
@@ -21,7 +22,6 @@ from broforce_tools.compat import (
     PackagedDll,
     ScanResult,
     consumers,
-    corpus_packages,
     do_compat_check,
     library_copy,
     run_scan,
@@ -29,9 +29,10 @@ from broforce_tools.compat import (
     unreadable_dlls,
 )
 from broforce_tools.project import Project
+from broforce_tools import thunderstore
 from broforce_tools.thunderstore import CommunityListingUnavailable
 
-from conftest import FIXTURES_DIR, make_mod, run_bt
+from conftest import FIXTURES_DIR, NO_FOLDER_PERMISSIONS, RUNNING_AS_ROOT, WINDOWS, make_mod, run_bt
 
 FIXTURE_BRO_DLL = FIXTURES_DIR / "assemblies" / "FixtureBro.dll"
 
@@ -63,11 +64,18 @@ def missing(member, library="BroMakerLib", sites=("Mod.Start",)) -> MissingMembe
 
 
 class World:
-    """A BroMakerLib project, a corpus holding the published libraries, and game assemblies."""
+    """A BroMakerLib project, a corpus holding the published libraries, game assemblies, and a Thunderstore listing.
 
-    def __init__(self, repo, root):
+    The listing names every version folder in the corpus dirs a check is given, except those in unlisted.
+    """
+
+    def __init__(self, repo, root, monkeypatch):
         self.repo = repo
         self.corpus = root / "corpus"
+        self.dirs = [str(self.corpus)]
+        self.unlisted: set[tuple[str, str]] = set()
+        self.listing_age = None
+        monkeypatch.setattr(compat, "load_community_listing", lambda: (self.listing(), self.listing_age))
         self.libs = root / "libs"
         self.libs.mkdir()
         for name in compat.GAME_ASSEMBLIES:
@@ -76,12 +84,31 @@ class World:
             add_file(self.corpus, package, version, relative)
         self.project = self.make_library("BroMakerLib")
 
-    def make_library(self, name) -> Project:
+    def make_library(self, name, version="9.0.0") -> Project:
+        """A built library project whose Info.json Version is above the corpus's copies."""
         make_mod(self.repo, name, manifest=False)
+        (self.repo / name / "_ModContent" / "Info.json").write_text(json.dumps({"Id": name, "Version": version}))
         return Project(name, self.repo.name, name, str(self.repo.parent))
+
+    def listing(self) -> list[dict]:
+        versions: dict[str, list[dict]] = {}
+        for folder in compat._version_folders(self.dirs):
+            if (folder.name, folder.version) not in self.unlisted:
+                versions.setdefault(folder.name, []).append({"version_number": folder.version, "is_active": True})
+        return [{"full_name": name, "versions": entries} for name, entries in versions.items()]
+
+    def unlist(self, package, *versions) -> None:
+        self.unlisted.update((package, version) for version in versions)
+
+    def set_version(self, version) -> Project:
+        (Path(self.project.project_dir) / "_ModContent" / "Info.json").write_text(
+            json.dumps({"Id": self.project.name, "Version": version}))
+        return self.project
 
     def check(self, project=None, corpus=None, with_dlls=(), libs=None) -> int:
         """Run the check and return its exit code."""
+        if corpus:
+            self.dirs = corpus
         try:
             do_compat_check(project or self.project, [str(self.corpus)] if corpus is None else corpus,
                             list(with_dlls), str(self.libs) if libs is None else libs)
@@ -91,8 +118,8 @@ class World:
 
 
 @pytest.fixture
-def world(bt_env, tmp_path):
-    return World(bt_env, tmp_path)
+def world(bt_env, tmp_path, monkeypatch):
+    return World(bt_env, tmp_path, monkeypatch)
 
 
 @pytest.fixture
@@ -118,32 +145,21 @@ def section(output, title, next_title):
 
 
 class TestCorpusPackages:
-    def test_takes_the_highest_version_across_dirs(self, tmp_path):
-        first, second = tmp_path / "first", tmp_path / "second"
-        (first / "A-Mod" / "1.2.0").mkdir(parents=True)
-        (first / "A-Mod" / "1.10.0").mkdir()
-        (second / "A-Mod" / "1.9.0").mkdir(parents=True)
-        (second / "B-Mod" / "3.0.0").mkdir(parents=True)
-        assert corpus_packages([str(first), str(second)]) == [
-            package_at(first, "A-Mod", "1.10.0"), package_at(second, "B-Mod", "3.0.0"),
-        ]
+    def test_takes_the_highest_version_across_dirs(self, world, scans, tmp_path):
+        second = tmp_path / "second"
+        add_consumer(world.corpus, "A-Mod", "1.2.0", "A.dll")
+        highest = add_consumer(world.corpus, "A-Mod", "1.10.0", "A.dll")
+        add_consumer(second, "A-Mod", "1.9.0", "A.dll")
+        other = add_consumer(second, "B-Mod", "3.0.0", "B.dll")
+        assert world.check(corpus=[str(world.corpus), str(second)]) == 0
+        assert scans["__calls__"][0]["mods"] == [highest, other]
 
-    def test_a_later_dir_can_win(self, tmp_path):
-        first, second = tmp_path / "first", tmp_path / "second"
-        (first / "A-Mod" / "1.0.0").mkdir(parents=True)
-        (second / "A-Mod" / "2.0.0").mkdir(parents=True)
-        assert corpus_packages([str(first), str(second)]) == [package_at(second, "A-Mod", "2.0.0")]
-
-    def test_skips_everything_outside_the_layout(self, tmp_path):
-        (tmp_path / "_state" / "1.0.0").mkdir(parents=True)
-        (tmp_path / "A-Mod" / "_state").mkdir(parents=True)
-        (tmp_path / "A-Mod" / "1.0.0.123.partial").mkdir()
-        (tmp_path / "A-Mod" / "2.0.0").write_text("a file")
-        (tmp_path / "notes.txt").write_text("a file")
-        assert corpus_packages([str(tmp_path)]) == []
-
-    def test_a_missing_dir_holds_nothing(self, tmp_path):
-        assert corpus_packages([str(tmp_path / "absent")]) == []
+    def test_a_later_dir_can_win(self, world, scans, tmp_path):
+        second = tmp_path / "second"
+        add_consumer(world.corpus, "A-Mod", "1.0.0", "A.dll")
+        later = add_consumer(second, "A-Mod", "2.0.0", "A.dll")
+        assert world.check(corpus=[str(world.corpus), str(second)]) == 0
+        assert scans["__calls__"][0]["mods"] == [later]
 
 
 class TestConsumers:
@@ -221,12 +237,12 @@ class TestLibraryCopy:
     def test_finds_the_file_inside_the_named_package(self, tmp_path):
         path = add_file(tmp_path, "UMM-UMM", "1.1.0", "UMM/Core/dnlib.dll")
         add_file(tmp_path, "A-Mod", "1.0.0", "dnlib.dll")
-        packages = corpus_packages([str(tmp_path)])
+        packages = [package_at(tmp_path, "A-Mod", "1.0.0"), package_at(tmp_path, "UMM-UMM", "1.1.0")]
         assert library_copy(packages, "UMM-UMM", "dnlib.dll") == PackagedDll(package_at(tmp_path, "UMM-UMM", "1.1.0"), path)
 
     def test_none_without_the_package_or_the_file(self, tmp_path):
         add_file(tmp_path, "UMM-UMM", "1.1.0", "UMM/Core/other.dll")
-        packages = corpus_packages([str(tmp_path)])
+        packages = [package_at(tmp_path, "UMM-UMM", "1.1.0")]
         assert library_copy(packages, "UMM-UMM", "dnlib.dll") is None
         assert library_copy(packages, "B-Absent", "dnlib.dll") is None
 
@@ -497,7 +513,8 @@ class TestErrors:
         os.remove(os.path.join(world.project.project_dir, "_ModContent", "BroMakerLib.dll"))
         self.expect_error(world, capsys, "Build the project first")
 
-    @pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory permissions")
+    @NO_FOLDER_PERMISSIONS
+    @pytest.mark.skipif(RUNNING_AS_ROOT, reason="root ignores directory permissions")
     def test_an_unwritable_cache_directory_ends_in_an_error_line(self, world, monkeypatch, tmp_path):
         cache = tmp_path / "locked-cache"
         cache.mkdir()
@@ -596,6 +613,22 @@ class TestThunderstoreCorpus:
         out = capsys.readouterr().out
         assert "Could not download A-Mod: https://example.test: boom" in out[out.index("Warnings"):]
 
+    def test_only_version_folders_of_named_packages_are_scanned(self, world, scans, monkeypatch):
+        kept = add_consumer(world.corpus, "A-Mod", "1.0.0", "A.dll")
+        add_consumer(world.corpus, "_state", "1.0.0", "A.dll")
+        add_consumer(world.corpus, "B-Mod", "1.0.0.123.partial", "B.dll")
+        add_consumer(world.corpus, "C-Mod", "_state", "C.dll")
+        (world.corpus / "A-Mod" / "2.0.0").write_text("a file")
+        (world.corpus / "notes.txt").write_text("a file")
+        assert self.thunderstore_world(world, monkeypatch).check(corpus=[]) == 0
+        assert scans["__calls__"][0]["mods"] == [kept]
+
+    def test_a_missing_corpus_folder_holds_no_library(self, world, scans, monkeypatch, capsys):
+        self.thunderstore_world(world, monkeypatch)
+        monkeypatch.setattr(compat, "get_corpus_dir", lambda: str(world.corpus / "absent"))
+        assert world.check(corpus=[]) == 1
+        assert "Error: The corpus has no BroMakerLib.dll in BroMaker-BroMaker" in capsys.readouterr().out
+
     @pytest.mark.parametrize("package", ["BroMaker-BroMaker", "RocketLib-RocketLib", "UMM-UMM"])
     def test_a_failed_required_package_is_an_error(self, world, scans, monkeypatch, capsys, package):
         thunderstore_world = self.thunderstore_world(world, monkeypatch, failures={package: "boom"})
@@ -667,7 +700,9 @@ namespace RocketLib.Utils
         // Mono binds dnlib by name without the handler; the .NET Framework does not, so ask the handler directly.
         private static string AskTheHandler()
         {
-            FieldInfo field = typeof(AppDomain).GetField("AssemblyResolve", BindingFlags.Instance | BindingFlags.NonPublic);
+            // Mono names the event's field AssemblyResolve, the .NET Framework _AssemblyResolve
+            BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
+            FieldInfo field = typeof(AppDomain).GetField("AssemblyResolve", flags) ?? typeof(AppDomain).GetField("_AssemblyResolve", flags);
             if (field == null) { return "no AssemblyResolve field on AppDomain"; }
             ResolveEventHandler handler = field.GetValue(AppDomain.CurrentDomain) as ResolveEventHandler;
             if (handler == null) { return "no AssemblyResolve handler registered"; }
@@ -724,10 +759,12 @@ namespace RocketLib { public static class Other { } }
 @pytest.fixture(scope="session")
 def stub_assemblies(tmp_path_factory):
     """A stub dnlib.dll and RocketLib.dlls, in separate folders so dnlib is not next to the scanner."""
-    mono = shutil.which("mono")
-    compiler = shutil.which("mcs") or shutil.which("csc")
-    if not mono or not compiler:
+    if not WINDOWS and not shutil.which("mono"):
         pytest.skip("needs Mono and a C# compiler")
+    try:
+        compiler = compat._compiler()
+    except CompatError:
+        pytest.skip("needs a C# compiler")
     root = tmp_path_factory.mktemp("stubs")
     folders = {name: root / name for name in ("dnlib", "absent", "scanner", "no_scan", "no_scanner")}
     for folder in folders.values():
@@ -810,7 +847,7 @@ class TestRunScan:
 
     def test_a_library_without_the_scanner_says_so(self, stub_assemblies):
         scanner = stub_assemblies["no_scanner"]
-        with pytest.raises(CompatError, match=f"{scanner} has no ReferenceScanner"):
+        with pytest.raises(CompatError, match=f"{re.escape(scanner)} has no ReferenceScanner"):
             self.scan(stub_assemblies, ["/mods/Clean.dll"], scanner=scanner)
 
     def test_a_scanner_lacking_the_routine_exits_nonzero(self, stub_assemblies):
@@ -829,8 +866,12 @@ class TestCommandEndToEnd:
 
     def run(self, world, env_paths, *extra):
         add_file(world.corpus, "UMM-UMM", "1.1.0", "UMM/Core/dnlib.dll", Path(env_paths["dnlib"]).read_bytes())
+        cache = Path(os.environ["BROFORCE_CACHE_DIR"])
+        thunderstore._write_cached_listing(str(cache / thunderstore.COMMUNITY_LISTING_FILE), world.listing())
+        unreachable = "http://127.0.0.1:9"
         return run_bt(["compat-check", "BroMakerLib", "--corpus", str(world.corpus), "--libs", str(world.libs), *extra],
-                      world.repo, timeout=60)
+                      world.repo, timeout=60, env={"https_proxy": unreachable, "HTTPS_PROXY": unreachable,
+                                                      "no_proxy": "", "NO_PROXY": ""})
 
     def test_a_regression_exits_1_and_is_named(self, world, stub_assemblies):
         add_consumer(world.corpus, "A-Regressed", "1.0.0", "Regressed.dll")
@@ -853,6 +894,7 @@ class TestCommandEndToEnd:
         result = self.run(world, stub_assemblies, "--with", stub_assemblies["scanner"])
         assert result.returncode == 0, result.stdout
         assert "This build breaks 0 mods" in result.stdout
+        assert "using the package list cached" in result.stdout
 
     def test_a_rocketlib_without_the_scanner_ends_in_an_error_line(self, world, stub_assemblies):
         result = self.run(world, stub_assemblies, "--with", stub_assemblies["no_scanner"])
@@ -861,7 +903,7 @@ class TestCommandEndToEnd:
         assert "Traceback" not in result.stdout
 
     def test_the_runner_source_has_no_syntax_past_csharp_5(self, stub_assemblies, tmp_path):
-        compiler = shutil.which("mcs")
+        compiler = compat._compiler() if WINDOWS else shutil.which("mcs")
         if not compiler:
             pytest.skip("needs mcs")
         result = subprocess.run([compiler, "-langversion:5", f"-out:{tmp_path / 'r.exe'}", str(compat.RUNNER_SOURCE)],
@@ -880,3 +922,124 @@ class TestPackaging:
         for script in ("broforce-tools", "broforce-tools-completion.ps1"):
             text = (completions / script).read_text(encoding="utf-8")
             assert "compat-check" in text and "--corpus" in text and "--libs" in text and "--with" in text
+
+
+class TestUnpublishedBaseline:
+    BROMAKER = "UMM/Mods/BroMakerLib/BroMakerLib.dll"
+    ROCKETLIB = "UMM/Mods/RocketLib/RocketLib.dll"
+    SKIPPED = "Skipped copies Thunderstore doesn't list:"
+
+    def imported(self, world, package, version, relative):
+        add_file(world.corpus, package, version, relative)
+        add_file(world.corpus, package, version, "mm_v2_manifest.json", b"{}")
+        return world.corpus / package / version
+
+    def test_an_import_at_a_listed_version_above_a_lower_download_is_the_baseline(self, world, scans, capsys):
+        project = world.set_version("2.7.0")
+        add_file(world.corpus, "BroMaker-BroMaker", "2.6.1", self.BROMAKER)
+        add_file(world.corpus, "RocketLib-RocketLib", "2.4.2", self.ROCKETLIB)
+        self.imported(world, "BroMaker-BroMaker", "2.6.2", self.BROMAKER)
+        self.imported(world, "RocketLib-RocketLib", "2.4.3", self.ROCKETLIB)
+        bromaker = self.imported(world, "BroMaker-BroMaker", "2.7.0", self.BROMAKER)
+        rocketlib = self.imported(world, "RocketLib-RocketLib", "2.4.4", self.ROCKETLIB)
+        world.unlist("BroMaker-BroMaker", "2.7.0")
+        world.unlist("RocketLib-RocketLib", "2.4.4")
+        assert world.check(project) == 0
+        out = capsys.readouterr().out
+        assert "Published: BroMaker 2.6.2, RocketLib 2.4.3" in out
+        assert (f"{self.SKIPPED} BroMaker-BroMaker 2.7.0 ({bromaker}), RocketLib-RocketLib 2.4.4 ({rocketlib})") in out
+        baseline = scans["__calls__"][1]["libraries"]
+        assert baseline[0].startswith(str(world.corpus / "BroMaker-BroMaker" / "2.6.2"))
+        assert baseline[1].startswith(str(world.corpus / "RocketLib-RocketLib" / "2.4.3"))
+
+    def test_a_package_the_listing_does_not_name_is_not_scanned(self, world, scans, capsys):
+        listed = add_consumer(world.corpus, "A-Bro", "1.0.0", "Bro.dll")
+        same_version = add_consumer(world.corpus, "VojkanSE87-Cobro", "1.0.4", "Cobro.dll")
+        add_consumer(world.corpus, "Vojkan-Cobro", "1.0.4", "Cobro.dll")
+        world.unlist("Vojkan-Cobro", "1.0.4")
+        assert world.check() == 0
+        out = capsys.readouterr().out
+        assert f"{self.SKIPPED} Vojkan-Cobro 1.0.4 ({world.corpus / 'Vojkan-Cobro' / '1.0.4'})" in out
+        assert "Vojkan-Cobro" not in out.split(self.SKIPPED)[1].split("\n", 1)[1]
+        assert all(scan["mods"] == [listed, same_version] for scan in scans["__calls__"])
+
+    def test_a_package_whose_highest_folder_is_unlisted_falls_back_to_its_highest_listed_one(self, world, scans, capsys):
+        add_consumer(world.corpus, "A-Bro", "1.0.0", "Bro.dll")
+        fallback = add_consumer(world.corpus, "A-Bro", "1.1.0", "Bro.dll")
+        add_consumer(world.corpus, "A-Bro", "1.2.0", "Bro.dll")
+        world.unlist("A-Bro", "1.2.0")
+        assert world.check() == 0
+        out = capsys.readouterr().out
+        assert all(scan["mods"] == [fallback] for scan in scans["__calls__"])
+        assert "A-Bro 1.1.0  Bro.dll" in section(out, "Still working", "Warnings")
+        assert f"{self.SKIPPED} A-Bro 1.2.0 ({world.corpus / 'A-Bro' / '1.2.0'})" in out
+
+    def test_a_library_with_no_listed_folder_stops_the_check(self, world, scans, capsys):
+        newer = self.imported(world, "BroMaker-BroMaker", "2.7.0", self.BROMAKER)
+        world.unlist("BroMaker-BroMaker", "2.6.2", "2.7.0")
+        assert world.check() == 1
+        out = capsys.readouterr().out
+        assert (f"Error: The corpus has no published copy of BroMaker-BroMaker: Thunderstore lists none of {newer}, "
+                f"{world.corpus / 'BroMaker-BroMaker' / '2.6.2'}. Drop --corpus, or add a published version of "
+                f"BroMaker-BroMaker to the corpus") in out
+        assert scans["__calls__"] == []
+
+    def test_a_newer_downloaded_copy_stops_the_check(self, world, scans, capsys):
+        project = world.set_version("2.7.0")
+        add_file(world.corpus, "BroMaker-BroMaker", "2.8.0", self.BROMAKER)
+        assert world.check(project) == 1
+        folder = world.corpus / "BroMaker-BroMaker" / "2.8.0"
+        assert (f"Error: The corpus's published copy, BroMaker-BroMaker 2.8.0 ({folder}), is newer than this "
+                f"build's Info.json Version 2.7.0. Build from current source, raise Version, or pass the copy to "
+                f"compare against with --with") in capsys.readouterr().out
+        assert scans["__calls__"] == []
+
+    def test_a_downloaded_copy_at_the_builds_version_passes_quietly(self, world, scans, capsys):
+        project = world.set_version("2.7.0")
+        add_file(world.corpus, "BroMaker-BroMaker", "2.7.0", self.BROMAKER)
+        assert world.check(project) == 0
+        out = capsys.readouterr().out
+        assert "Published: BroMaker 2.7.0" in out
+        assert "Warning" not in out.split("Compatibility check")[0]
+        assert "Skipped" not in out
+
+    def test_with_bypasses_the_choice(self, world, scans, capsys, tmp_path):
+        self.imported(world, "BroMaker-BroMaker", "2.7.0", self.BROMAKER)
+        world.unlist("BroMaker-BroMaker", "2.6.2", "2.7.0")
+        replacement = tmp_path / "given" / "BroMakerLib.dll"
+        replacement.parent.mkdir()
+        replacement.write_bytes(b"")
+        assert world.check(with_dlls=[str(replacement)]) == 0, capsys.readouterr().out
+        assert scans["__calls__"][1]["libraries"][0] == str(replacement)
+
+    def test_the_consumer_scan_uses_the_listed_copy_of_the_other_library(self, world, scans, monkeypatch):
+        real = compat.assembly_references
+        monkeypatch.setattr(compat, "assembly_references", lambda path: {"RocketLib": "2.4.0.0"}
+                            if os.path.basename(path) == "BroMakerLib.dll" else real(path))
+        self.imported(world, "BroMaker-BroMaker", "2.7.0", self.BROMAKER)
+        world.unlist("BroMaker-BroMaker", "2.7.0")
+        listed = str(world.corpus / "BroMaker-BroMaker" / "2.6.2" / "UMM" / "Mods" / "BroMakerLib" / "BroMakerLib.dll")
+        assert world.check(world.make_library("RocketLib")) == 0
+        for scan in scans["__calls__"]:
+            assert [m for m in scan["mods"] if m.endswith("BroMakerLib.dll")] == [listed]
+            assert scan["libraries"][1] == listed
+
+
+class TestCorpusListing:
+    def test_no_listing_and_no_cached_copy_stops_the_check(self, world, scans, monkeypatch, capsys):
+        def unavailable():
+            raise CommunityListingUnavailable("Could not fetch the Thunderstore package list: offline")
+
+        monkeypatch.setattr(compat, "load_community_listing", unavailable)
+        assert world.check() == 1
+        out = capsys.readouterr().out
+        assert ("Error: Could not fetch the Thunderstore package list: offline. --corpus needs Thunderstore's "
+                "package list to tell published copies apart") in out
+        assert scans["__calls__"] == []
+
+    def test_a_cached_listing_runs_and_warns_its_age(self, world, scans, capsys):
+        world.listing_age = 2 * 3600
+        assert world.check() == 0
+        out = capsys.readouterr().out
+        assert "Warning: Thunderstore is unreachable; using the package list cached 2.0h ago" in out
+        assert "This build breaks 0 mods" in out

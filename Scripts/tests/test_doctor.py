@@ -2,6 +2,7 @@
 import json
 import os
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -9,11 +10,17 @@ import pytest
 
 from broforce_tools import cli
 from broforce_tools.colors import ARROW
+from broforce_tools.project import repo_name_of
 from broforce_tools.sync import SYNCED_FILES
+from conftest import WINDOWS, shell_quoted
 
 TARGETS = "Scripts/BroforceModBuild.targets"
 BUNDLE_REVISION = 5
 MSBUILD_VSWHERE_FIND = r"MSBuild\**\Bin\MSBuild.exe"
+VSWHERE_QUERY = ["-latest", "-products", "*", "-requires", "Microsoft.Component.MSBuild", "-find", MSBUILD_VSWHERE_FIND]
+NO_MONO_ON_WINDOWS = pytest.mark.skipif(WINDOWS, reason="doctor's mono check runs only outside Windows")
+NO_MSBUILD_VARIABLE_ON_WINDOWS = pytest.mark.skipif(WINDOWS, reason="doctor reads MSBUILD only outside Windows")
+NO_WSL_ON_WINDOWS = pytest.mark.skipif(WINDOWS, reason="WSL runs Linux Python")
 
 
 def revision_text(revision, body="source"):
@@ -21,11 +28,42 @@ def revision_text(revision, body="source"):
     return f"{header}{body}\n"
 
 
-def stand_in(path: Path, script: str) -> Path:
+def stand_in(path: Path, script: str, batch: str = "exit /b 0") -> Path:
+    """A command at path running script under /bin/sh, or on Windows path.cmd running batch; returns the path a
+    PATH lookup finds."""
     path.parent.mkdir(parents=True, exist_ok=True)
+    if WINDOWS:
+        path.with_name(f"{path.name}.cmd").write_text(f"@echo off\n{batch}\n")
+        return Path(shutil.which(path.name, path=str(path.parent)))
     path.write_text(f"#!/bin/sh\n{script}\n")
     path.chmod(0o755)
     return path
+
+
+def placeholder(path: Path) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"")
+    return path
+
+
+def vswhere_stand_in(monkeypatch, program_files: Path, found) -> None:
+    """A vswhere.exe printing found for doctor's query, and noise on stderr. Windows runs only a real executable as
+    vswhere.exe, so there the run of a placeholder is faked."""
+    vswhere = program_files / "Microsoft Visual Studio" / "Installer" / "vswhere.exe"
+    if not WINDOWS:
+        stand_in(vswhere, f"echo 'noise on stderr' >&2\n"
+                          f"[ \"$*\" = '{' '.join(VSWHERE_QUERY)}' ] && printf '%s\\n' '{found}'")
+        return
+    placeholder(vswhere)
+    run = subprocess.run
+
+    def run_vswhere(command, **kwargs):
+        if command[0] != str(vswhere):
+            return run(command, **kwargs)
+        out = f"{found}\r\n" if command[1:] == VSWHERE_QUERY else ""
+        return subprocess.CompletedProcess(command, 0, out, "noise on stderr\r\n")
+
+    monkeypatch.setattr(subprocess, "run", run_vswhere)
 
 
 def library(mods: Path, folder: str, name: str, version):
@@ -70,19 +108,20 @@ class World:
         self.profile = self.xdg / "r2modmanPlus-local" / "Broforce" / "profiles" / "Default" / "UMM"
         self.mods = self.profile / "Mods"
 
-        for folder in ("home", "xdg", "appdata", "localappdata"):
+        for folder in ("home", "xdg", "appdata", "localappdata", "programfiles86"):
             (tmp / folder).mkdir()
         monkeypatch.setenv("HOME", str(tmp / "home"))
         monkeypatch.setenv("XDG_CONFIG_HOME", str(self.xdg))
         monkeypatch.setenv("APPDATA", str(tmp / "appdata"))
         monkeypatch.setenv("LOCALAPPDATA", str(tmp / "localappdata"))
+        monkeypatch.setenv("ProgramFiles(x86)", str(tmp / "programfiles86"))
         monkeypatch.setenv("BROFORCE_CONFIG_DIR", str(self.config))
         monkeypatch.setenv("BROFORCE_REPOS_PARENT", str(self.root))
         monkeypatch.setenv("BROFORCE_TEMPLATES_DIR", str(self.bundle))
         monkeypatch.setenv("PATH", str(self.bin))
         self.proc_version = tmp / "proc_version"
         self.proc_version.write_text("Linux version 6.18.59 (nixbld@localhost)\n")
-        monkeypatch.setattr("broforce_tools.doctor.PROC_VERSION", str(self.proc_version))
+        monkeypatch.setattr("broforce_tools.paths.PROC_VERSION", str(self.proc_version))
         monkeypatch.delenv("NO_COLOR", raising=False)
         monkeypatch.delenv("MSBUILD", raising=False)
         for key in list(os.environ):
@@ -98,7 +137,7 @@ class World:
         library(self.mods, "BroMaker-BroMaker", "BroMakerLib", "2.7.0")
         library(self.mods, "RocketLib-RocketLib", "RocketLib", "2.4.3")
         self.project("MyBro", ["BroMakerLib", "RocketLib"])
-        stand_in(self.bin / "msbuild", "exit 0")
+        self.msbuild = stand_in(self.bin / "msbuild", "exit 0")
 
         for f in SYNCED_FILES:
             source = self.bundle / f.templates
@@ -162,9 +201,7 @@ def fix_line(fix):
 
 def fake_windows(monkeypatch):
     monkeypatch.setattr("broforce_tools.doctor.is_windows", lambda: True)
-    program_files = Path(os.environ["HOME"]).parent / "programfiles86"
-    monkeypatch.setenv("ProgramFiles(x86)", str(program_files))
-    return program_files
+    return Path(os.environ["ProgramFiles(x86)"])
 
 
 class TestCompleteFixture:
@@ -220,7 +257,8 @@ class TestEachCheckFailingAlone:
     def test_an_unregistered_repo(self, world, monkeypatch, capfd):
         world.set_repos([])
 
-        self.assert_fails_alone(monkeypatch, capfd, "repo", f"bt config add-repo {world.repo}")
+        self.assert_fails_alone(monkeypatch, capfd, "repo",
+                                f"bt config add-repo {shell_quoted(repo_name_of(str(world.repo)))}")
 
     def test_a_missing_default_libpath_gives_bro0003s_text(self, world, monkeypatch, capfd):
         (world.root / "BroforceMods" / "libs").rmdir()
@@ -278,6 +316,7 @@ class TestEachCheckFailingAlone:
     def test_no_props_file_names_init_repo(self, world, monkeypatch, capfd):
         (world.repo / "LocalBroforcePath.props").unlink()
         steam = Path(os.environ["HOME"]) / ".steam/steam/steamapps/common/Broforce"
+        monkeypatch.setattr("broforce_tools.templates.WINDOWS_STEAM_BROFORCE", str(steam))
         library(steam / "Mods", "BroMaker-BroMaker", "BroMakerLib", "2.7.0")
         library(steam / "Mods", "", "RocketLib", "2.4.3")
 
@@ -322,10 +361,11 @@ class TestEachCheckFailingAlone:
         assert "no Info.json" in check["message"]
 
     def test_no_msbuild_on_path(self, world, monkeypatch, capfd):
-        (world.bin / "msbuild").unlink()
+        world.msbuild.unlink()
 
         self.assert_fails_alone(
             monkeypatch, capfd, "toolchain",
+            "install Visual Studio 2022 or its Build Tools with MSBuild, or the .NET SDK" if WINDOWS else
             "install mono's msbuild, or set MSBUILD to a build command on PATH, such as "
             "MSBUILD=\"dotnet msbuild -restore\"")
 
@@ -364,10 +404,11 @@ class TestEachCheckFailingAlone:
         assert code == 1
         document = json.loads(out)
         assert document["ok"] is False
-        assert {"name": "repo", "status": "fail", "message": f"{world.repo} is not registered",
-                "fix": f"bt config add-repo {world.repo}"} in document["checks"]
+        checkout = repo_name_of(str(world.repo))
+        assert {"name": "repo", "status": "fail", "message": f"{checkout} is not registered",
+                "fix": f"bt config add-repo {shell_quoted(checkout)}"} in document["checks"]
         assert "error" not in document
-        assert fix_line(f"bt config add-repo {world.repo}") in err
+        assert fix_line(f"bt config add-repo {shell_quoted(checkout)}") in err
 
 
 class TestProps:
@@ -504,9 +545,10 @@ class TestToolchain:
     def test_a_stand_in_msbuild_on_path(self, world, monkeypatch, capfd):
         code, document, checks = checks_of(monkeypatch, capfd)
 
-        assert checks["toolchain"] == {"name": "toolchain", "status": "pass",
-                                       "message": f"msbuild ({world.bin / 'msbuild'})", "fix": None}
+        message = f"msbuild {world.msbuild}" if WINDOWS else f"msbuild ({world.msbuild})"
+        assert checks["toolchain"] == {"name": "toolchain", "status": "pass", "message": message, "fix": None}
 
+    @NO_MONO_ON_WINDOWS
     def test_mono_without_its_2_0_reference_assemblies_fails(self, world, monkeypatch, capfd):
         prefix = mono_install(world.tmp, world.bin, reference_assemblies=False)
         mscorlib = prefix / "lib" / "mono" / "2.0-api" / "mscorlib.dll"
@@ -523,6 +565,7 @@ class TestToolchain:
             "message": f"msbuild ({world.bin / 'msbuild'}), but mono {prefix / 'bin' / 'mono-sgen'} has no .NET 2.0 "
                        f"reference assemblies: {mscorlib} does not exist"}
 
+    @NO_MONO_ON_WINDOWS
     def test_mono_with_its_2_0_reference_assemblies_passes(self, world, monkeypatch, capfd):
         mono_install(world.tmp, world.bin, reference_assemblies=True)
 
@@ -532,6 +575,7 @@ class TestToolchain:
         assert checks["toolchain"] == {"name": "toolchain", "status": "pass",
                                        "message": f"msbuild ({world.bin / 'msbuild'})", "fix": None}
 
+    @NO_MONO_ON_WINDOWS
     def test_dotnet_as_msbuild_is_not_held_to_monos_reference_assemblies(self, world, monkeypatch, capfd):
         mono_install(world.tmp, world.bin, reference_assemblies=False)
         stand_in(world.bin / "dotnet", "exit 0")
@@ -542,6 +586,7 @@ class TestToolchain:
         assert code == 0, document
         assert checks["toolchain"]["status"] == "pass"
 
+    @NO_WSL_ON_WINDOWS
     def test_a_windows_msbuild_exe_on_wsl_is_not_held_to_monos_reference_assemblies(self, world, monkeypatch, capfd):
         world.proc_version.write_text("Linux version 6.6.87.2-microsoft-standard-WSL2\n")
         mono_install(world.tmp, world.bin, reference_assemblies=False)
@@ -555,8 +600,9 @@ class TestToolchain:
         assert checks["toolchain"] == {"name": "toolchain", "status": "pass",
                                        "message": f"MSBUILD {msbuild_exe} ({msbuild_exe})", "fix": None}
 
+    @NO_MSBUILD_VARIABLE_ON_WINDOWS
     def test_msbuild_naming_another_command_on_linux(self, world, monkeypatch, capfd):
-        (world.bin / "msbuild").unlink()
+        world.msbuild.unlink()
         stand_in(world.bin / "xbuild-wrapper", "exit 0")
         monkeypatch.setenv("MSBUILD", "xbuild-wrapper -restore")
 
@@ -566,6 +612,7 @@ class TestToolchain:
         assert checks["toolchain"]["status"] == "pass"
         assert checks["toolchain"]["message"] == f"MSBUILD xbuild-wrapper -restore ({world.bin / 'xbuild-wrapper'})"
 
+    @NO_MSBUILD_VARIABLE_ON_WINDOWS
     def test_msbuild_naming_a_missing_command_on_linux_fails(self, world, monkeypatch, capfd):
         monkeypatch.setenv("MSBUILD", "nothere -restore")
 
@@ -580,15 +627,11 @@ class TestToolchain:
         code, document, checks = checks_of(monkeypatch, capfd)
 
         assert code == 0, document
-        assert checks["toolchain"]["message"] == f"msbuild {world.bin / 'msbuild'}"
+        assert checks["toolchain"]["message"] == f"msbuild {world.msbuild}"
 
     def vswhere_finds(self, world, monkeypatch, found):
-        (world.bin / "msbuild").unlink()
-        program_files = fake_windows(monkeypatch)
-        stand_in(program_files / "Microsoft Visual Studio" / "Installer" / "vswhere.exe",
-                 f"echo 'noise on stderr' >&2\n"
-                 f"[ \"$*\" = '-latest -products * -requires Microsoft.Component.MSBuild -find {MSBUILD_VSWHERE_FIND}' ] "
-                 f"&& echo '{found}'")
+        world.msbuild.unlink()
+        vswhere_stand_in(monkeypatch, fake_windows(monkeypatch), found)
 
     @staticmethod
     def vs_message(reported):
@@ -596,7 +639,7 @@ class TestToolchain:
                 f"on PATH, or build with msbuild -restore from a Developer PowerShell for VS")
 
     def test_a_stand_in_vswhere_finding_msbuild_on_windows(self, world, monkeypatch, capfd):
-        found = r"C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\MSBuild\Current\Bin\MSBuild.exe"
+        found = str(world.tmp) + r"\Microsoft Visual Studio\2022\BuildTools\MSBuild\Current\Bin\MSBuild.exe"
         self.vswhere_finds(world, monkeypatch, found)
 
         code, out, err = run_doctor(monkeypatch, capfd, "--json")
@@ -611,8 +654,8 @@ class TestToolchain:
 
     def test_vswhere_reports_the_64_bit_msbuild_beside_the_one_it_finds(self, world, monkeypatch, capfd):
         bin_dir = world.tmp / "Program Files (x86)" / "BuildTools" / "MSBuild" / "Current" / "Bin"
-        stand_in(bin_dir / "MSBuild.exe", "exit 0")
-        amd64 = stand_in(bin_dir / "amd64" / "MSBuild.exe", "exit 0")
+        placeholder(bin_dir / "MSBuild.exe")
+        amd64 = placeholder(bin_dir / "amd64" / "MSBuild.exe")
         self.vswhere_finds(world, monkeypatch, bin_dir / "MSBuild.exe")
 
         code, out, err = run_doctor(monkeypatch, capfd)
@@ -623,7 +666,7 @@ class TestToolchain:
 
     def test_vswhere_reports_the_msbuild_it_finds_without_a_64_bit_one(self, world, monkeypatch, capfd):
         bin_dir = world.tmp / "Program Files (x86)" / "BuildTools" / "MSBuild" / "Current" / "Bin"
-        found = stand_in(bin_dir / "MSBuild.exe", "exit 0")
+        found = placeholder(bin_dir / "MSBuild.exe")
         (bin_dir / "amd64").mkdir()
         self.vswhere_finds(world, monkeypatch, found)
 
@@ -633,11 +676,13 @@ class TestToolchain:
         assert checks["toolchain"]["message"] == self.vs_message(found)
 
     def test_a_stand_in_dotnet_with_an_sdk_on_windows(self, world, monkeypatch, capfd):
-        (world.bin / "msbuild").unlink()
+        world.msbuild.unlink()
         fake_windows(monkeypatch)
-        stand_in(world.bin / "dotnet",
-                 "[ \"$1\" = --list-sdks ] && printf '9.0.320 [C:\\dotnet\\sdk]\\n10.0.403 [C:\\dotnet\\sdk]\\n'\n"
-                 "[ \"$1\" = --version ] && echo 10.0.403")
+        dotnet = stand_in(world.bin / "dotnet",
+                          "[ \"$1\" = --list-sdks ] && printf '9.0.320 [C:\\dotnet\\sdk]\\n10.0.403 [C:\\dotnet\\sdk]\\n'\n"
+                          "[ \"$1\" = --version ] && echo 10.0.403",
+                          'if "%1"=="--list-sdks" (echo 9.0.320 [C:\\dotnet\\sdk]& echo 10.0.403 [C:\\dotnet\\sdk])\n'
+                          'if "%1"=="--version" echo 10.0.403')
 
         code, out, err = run_doctor(monkeypatch, capfd, "--json")
 
@@ -645,13 +690,14 @@ class TestToolchain:
         checks = {c["name"]: c for c in json.loads(out)["checks"]}
         assert checks["toolchain"] == {
             "name": "toolchain", "status": "pass", "fix": None,
-            "message": f"the .NET SDK 10.0.403 ({world.bin / 'dotnet'}); build with dotnet build, or from Git Bash "
+            "message": f"the .NET SDK 10.0.403 ({dotnet}); build with dotnet build, or from Git Bash "
                        f"with make MSBUILD=\"dotnet msbuild -restore\""}
 
     def test_dotnet_without_an_sdk_and_no_msbuild_fails_on_windows(self, world, monkeypatch, capfd):
-        (world.bin / "msbuild").unlink()
+        world.msbuild.unlink()
         fake_windows(monkeypatch)
-        stand_in(world.bin / "dotnet", "echo 'No .NET SDKs were found.' >&2\nexit 145")
+        stand_in(world.bin / "dotnet", "echo 'No .NET SDKs were found.' >&2\nexit 145",
+                 "echo No .NET SDKs were found. 1>&2\nexit /b 145")
 
         code, document, checks = checks_of(monkeypatch, capfd)
 
@@ -663,16 +709,16 @@ class TestToolchain:
             "fix": "install Visual Studio 2022 or its Build Tools with MSBuild, or the .NET SDK"}
 
     def test_msbuild_on_path_wins_over_vswhere_on_windows(self, world, monkeypatch, capfd):
-        program_files = fake_windows(monkeypatch)
-        stand_in(program_files / "Microsoft Visual Studio" / "Installer" / "vswhere.exe", "echo C:\\\\other.exe")
+        vswhere_stand_in(monkeypatch, fake_windows(monkeypatch), r"C:\other.exe")
 
         code, document, checks = checks_of(monkeypatch, capfd)
 
         assert code == 0, document
         assert checks["toolchain"] == {"name": "toolchain", "status": "pass",
-                                       "message": f"msbuild {world.bin / 'msbuild'}", "fix": None}
+                                       "message": f"msbuild {world.msbuild}", "fix": None}
 
 
+@NO_WSL_ON_WINDOWS
 class TestWslToolchain:
     def wsl(self, world, msbuild_path):
         world.proc_version.write_text("Linux version 5.15.167.4-microsoft-standard-WSL2\n")
@@ -685,7 +731,7 @@ class TestWslToolchain:
         msbuild = world.tmp / "Program Files" / "MSBuild.exe"
         msbuild.parent.mkdir()
         msbuild.write_bytes(b"")
-        (world.bin / "msbuild").unlink()
+        world.msbuild.unlink()
         self.wsl(world, msbuild)
 
         code, document, checks = checks_of(monkeypatch, capfd)
@@ -747,3 +793,101 @@ class TestOneSource:
         assert code == 1
         assert failing(document) == [TARGETS]
         assert checks[TARGETS]["fix"] == "update the Broforce-Templates checkout"
+
+
+@NO_WSL_ON_WINDOWS
+class TestWslPaths:
+    @pytest.mark.parametrize("slashes", ["/", "\\"])
+    def test_a_windows_form_broforce_path_and_its_libraries_pass(self, world, monkeypatch, capfd, slashes):
+        world.proc_version.write_text("Linux version 5.15.167.4-microsoft-standard-WSL2\n")
+        mount = world.tmp / "mnt"
+        monkeypatch.setattr("broforce_tools.project.WSL_MOUNT", str(mount))
+        profile = mount / "c" / "Users" / "Alex" / "r2" / "profiles" / "Default" / "UMM"
+        umm(profile)
+        library(profile / "Mods", "BroMaker-BroMaker", "BroMakerLib", "2.7.0")
+        library(profile / "Mods", "RocketLib-RocketLib", "RocketLib", "2.4.3")
+        world.write_props(BroforcePath="C:/Users/Alex/r2/profiles/Default/UMM".replace("/", slashes))
+
+        code, document, checks = checks_of(monkeypatch, capfd)
+
+        assert code == 0, document
+        assert checks["BroforcePath"]["status"] == "pass"
+        assert checks["RocketLib"]["message"] == (f"2.4.3 at "
+                                                  f"{profile / 'Mods/RocketLib-RocketLib/RocketLib/RocketLib.dll'}")
+        assert checks["BroMakerLib"]["status"] == "pass"
+
+    def test_a_windows_form_profile_without_unity_mod_manager_names_installing_umm(self, world, monkeypatch, capfd):
+        world.proc_version.write_text("Linux version 5.15.167.4-microsoft-standard-WSL2\n")
+        mount = world.tmp / "mnt"
+        monkeypatch.setattr("broforce_tools.project.WSL_MOUNT", str(mount))
+        profile = mount / "c" / "Users" / "Alex" / "r2" / "profiles" / "Default" / "UMM"
+        library(profile / "Mods", "BroMaker-BroMaker", "BroMakerLib", "2.7.0")
+        library(profile / "Mods", "RocketLib-RocketLib", "RocketLib", "2.4.3")
+        world.write_props(BroforcePath="C:/Users/Alex/r2/profiles/Default/UMM")
+
+        code, document, checks = checks_of(monkeypatch, capfd)
+
+        assert code == 1
+        assert failing(document) == ["BroforcePath"]
+        assert checks["BroforcePath"] == {
+            "name": "BroforcePath", "status": "fail", "fix": "bt install UMM-UMM",
+            "message": f"C:/Users/Alex/r2/profiles/Default/UMM has no Unity Mod Manager: "
+                       f"{profile / 'Core' / 'UnityModManager.dll'} does not exist"}
+
+    def test_a_bromakerlib_below_the_minimum_through_the_mount_fails(self, world, monkeypatch, capfd):
+        world.proc_version.write_text("Linux version 5.15.167.4-microsoft-standard-WSL2\n")
+        mount = world.tmp / "mnt"
+        monkeypatch.setattr("broforce_tools.project.WSL_MOUNT", str(mount))
+        profile = mount / "c" / "Users" / "Alex" / "r2" / "profiles" / "Default" / "UMM"
+        umm(profile)
+        dll = library(profile / "Mods", "BroMaker-BroMaker", "BroMakerLib", "2.6.2")
+        library(profile / "Mods", "RocketLib-RocketLib", "RocketLib", "2.4.3")
+        world.write_props(BroforcePath="C:/Users/Alex/r2/profiles/Default/UMM")
+
+        code, document, checks = checks_of(monkeypatch, capfd)
+
+        assert code == 1
+        assert failing(document) == ["BroMakerLib"]
+        assert checks["BroMakerLib"]["message"] == (f"2.6.2 at {dll}, below 2.7.0, the lowest the templates build "
+                                                    f"against (referenced by MyBro)")
+        assert checks["BroMakerLib"]["fix"] == "bt install BroMaker-BroMaker, to update BroMakerLib 2.6.2 to 2.7.0 or later"
+
+
+    def test_the_targets_source_build_layout_resolves_through_the_mount(self, world, monkeypatch, capfd):
+        world.proc_version.write_text("Linux version 5.15.167.4-microsoft-standard-WSL2\n")
+        mount = world.tmp / "mnt"
+        monkeypatch.setattr("broforce_tools.project.WSL_MOUNT", str(mount))
+        mods = mount / "d" / "Games" / "UMM" / "Mods"
+        for folder, name, version in (("BroMaker", "BroMakerLib", "2.7.0"), ("RocketLib", "RocketLib", "2.4.3")):
+            (mods / folder).mkdir(parents=True)
+            (mods / folder / f"{name}.dll").write_bytes(b"")
+            (mods / folder / "Info.json").write_text(json.dumps({"Id": name, "Version": version}))
+        world.write_props(BroforcePath="D:\\Games\\UMM")
+
+        code, document, checks = checks_of(monkeypatch, capfd)
+
+        assert code == 0, document
+        assert checks["BroMakerLib"]["message"] == f"2.7.0 at {mods / 'BroMaker' / 'BroMakerLib.dll'}"
+        assert checks["RocketLib"]["message"] == f"2.4.3 at {mods / 'RocketLib' / 'RocketLib.dll'}"
+
+
+class TestDisabledLibrary:
+    def test_the_fix_enables_it_in_r2modman(self, world, monkeypatch, capfd):
+        (world.profile.parent / "mods.yml").write_text(
+            "- name: RocketLib-RocketLib\n  enabled: false\n- name: Other-Mod\n  enabled: true\n")
+        for path in (world.mods / "RocketLib-RocketLib" / "RocketLib").iterdir():
+            path.rename(path.with_name(path.name + ".old"))
+
+        code, document, checks = checks_of(monkeypatch, capfd)
+
+        assert code == 1
+        assert failing(document) == ["RocketLib"]
+        assert checks["RocketLib"]["fix"] == "enable RocketLib-RocketLib in r2modman's Default profile"
+
+    def test_an_enabled_entry_keeps_bt_install(self, world, monkeypatch, capfd):
+        (world.profile.parent / "mods.yml").write_text("- name: RocketLib-RocketLib\n  enabled: true\n")
+        (world.mods / "RocketLib-RocketLib" / "RocketLib" / "RocketLib.dll").unlink()
+
+        code, document, checks = checks_of(monkeypatch, capfd)
+
+        assert checks["RocketLib"]["fix"] == "bt install RocketLib-RocketLib"

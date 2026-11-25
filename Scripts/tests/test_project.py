@@ -594,8 +594,9 @@ class TestWorktreeCheckout:
         monkeypatch.chdir(worktree)
         repos, _ = get_repos_to_search(str(parent))
         project = next(p for p in find_projects(str(parent), repos) if p.name == "MyMod")
-        assert project.project_dir == os.path.join(str(worktree), "MyMod")
-        assert project.get_releases_path(create=True) == os.path.join(str(worktree), "Releases", "MyMod")
+        checkout = os.path.join(str(parent), "Repo/.worktrees/feature")
+        assert project.project_dir == os.path.join(checkout, "MyMod")
+        assert project.get_releases_path(create=True) == os.path.join(checkout, "Releases", "MyMod")
 
     def test_ignore_list_uses_the_repo_name(self, wt_layout, isolated_config):
         parent, _, _ = wt_layout

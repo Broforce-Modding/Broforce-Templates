@@ -12,6 +12,7 @@ from typer.testing import CliRunner
 
 from broforce_tools import r2modman, thunderstore
 from broforce_tools.cli import app
+from conftest import WINDOWS
 
 runner = CliRunner()
 
@@ -109,6 +110,7 @@ def env(tmp_path, monkeypatch):
     cwd = tmp_path / "work"
     cwd.mkdir()
     monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
     monkeypatch.setenv("APPDATA", str(tmp_path / "appdata"))
     monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
     monkeypatch.delenv("BroforcePath", raising=False)
@@ -133,7 +135,7 @@ def env(tmp_path, monkeypatch):
 
     e = Env()
     e.home, e.cwd, e.served, e.requests, e.tmp = home, cwd, served, requests, tmp_path
-    e.root = home / ".config" / "r2modmanPlus-local" / "Broforce"
+    e.root = (tmp_path / "appdata" if WINDOWS else home / ".config") / "r2modmanPlus-local" / "Broforce"
     e.profile = e.root / "profiles" / "Default"
     return e
 
@@ -154,7 +156,7 @@ def entry(profile: Path, name: str) -> dict:
 
 def tree(path: Path) -> dict:
     """Every file under path by relative path, with its bytes."""
-    return {str(p.relative_to(path)): p.read_bytes() for p in sorted(path.rglob("*")) if p.is_file()}
+    return {p.relative_to(path).as_posix(): p.read_bytes() for p in sorted(path.rglob("*")) if p.is_file()}
 
 
 def write_props(folder: Path, broforce_path=None):
@@ -407,6 +409,7 @@ class TestProfile:
         assert env.requests == []
 
     def test_xdg_config_home_moves_the_standard_root(self, env, monkeypatch):
+        monkeypatch.setattr(r2modman, "is_windows", lambda: False)
         xdg = env.tmp / "xdg"
         monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg))
         result = bt_install("UMM-UMM")
@@ -416,7 +419,8 @@ class TestProfile:
         assert (profile / "winhttp.dll").exists()
         assert not (env.home / ".config").exists()
 
-    def test_only_a_flatpak_r2modman_puts_the_default_profile_in_its_data_folder(self, env):
+    def test_only_a_flatpak_r2modman_puts_the_default_profile_in_its_data_folder(self, env, monkeypatch):
+        monkeypatch.setattr(r2modman, "is_windows", lambda: False)
         (env.home / ".var" / "app" / r2modman.FLATPAK_APP_ID).mkdir(parents=True)
         result = bt_install("UMM-UMM")
         assert result.exit_code == 0, result.output
@@ -437,6 +441,7 @@ class TestStandardRoot:
         home = tmp_path / "home"
         home.mkdir()
         monkeypatch.setenv("HOME", str(home))
+        monkeypatch.setenv("USERPROFILE", str(home))
         monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
         monkeypatch.setattr(r2modman, "is_windows", lambda: False)
         return home

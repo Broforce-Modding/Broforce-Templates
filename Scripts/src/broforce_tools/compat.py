@@ -1,4 +1,5 @@
 """Check a fresh library build against the published mods that reference it."""
+import functools
 import hashlib
 import os
 import shutil
@@ -79,6 +80,7 @@ class Published:
     """A library or dnlib as the check uses it: from the corpus, or replaced with --with."""
     path: str
     label: str
+    package: Optional[CorpusPackage] = None
 
 
 @dataclass(frozen=True)
@@ -116,19 +118,23 @@ def _subdirs(path: str) -> list[str]:
         return []
 
 
-def corpus_packages(dirs: list[str]) -> list[CorpusPackage]:
-    """The highest version of each <dir>/<Namespace-Name>/<version>/ across dirs."""
-    latest: dict[str, CorpusPackage] = {}
+def _version_folders(dirs: list[str]) -> list[CorpusPackage]:
+    folders = []
     for corpus in dirs:
         for name in _subdirs(corpus):
             if '-' not in name:
                 continue
-            for version in _subdirs(os.path.join(corpus, name)):
-                if not parse_version(version):
-                    continue
-                current = latest.get(name)
-                if current is None or compare_versions(version, current.version) > 0:
-                    latest[name] = CorpusPackage(name, version, os.path.join(corpus, name, version))
+            folders.extend(CorpusPackage(name, version, os.path.join(corpus, name, version))
+                           for version in _subdirs(os.path.join(corpus, name)) if parse_version(version))
+    return folders
+
+
+def _highest(folders: list[CorpusPackage]) -> list[CorpusPackage]:
+    latest: dict[str, CorpusPackage] = {}
+    for package in folders:
+        current = latest.get(package.name)
+        if current is None or compare_versions(package.version, current.version) > 0:
+            latest[package.name] = package
     return sorted(latest.values(), key=lambda package: package.name)
 
 
@@ -245,7 +251,7 @@ def run_scan(command: list[str], scanner: str, dnlib: str, libraries: list[str],
     return results
 
 
-def _library_under_test(project: Project) -> tuple[str, str]:
+def _library_under_test(project: Project) -> tuple[str, str, Optional[str]]:
     metadata_dir = find_mod_metadata_dir(project.project_dir)
     if not metadata_dir:
         raise CompatError(f"Could not find the metadata folder of '{project.name}'")
@@ -257,7 +263,8 @@ def _library_under_test(project: Project) -> tuple[str, str]:
             path = os.path.join(metadata_dir, name)
             if not os.path.isfile(path):
                 raise CompatError(f"{name} not found in {metadata_dir}. Build the project first")
-            return library, path
+            version = (version_data or {}).get('Version')
+            return library, path, version if isinstance(version, str) and parse_version(version) else None
     raise CompatError(f"compat-check needs a project building {' or '.join(f'{l}.dll' for l in LIBRARY_KEYS)}; "
                       f"'{project.name}' builds {', '.join(names)}")
 
@@ -289,28 +296,42 @@ def _warn(message: str) -> None:
     print(f"{Colors.WARNING}{WARNING_ICON}Warning: {message}{Colors.ENDC}")
 
 
-def _load_corpus(corpus_dirs: list[str]) -> tuple[list[CorpusPackage], str, list[str]]:
-    """The corpus's packages, its source for the header, and warnings for the packages it lacks."""
+def _load_corpus(corpus_dirs: list[str]) -> tuple[list[CorpusPackage], str, list[str], list[CorpusPackage]]:
+    """The corpus's packages, its source for the header, warnings for the packages it lacks, and the folders passed over."""
     if corpus_dirs:
         dirs = [os.path.abspath(os.path.expanduser(d)) for d in corpus_dirs]
         for corpus in dirs:
             if not os.path.isdir(corpus):
                 raise CompatError(f"--corpus {corpus}: no such directory")
-        return corpus_packages(dirs), ', '.join(dirs), []
-
-    print(f"{Colors.CYAN}Updating the published mods from Thunderstore...{Colors.ENDC}")
+        hint = "--corpus needs Thunderstore's package list to tell published copies apart"
+    else:
+        print(f"{Colors.CYAN}Updating the published mods from Thunderstore...{Colors.ENDC}")
+        hint = "Pass --corpus DIR to check against a local copy"
     try:
         listing, age = load_community_listing()
     except CommunityListingUnavailable as e:
-        raise CompatError(f"{e}. Pass --corpus DIR to check against a local copy") from e
+        raise CompatError(f"{e}. {hint}") from e
     if age is not None:
         _warn(f"Thunderstore is unreachable; using the package list cached {format_age(age)} ago")
+
+    if corpus_dirs:
+        listed = {(package.get('full_name'), version.get('version_number'))
+                  for package in listing for version in package.get('versions') or []}
+        folders = _version_folders(dirs)
+        packages = _highest([folder for folder in folders if (folder.name, folder.version) in listed])
+        chosen = {package.name: package for package in packages}
+        passed_over = [folder for folder in folders if folder.name not in chosen
+                       or compare_versions(folder.version, chosen[folder.name].version) > 0]
+        passed_over.sort(key=functools.cmp_to_key(lambda a, b: compare_versions(b.version, a.version)))
+        passed_over.sort(key=lambda package: package.name)
+        return packages, ', '.join(dirs), [], passed_over
+
     failures = download_corpus(listing)
     for key in list(LIBRARY_KEYS.values()) + ['UMM']:
         if _package_name(key) in failures:
             raise CompatError(f"Could not download {_package_name(key)}: {failures[_package_name(key)]}")
     warnings = [f"Could not download {name}: {failure}" for name, failure in failures.items()]
-    return corpus_packages([get_corpus_dir()]), 'Thunderstore', warnings
+    return _highest(_version_folders([get_corpus_dir()])), 'Thunderstore', warnings, []
 
 
 def _published(packages: list[CorpusPackage], key: str, file_name: str, replacements: dict[str, str]) -> Published:
@@ -320,7 +341,7 @@ def _published(packages: list[CorpusPackage], key: str, file_name: str, replacem
     copy = library_copy(packages, _package_name(key), file_name)
     if copy is None:
         raise CompatError(f"The corpus has no {file_name} in {_package_name(key)}")
-    return Published(copy.path, f"{key} {copy.package.version}")
+    return Published(copy.path, f"{key} {copy.package.version}", copy.package)
 
 
 def _classify(report: Report, dll: PackagedDll, this_build: ScanResult, baseline: ScanResult, library: str) -> None:
@@ -359,12 +380,15 @@ def _print_section(title: str, color: str, findings: list[Finding]) -> None:
 
 
 def _print_report(report: Report, library: str, library_path: str, published: list[Published], scanner: str,
-                  baseline_label: str, corpus_source: str) -> None:
+                  baseline_label: str, corpus_source: str, passed_over: list[CorpusPackage]) -> None:
     print(f"\n{Colors.HEADER}Compatibility check: {library}{Colors.ENDC}")
     print(f"{Colors.CYAN}Library:{Colors.ENDC} {library_path}")
     print(f"{Colors.CYAN}Published:{Colors.ENDC} {', '.join(p.label for p in published)}")
     print(f"{Colors.CYAN}Scanner:{Colors.ENDC} {scanner}")
     print(f"{Colors.CYAN}Corpus:{Colors.ENDC} {corpus_source}")
+    if passed_over:
+        print(f"{Colors.CYAN}Skipped copies Thunderstore doesn't list:{Colors.ENDC} "
+              f"{', '.join(f'{package} ({package.path})' for package in passed_over)}")
 
     _print_section(f"This build breaks {_mod_count(report.breaks)}", Colors.FAIL, report.breaks)
     _print_section(f"Already broken on published {baseline_label}", Colors.WARNING, report.already_broken)
@@ -378,16 +402,29 @@ def _print_report(report: Report, library: str, library_path: str, published: li
 
 
 def _check(project: Project, corpus_dirs: list[str], with_dlls: list[str], libs_dir: Optional[str]) -> bool:
-    library, library_path = _library_under_test(project)
+    library, library_path, library_version = _library_under_test(project)
     replacements = _replacements(with_dlls)
     game_assemblies = _game_assembly_paths(project, libs_dir)
     for warning in stale_assembly_warnings(project.project_dir, library_path):
         _warn(warning)
 
-    packages, corpus_source, warnings = _load_corpus(corpus_dirs)
+    packages, corpus_source, warnings, passed_over = _load_corpus(corpus_dirs)
+    for library_name, key in LIBRARY_KEYS.items():
+        name = _package_name(key)
+        if f"{library_name}.dll".lower() in replacements or any(package.name == name for package in packages):
+            continue
+        folders = [package.path for package in passed_over if package.name == name]
+        if folders:
+            raise CompatError(f"The corpus has no published copy of {name}: Thunderstore lists none of "
+                              f"{', '.join(folders)}. Drop --corpus, or add a published version of {name} to the corpus")
     other = next(name for name in LIBRARY_KEYS if name != library)
     baseline = _published(packages, LIBRARY_KEYS[library], f"{library}.dll", replacements)
     other_copy = _published(packages, LIBRARY_KEYS[other], f"{other}.dll", replacements)
+    if corpus_dirs and baseline.package and library_version \
+            and compare_versions(baseline.package.version, library_version) > 0:
+        raise CompatError(f"The corpus's published copy, {baseline.package} ({baseline.package.path}), is newer than "
+                          f"this build's Info.json Version {library_version}. Build from current source, raise "
+                          f"Version, or pass the copy to compare against with --with")
     dnlib = _published(packages, 'UMM', DNLIB_FILE, replacements)
     scanner = library_path if library == SCANNER_LIBRARY else other_copy.path
 
@@ -406,7 +443,7 @@ def _check(project: Project, corpus_dirs: list[str], with_dlls: list[str], libs_
         _classify(report, dll, new, old, library)
     scanner_label = "the fresh build" if library == SCANNER_LIBRARY else other_copy.label
     _print_report(report, library, library_path, [baseline, other_copy, dnlib], scanner_label, baseline.label,
-                  corpus_source)
+                  corpus_source, passed_over)
     return bool(report.breaks)
 
 

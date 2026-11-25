@@ -11,6 +11,8 @@ from typer.testing import CliRunner
 
 from broforce_tools.cli import app
 from broforce_tools.colors import ARROW
+from broforce_tools.config import get_cache_file
+from conftest import WINDOWS, shell_quoted
 
 runner = CliRunner()
 
@@ -44,6 +46,17 @@ def create_env(tmp_path, monkeypatch, isolated_home):
 
 
 class TestCreateMod:
+    def test_a_repo_registered_by_absolute_path_gets_no_registration_note(self, create_env):
+        config = create_env["repos_parent"].parent / "config" / "config.json"
+        config.write_text(json.dumps({"repos": [create_env["repo"].as_posix()],
+                                      "repos_parent": str(create_env["repos_parent"])}))
+        result = runner.invoke(app, [
+            "create", "-t", "mod", "-n", "TestMod", "-a", "TestAuthor",
+            "-o", "TestRepo", "-y", "--no-thunderstore",
+        ])
+        assert result.exit_code == 0, result.output
+        assert "is not in bt's configured repos" not in result.output
+
     def test_creates_mod_project(self, create_env):
         result = runner.invoke(app, [
             "create", "-t", "mod", "-n", "TestMod", "-a", "TestAuthor",
@@ -191,6 +204,17 @@ class TestCreateBro:
 
 def _create(*args):
     return runner.invoke(app, ["create", *args, "-a", "TestAuthor", "-o", "TestRepo", "-y", "--no-thunderstore"])
+
+
+@pytest.mark.parametrize("project_type", ["bro", "json-bro"])
+def test_bro_is_created_with_no_dependency_versions_and_no_bromaker_version(create_env, project_type):
+    get_cache_file().unlink()
+    result = _create("-t", project_type, "-n", "OfflineBro")
+    assert result.exit_code == 0, result.output
+    mod_files = list((create_env["repo"] / "OfflineBro").rglob("OfflineBro.mod.json"))
+    assert len(mod_files) == 1
+    assert "BroMakerVersion" not in json.loads(mod_files[0].read_text())
+    assert not get_cache_file().exists()
 
 
 # (path in the created repo, canonical path in Broforce-Templates)
@@ -606,9 +630,10 @@ class TestCreateMissingPrerequisites:
     def test_output_repo_path_outside_repos_parent_names_init_repo_with_that_path(self, create_env, tmp_path):
         missing = tmp_path / "elsewhere" / "NoRepo"
         result = runner.invoke(app, ["create", "-y", "-t", "mod", "-n", "X", "-a", "Y", "-o", str(missing)])
+        entry = missing.as_posix()
         assert result.exit_code == 1
-        assert f"Error: Output repository does not exist: {missing}" in result.output
-        assert f'bt init-repo "{missing}"' in result.output
+        assert f"Error: Output repository does not exist: {entry}" in result.output
+        assert f"bt init-repo {shell_quoted(entry)}," in result.output
         assert "exists in:" not in result.output
 
     def test_output_repo_name_names_init_repo_under_repos_parent(self, create_env):
@@ -616,7 +641,7 @@ class TestCreateMissingPrerequisites:
         expected = os.path.join(create_env["repos_parent"], "NoSuchRepo")
         assert result.exit_code == 1
         assert f"Error: Output repository does not exist: {expected}" in result.output
-        assert f'bt init-repo "{expected}"' in result.output
+        assert f"bt init-repo {shell_quoted(expected)}," in result.output
         assert "exists in:" not in result.output
 
     def test_templates_dir_lacking_the_template_names_the_checkout(self, create_env, tmp_path, monkeypatch):
@@ -725,6 +750,50 @@ class TestCreateLibraryMinimum:
 
         assert f"Install {library} {minimum} or later, which the {kind} builds against: bt install {package}" in steps
         assert _library_warnings(result.output, library) == []
+
+    def test_a_library_disabled_in_r2modman_names_enabling_it(self, create_env, tmp_path):
+        umm = tmp_path / "r2" / "profiles" / "Work" / "UMM"
+        (umm / "Mods" / "BroMaker-BroMaker" / "BroMakerLib").mkdir(parents=True)
+        (umm / "Mods" / "BroMaker-BroMaker" / "BroMakerLib" / "BroMakerLib.dll.old").write_bytes(b"")
+        (umm.parent / "mods.yml").write_text("- name: BroMaker-BroMaker\n  enabled: false\n")
+        (create_env["repo"] / "LocalBroforcePath.props").write_text(
+            f"<Project><PropertyGroup><BroforcePath>{umm}</BroforcePath></PropertyGroup></Project>")
+        result = _create("-t", "bro", "-n", "OffBro")
+        assert result.exit_code == 0, result.output
+        steps = result.output.split("Next steps:")[1]
+        assert ("Enable BroMaker-BroMaker in r2modman's Work profile: the bro builds against BroMakerLib 2.7.0 or "
+                "later") in steps
+        assert "bt install BroMaker-BroMaker" not in steps
+
+    @pytest.mark.skipif(WINDOWS, reason="WSL runs Linux Python")
+    @pytest.mark.parametrize("version", ["2.6.2", "2.7.0"], ids=["below-minimum", "at-minimum"])
+    @pytest.mark.parametrize("prop,value", [
+        ("BroforcePath", "C:/Games/UMM"),
+        ("BroMakerLibPath", "C:\\Games\\UMM\\Mods\\BroMaker-BroMaker\\BroMakerLib\\BroMakerLib.dll"),
+    ], ids=["broforce-path", "bromakerlib-path"])
+    def test_a_drive_form_path_on_wsl_is_read_through_the_mount(self, game_env, tmp_path, monkeypatch, create_env,
+                                                                 prop, value, version):
+        (tmp_path / "proc_version").write_text("Linux version 5.15.167.4-microsoft-standard-WSL2\n")
+        monkeypatch.setattr("broforce_tools.paths.PROC_VERSION", str(tmp_path / "proc_version"))
+        monkeypatch.setattr("broforce_tools.project.WSL_MOUNT", str(tmp_path / "mnt"))
+        lib_dir = tmp_path / "mnt" / "c" / "Games" / "UMM" / "Mods" / "BroMaker-BroMaker" / "BroMakerLib"
+        lib_dir.mkdir(parents=True)
+        (lib_dir / "BroMakerLib.dll").write_bytes(b"")
+        (lib_dir / "Info.json").write_text(json.dumps({"Id": "BroMakerLib", "Version": version}))
+        (create_env["repo"] / "LocalBroforcePath.props").write_text(
+            f"<Project><PropertyGroup><{prop}>{value}</{prop}></PropertyGroup></Project>")
+
+        result = _create("-t", "bro", "-n", "WslBro")
+
+        assert result.exit_code == 0, result.output
+        steps = result.output.split("Next steps:")[1]
+        warnings = _library_warnings(result.output, "BroMakerLib")
+        if version == "2.6.2":
+            assert len(warnings) == 1 and f"2.6.2 at {lib_dir / 'BroMakerLib.dll'}" in warnings[0], result.output
+            assert "Install BroMakerLib 2.7.0 or later, which the bro builds against: bt install BroMaker-BroMaker" in steps
+        else:
+            assert warnings == []
+            assert "bt install BroMaker-BroMaker" not in steps
 
     @pytest.mark.parametrize("libraries", [{"RocketLib": "2.4.2"}, {}], ids=["below-minimum", "absent"])
     def test_a_mod_without_rocketlib_ignores_rocketlib(self, game_env, libraries):

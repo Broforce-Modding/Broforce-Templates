@@ -10,9 +10,9 @@ from typing import Callable, Optional
 
 from . import output, r2modman, sync
 from .colors import ARROW, CHECK, CROSS, WARNING_ICON, Colors
-from .config import get_config_file, get_configured_repos, get_nix_config_file
-from .paths import TemplatesDirNotFound, get_repos_parent, get_templates_dir, is_windows
-from .project import detect_current_repo, find_projects, repo_name_of
+from .config import config_file_problem, get_config_file, get_configured_repos, get_nix_config_file
+from .paths import TemplatesDirNotFound, get_repos_parent, get_templates_dir, is_windows, is_wsl, shell_quote
+from .project import detect_current_repo, find_projects, local_path, repo_name_of
 from .project_types import PROJECT_TYPES
 from .templates import LIBPATH_USER_SET, LOCAL_PROPS_NAME, BuildProps, repo_of, resolve_build_props
 from .thunderstore import (CSPROJ_LIBRARY_DEPENDENCIES, THUNDERSTORE_PACKAGES, compare_versions, parse_version,
@@ -21,8 +21,6 @@ from .thunderstore import (CSPROJ_LIBRARY_DEPENDENCIES, THUNDERSTORE_PACKAGES, c
 PASS, WARN, FAIL = 'pass', 'warn', 'fail'
 
 SUBPROCESS_TIMEOUT = 60
-
-PROC_VERSION = '/proc/version'
 
 
 @dataclass(frozen=True)
@@ -41,18 +39,8 @@ NewerHint = Callable[[str, str, Optional[str]], str]
 
 def _config_check() -> tuple[Check, Optional[str]]:
     """The config check, and repos_parent when it is an existing folder."""
-    broken = []
-    for path in (get_nix_config_file(), get_config_file()):
-        if not path.exists():
-            continue
-        try:
-            with open(path, encoding='utf-8-sig') as f:
-                data = json.load(f)
-        except (OSError, ValueError) as e:
-            broken.append(f"{path} cannot be read: {e}")
-            continue
-        if not isinstance(data, dict):
-            broken.append(f"{path} does not hold a JSON object")
+    broken = [f"{path} {problem}" for path in (get_nix_config_file(), get_config_file())
+              for problem in [config_file_problem(path)] if problem]
 
     try:
         repos_parent = str(get_repos_parent())
@@ -80,12 +68,12 @@ def _registered_check(repo_path: str, repos_parent: Optional[str]) -> Check:
             entry_path = os.path.join(repos_parent, entry_path)
         if _same_dir(entry_path, checkout):
             return Check('repo', PASS, f"{checkout} is registered as {entry}")
-    return Check('repo', FAIL, f"{checkout} is not registered", f"bt config add-repo {checkout}")
+    return Check('repo', FAIL, f"{checkout} is not registered", f"bt config add-repo {shell_quote(checkout)}")
 
 
 def _libpath_check(build: BuildProps) -> Check:
     lib_path = build.get('LibPath') or ''
-    if os.path.isdir(lib_path):
+    if os.path.isdir(local_path(lib_path)):
         return Check('LibPath', PASS, lib_path)
     # BroforceModBuild.targets' BRO0003 texts
     if build.get(LIBPATH_USER_SET) == 'true':
@@ -104,7 +92,7 @@ def _broforce_path_check(build: BuildProps, repo_path: str) -> Check:
                                            f"{repo_path}", "bt init-repo")
     broforce_path = build.get('BroforcePath') or ''
     set_by_props = build.is_set_by_props('BroforcePath')
-    if not os.path.isdir(broforce_path):
+    if not os.path.isdir(local_path(broforce_path)):
         origin = '' if set_by_props else " (the Steam default: no props file sets BroforcePath)"
         message = f"{broforce_path} is not an existing folder{origin}"
         if set_by_props and r2modman.profile_in(broforce_path):
@@ -115,11 +103,11 @@ def _broforce_path_check(build: BuildProps, repo_path: str) -> Check:
             fix = (f"set BroforcePath in {os.path.join(repo_path, LOCAL_PROPS_NAME)} to the Broforce folder, "
                    f"or to an r2modman profile's UMM folder")
         return Check('BroforcePath', FAIL, message, fix)
-    umm = os.path.join(broforce_path, 'Core', 'UnityModManager.dll')
+    umm = os.path.join(local_path(broforce_path), 'Core', 'UnityModManager.dll')
     if r2modman.profile_in(broforce_path) and not os.path.isfile(umm):
         return Check('BroforcePath', FAIL, f"{broforce_path} has no Unity Mod Manager: {umm} does not exist",
                      "bt install UMM-UMM")
-    if not os.path.isdir(os.path.join(broforce_path, 'Mods')):
+    if not os.path.isdir(os.path.join(local_path(broforce_path), 'Mods')):
         return Check('BroforcePath', WARN, f"{broforce_path} has no UMM Mods folder",
                      "bt install a library, or launch the game once through r2modman")
     return Check('BroforcePath', PASS, broforce_path)
@@ -163,8 +151,10 @@ def _library_checks(build: BuildProps, repos_parent: str, repo_entry: str) -> li
     for library, package_key in CSPROJ_LIBRARY_DEPENDENCIES:
         if library not in users:
             continue
-        fix = f"bt install {'-'.join(THUNDERSTORE_PACKAGES[package_key])}"
-        dll = build.get(f'{library}Path') or ''
+        package = '-'.join(THUNDERSTORE_PACKAGES[package_key])
+        disabled = r2modman.disabled_in(build.get('BroforcePath') or '', package)
+        fix = f"enable {package} in r2modman's {disabled.name} profile" if disabled else f"bt install {package}"
+        dll = local_path(build.get(f'{library}Path') or '')
         referenced = f"referenced by {', '.join(users[library])}"
         if not os.path.isfile(dll):
             checks.append(Check(library, FAIL, f"{dll} does not exist ({referenced})", fix))
@@ -206,14 +196,6 @@ def _vswhere_msbuild() -> Optional[str]:
         return None
     amd64 = os.path.join(os.path.dirname(msbuild), 'amd64', 'MSBuild.exe')
     return amd64 if os.path.isfile(amd64) else msbuild
-
-
-def _is_wsl() -> bool:
-    try:
-        with open(PROC_VERSION, encoding='utf-8', errors='replace') as f:
-            return 'microsoft' in f.read().lower()
-    except OSError:
-        return False
 
 
 def _wsl_msbuild_default(makefile: str) -> Optional[str]:
@@ -259,7 +241,7 @@ def _toolchain_check(repo_path: str) -> Check:
                      "install Visual Studio 2022 or its Build Tools with MSBuild, or the .NET SDK")
 
     named = os.environ.get('MSBUILD', '')
-    wsl_default = None if named or not _is_wsl() else \
+    wsl_default = None if named or not is_wsl() else \
         _wsl_msbuild_default(os.path.join(repo_path, 'Scripts', 'Makefile.common'))
     if wsl_default:
         if os.path.isfile(wsl_default):

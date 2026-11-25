@@ -1,6 +1,7 @@
 """Shared test fixtures for broforce-tools."""
 import json
 import os
+import shlex
 import struct
 import subprocess
 import sys
@@ -10,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from broforce_tools import thunderstore
+from broforce_tools import r2modman, thunderstore
 
 SRC_DIR = Path(__file__).parent.parent / "src"
 FIXTURES_DIR = Path(__file__).parent.parent / "test-fixtures"
@@ -22,6 +23,25 @@ STUB_DEPENDENCY_VERSIONS = {
     "BroMaker": "3.0.0",
     "DresserMod": "4.0.0",
 }
+
+
+WINDOWS = sys.platform == "win32"
+
+
+RUNNING_AS_ROOT = hasattr(os, "geteuid") and os.geteuid() == 0
+READ_ONLY_FOLDERS_UNSUPPORTED = "Windows ignores a folder's read-only attribute"
+NO_FOLDER_PERMISSIONS = pytest.mark.skipif(WINDOWS, reason=READ_ONLY_FOLDERS_UNSUPPORTED)
+
+
+def shell_quoted(arg, windows: bool = WINDOWS) -> str:
+    """arg as bt quotes it in a command line it prints on Windows, or elsewhere."""
+    return subprocess.list2cmdline([str(arg)]) if windows else shlex.quote(str(arg))
+
+
+def fake_platform(monkeypatch, windows: bool) -> None:
+    """The platform bt's commands, and the command lines they print, take for Windows or not."""
+    monkeypatch.setattr("broforce_tools.paths.is_windows", lambda: windows)
+    monkeypatch.setattr("broforce_tools.cli.is_windows", lambda: windows)
 
 
 def png_bytes(width: int = 256, height: int = 256) -> bytes:
@@ -67,6 +87,33 @@ def isolated_cache(tmp_path, monkeypatch):
     return cache_dir
 
 
+@pytest.fixture(scope="session")
+def no_interop(tmp_path_factory):
+    """A plain Linux /proc/version, and a folder holding a cmd.exe that fails as cmd.exe does without WSL interop."""
+    folder = tmp_path_factory.mktemp("no-interop")
+    (folder / "proc_version").write_text("Linux version 6.18.59 (nixbld@localhost)\n")
+    cmd = folder / "bin" / "cmd.exe"
+    cmd.parent.mkdir()
+    cmd.write_text("#!/bin/sh\nexit 1\n")
+    cmd.chmod(0o755)
+    return folder
+
+
+@pytest.fixture(autouse=True)
+def plain_linux(no_interop, monkeypatch):
+    """bt in process sees plain Linux, and bt in a subprocess on a WSL host reads no %APPDATA% from Windows.
+
+    Tests that fake WSL patch PROC_VERSION themselves.
+    """
+    if not WINDOWS:
+        monkeypatch.setattr("broforce_tools.paths.PROC_VERSION", str(no_interop / "proc_version"))
+        monkeypatch.setattr(r2modman, "WSL_CMD", str(no_interop / "bin" / "cmd.exe"))
+        monkeypatch.setenv("PATH", f"{no_interop / 'bin'}{os.pathsep}{os.environ.get('PATH', '')}")
+    r2modman.wsl_windows_env.cache_clear()
+    yield
+    r2modman.wsl_windows_env.cache_clear()
+
+
 @pytest.fixture
 def isolated_home(tmp_path, monkeypatch):
     """HOME and APPDATA under tmp_path and XDG_CONFIG_HOME unset, so bt finds no real r2modman profile."""
@@ -77,6 +124,12 @@ def isolated_home(tmp_path, monkeypatch):
     monkeypatch.setenv("APPDATA", str(tmp_path / "appdata"))
     monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
     return home
+
+
+@pytest.fixture
+def r2modman_config(tmp_path, isolated_home):
+    """The folder that holds r2modmanPlus-local by default under isolated_home: APPDATA on Windows, else ~/.config."""
+    return tmp_path / "appdata" if WINDOWS else isolated_home / ".config"
 
 
 @pytest.fixture

@@ -206,6 +206,7 @@ def write_props(path, body, namespace=True):
 def layout(tmp_path, monkeypatch):
     """repos/Repo with its Scripts/BroforceModBuild.targets, HOME under tmp_path, and Linux defaults."""
     monkeypatch.setattr("broforce_tools.templates.is_windows", lambda: False)
+    monkeypatch.delenv("OS", raising=False)
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     repo = tmp_path / "repos" / "Repo"
     (repo / "Scripts").mkdir(parents=True)
@@ -312,7 +313,7 @@ class TestResolveBuildPropsDefaults:
     def test_broforcepath_defaults_to_the_linux_steam_folder_and_is_not_set_by_props(self, layout, tmp_path):
         write_props(layout / "LocalBroforcePath.props", "<PropertyGroup><LibPath>/l</LibPath></PropertyGroup>")
         props = resolve_build_props(str(layout / "Scripts"))
-        assert props.get("BroforcePath") == f"{tmp_path}/home/.steam/steam/steamapps/common/Broforce"
+        assert props.get("BroforcePath") == f"{tmp_path / 'home'}/.steam/steam/steamapps/common/Broforce"
         assert not props.is_set_by_props("BroforcePath")
         assert props.is_set_by_props("LibPath")
 
@@ -325,7 +326,7 @@ class TestResolveBuildPropsDefaults:
     def test_empty_broforcepath_in_props_takes_the_default(self, layout, tmp_path):
         write_props(layout / "LocalBroforcePath.props", "<PropertyGroup><BroforcePath></BroforcePath></PropertyGroup>")
         props = resolve_build_props(str(layout / "Scripts"))
-        assert props.get("BroforcePath") == f"{tmp_path}/home/.steam/steam/steamapps/common/Broforce"
+        assert props.get("BroforcePath") == f"{tmp_path / 'home'}/.steam/steam/steamapps/common/Broforce"
         assert not props.is_set_by_props("BroforcePath")
 
     def test_libpath_under_the_folder_holding_global_props(self, layout, tmp_path):
@@ -375,7 +376,7 @@ class TestResolveBuildPropsDefaults:
         """The resolved BroMakerLibPath and RocketLibPath with empty DLLs at the given paths under Mods."""
         game = tmp_path / "game"
         write_props(layout / "LocalBroforcePath.props",
-                    f"<PropertyGroup><BroforcePath>{game}/</BroforcePath></PropertyGroup>")
+                    f"<PropertyGroup><BroforcePath>{game}{os.sep}</BroforcePath></PropertyGroup>")
         mods = game / "Mods"
         for rel in installed:
             dll = mods.joinpath(*rel.split("/"))

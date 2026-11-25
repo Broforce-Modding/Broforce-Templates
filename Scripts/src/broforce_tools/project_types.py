@@ -34,7 +34,7 @@ PROJECT_TYPES = {
         "install_subdir": "BroMaker_Storage",
         "has_code": True,
         "extra_dependencies": [],
-        "anchors": ["Bro Template", "Bro_Template", "BroTemplate", "AUTHOR_NAME", "BROMAKER_VERSION", GUIDS_ANCHOR],
+        "anchors": ["Bro Template", "Bro_Template", "BroTemplate", "AUTHOR_NAME", GUIDS_ANCHOR],
         "rocketlib_anchors": [UMM_REFERENCE_ANCHOR],
         "min_library_versions": {"BroMakerLib": "2.7.0", "RocketLib": "2.4.3"},
     },
@@ -62,14 +62,11 @@ PROJECT_TYPES = {
         "install_subdir": "BroMaker_Storage",
         "has_code": False,
         "extra_dependencies": ["BroMaker"],
-        "anchors": ["JSON Bro Template", "JSONBroTemplate", "AUTHOR_NAME", "BROMAKER_VERSION"],
+        "anchors": ["JSON Bro Template", "JSONBroTemplate", "AUTHOR_NAME"],
         "rocketlib_anchors": [],
         "placeholder_files": ["sprite.png", "gunSprite.png", "special.png", "avatar.png", "cutscene.png"],
     },
 }
-
-# Types whose metadata declares the BroMaker version the mod was made for
-DECLARES_BROMAKER_VERSION = ("bro", "json-bro")
 
 
 def get_type_names() -> list[str]:

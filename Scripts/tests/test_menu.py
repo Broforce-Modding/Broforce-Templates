@@ -115,8 +115,8 @@ class TestInitRepo:
         assert "BroforcePath" in menu.asked[2][1]
         assert (tmp_path / "Game" / "UMM").as_posix() in (target / "LocalBroforcePath.props").read_text()
 
-    def test_no_game_path_prompt_when_a_default_profile_exists(self, menu, isolated_home, tmp_path):
-        umm = isolated_home / ".config" / "r2modmanPlus-local" / "Broforce" / "profiles" / "Default" / "UMM"
+    def test_no_game_path_prompt_when_a_default_profile_exists(self, menu, r2modman_config, tmp_path):
+        umm = r2modman_config / "r2modmanPlus-local" / "Broforce" / "profiles" / "Default" / "UMM"
         umm.mkdir(parents=True)
         target = tmp_path / "Fresh"
         result = menu(("select", "init-repo"), ("text", str(target)))
@@ -245,3 +245,43 @@ def test_a_canceled_prompt_runs_nothing(menu, record, answers):
     result = menu(*answers)
     assert result.exit_code == 0, result.output
     assert calls == [[]] * 4
+
+
+class TestWithoutReposParent:
+    @pytest.fixture
+    def unset(self, menu, bt_env, monkeypatch, tmp_path):
+        """No BROFORCE_REPOS_PARENT, no repos_parent in the config, and templates that are not a checkout."""
+        templates = tmp_path / "bundled-templates"
+        (templates / "Mod Template").mkdir(parents=True)
+        monkeypatch.setenv("BROFORCE_TEMPLATES_DIR", str(templates))
+        monkeypatch.delenv("BROFORCE_REPOS_PARENT")
+        return menu
+
+    def test_the_menu_opens_and_runs_an_entry_that_needs_no_repos_parent(self, unset, record):
+        calls = record("doctor_cmd")
+        result = unset(("select", "doctor"))
+        assert result.exit_code == 0, result.output
+        assert calls == [{"json_output": False}]
+
+    @pytest.mark.parametrize("entry", ["init", "package"])
+    def test_an_entry_needing_it_gives_the_error(self, unset, entry):
+        result = unset(("select", entry))
+        assert result.exit_code == 1
+        assert "Error: repos_parent is not set" in result.output
+
+    def test_config_entry_opens(self, unset, record):
+        calls = record("config_show")
+        result = unset(("select", "config"), ("select", "show"))
+        assert result.exit_code == 0, result.output
+        assert calls == [{}]
+
+
+def test_canceling_add_a_repo_at_the_current_repo_prompt_exits_without_saving(menu, bt_env, monkeypatch, tmp_path):
+    repo = bt_env.parent / "NewRepo"
+    repo.mkdir()
+    monkeypatch.chdir(repo)
+    config = tmp_path / "config" / "config.json"
+    before = config.read_text()
+    result = menu(("select", "config"), ("select", "add"), ("confirm", None))
+    assert result.exit_code == 0, result.output
+    assert config.read_text() == before

@@ -4,6 +4,8 @@ On Linux: Uses XDG directories (~/.config/broforce-tools/, ~/.cache/broforce-too
 On Windows: Uses %APPDATA%/broforce-tools for config, %LOCALAPPDATA%/broforce-tools/cache for cache
 """
 import os
+import shlex
+import subprocess
 import sys
 from pathlib import Path
 from typing import Optional
@@ -18,8 +20,23 @@ def is_windows() -> bool:
     return sys.platform == 'win32'
 
 
+def shell_quote(arg: str) -> str:
+    return subprocess.list2cmdline([arg]) if is_windows() else shlex.quote(arg)
+
+
 def is_linux() -> bool:
     return sys.platform.startswith('linux')
+
+
+PROC_VERSION = '/proc/version'
+
+
+def is_wsl() -> bool:
+    try:
+        with open(PROC_VERSION, encoding='utf-8', errors='replace') as f:
+            return 'microsoft' in f.read().lower()
+    except OSError:
+        return False
 
 
 def get_config_dir() -> Path:
@@ -89,9 +106,10 @@ def get_templates_dir() -> Path:
         return script_relative
 
     from .config import load_config
+    from .project import local_path
     config = load_config()
     if 'templates_dir' in config:
-        config_path = Path(config['templates_dir']).expanduser()
+        config_path = Path(local_path(config['templates_dir'])).expanduser()
         if config_path.is_dir():
             return config_path
 
@@ -100,7 +118,7 @@ def get_templates_dir() -> Path:
     if not repos_parent:
         repos_parent = config.get('repos_parent')
     if repos_parent:
-        candidate = Path(repos_parent).expanduser() / 'Broforce-Templates'
+        candidate = Path(local_path(repos_parent)).expanduser() / 'Broforce-Templates'
         if (candidate / 'Mod Template').is_dir():
             return candidate
 
@@ -136,14 +154,15 @@ def get_repos_parent() -> Path:
     Falls back to the folder holding the templates directory when that is a Broforce-Templates
     checkout; otherwise raises ReposParentNotFound (or TemplatesDirNotFound).
     """
+    from .config import load_config
+    from .project import local_path
     env_path = os.environ.get('BROFORCE_REPOS_PARENT')
     if env_path:
-        return Path(env_path).expanduser()
+        return Path(local_path(env_path)).expanduser()
 
-    from .config import load_config
     config = load_config()
     if 'repos_parent' in config:
-        return Path(config['repos_parent']).expanduser()
+        return Path(local_path(config['repos_parent'])).expanduser()
 
     templates_dir = get_templates_dir()
     parent = _checkout_parent(templates_dir)

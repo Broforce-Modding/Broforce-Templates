@@ -13,7 +13,8 @@ from xml.sax.saxutils import escape
 from dataclasses import dataclass
 from typing import Optional
 
-from .paths import is_windows
+from .paths import is_windows, is_wsl
+from .project import local_path
 from .project_types import GUIDS_ANCHOR, UMM_REFERENCE_ANCHOR
 
 
@@ -329,6 +330,10 @@ def _find_above(start_dir: str, rel: str) -> Optional[str]:
         search_dir = parent
 
 
+def _windows_msbuild() -> bool:
+    return is_windows() or is_wsl()
+
+
 class _Properties:
     """MSBuild's property table: names compare case-insensitively, the environment is the bottom layer."""
 
@@ -350,7 +355,7 @@ class _Properties:
         if lower in self.env:
             return self.env[lower]
         if lower == 'os':
-            return 'Windows_NT' if is_windows() else 'Unix'
+            return 'Windows_NT' if _windows_msbuild() else 'Unix'
         return ''
 
     def expand(self, text: str, this_dir: str = '') -> str:
@@ -411,7 +416,7 @@ def _evaluate_condition(condition: str, props: _Properties, this_dir: str) -> bo
             path = string()
             if take() != ')':
                 raise _UnsupportedCondition(condition)
-            return bool(path) and os.path.exists(path)
+            return bool(path) and os.path.exists(local_path(path))
         left = string()
         op = take()
         if op not in ('==', '!='):
@@ -523,14 +528,16 @@ def resolve_build_props(start_dir: str) -> BuildProps:
         # An environment variable is an MSBuild property too, so it also stops the default
         props.set(name, props.lookup(name, '') or value())
 
-    default('BroforcePath', lambda: WINDOWS_STEAM_BROFORCE if is_windows()
+    default('BroforcePath', lambda: WINDOWS_STEAM_BROFORCE if _windows_msbuild()
             else props.expand('$(HOME)/.steam/steam/steamapps/common/Broforce'))
     if props.lookup('LibPath', ''):
         props.set(LIBPATH_USER_SET, 'true')
     default('LibPath', lambda: os.path.join(repos_root, 'BroforceMods', 'libs'))
-    mods = os.path.join(props.lookup('BroforcePath', ''), 'Mods')
+    broforce_path = props.lookup('BroforcePath', '')
+    mods = os.path.join(broforce_path, 'Mods')
+    local_mods = os.path.join(local_path(broforce_path), 'Mods')
     for name, layouts in LIBRARY_LAYOUTS.items():
-        patterns = [os.path.join(glob.escape(mods), *layout.split('/')) for layout in layouts]
+        patterns = [os.path.join(glob.escape(local_mods), *layout.split('/')) for layout in layouts]
         found = (path for pattern in patterns for path in glob.glob(pattern) if os.path.isfile(path))
         default(name, lambda: next(found, os.path.join(mods, *layouts[0].split('/'))))
 

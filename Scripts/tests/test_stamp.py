@@ -160,6 +160,7 @@ class TestSourceHash:
         command = re.sub(r"%([0-9A-Fa-f]{2})", lambda m: chr(int(m.group(1), 16)), execs[0].get("Command"))
         assert command == SOURCE_HASH_SHELL
 
+    @pytest.mark.skipif(sys.platform == "win32", reason="the targets compute a source hash only on Linux")
     def test_bt_computes_what_the_targets_pipeline_computes(self, repos):
         repo = make_repo(repos)
         git(repo, "config", "core.quotePath", "false")
@@ -394,10 +395,11 @@ class TestRemap:
         path = write_stamp(tmp_path / "UMM" / "Mods" / "M" / ".build-stamp.json",
                            stamp_text(commit=original, **stored))
         os.utime(path, ns=(1_600_000_000_123_456_789, 1_700_000_000_987_654_321))
+        before = path.stat()
         assert remap(path).exit_code == 0
-        assert copy in path.read_text()
         times = path.stat()
-        assert (times.st_atime_ns, times.st_mtime_ns) == (1_600_000_000_123_456_789, 1_700_000_000_987_654_321)
+        assert (times.st_atime_ns, times.st_mtime_ns) == (before.st_atime_ns, before.st_mtime_ns)
+        assert copy in path.read_text()
 
     def test_stamps_naming_no_commit_are_skipped_silently(self, repos, tmp_path):
         folder = tmp_path / "UMM" / "Mods" / "M"
@@ -769,10 +771,12 @@ class TestInstallLock:
         repo, root, path, copy = install
         held = self.hold(root)
         installed = stamp_text(commit=copy, buildId="new-build", session="other-session")
+        arrived = path.stat().st_mtime_ns + 5_000_000_000
 
         def wait(seconds):
             replacement = path.with_name("incoming")
             replacement.write_text(installed)
+            os.utime(replacement, ns=(arrived, arrived))
             os.replace(replacement, path)
             os.close(held)
 
@@ -782,6 +786,7 @@ class TestInstallLock:
         expected = ids(repo, copy)
         assert path.read_text() == installed.replace(
             f'"{copy}"', f'"{copy}", "patchId": "{expected["patchId"]}", "sourceHash": "{expected["sourceHash"]}"')
+        assert path.stat().st_mtime_ns == arrived
 
     def test_a_lock_held_past_the_timeout_leaves_the_stamp(self, install, monkeypatch):
         repo, root, path, copy = install

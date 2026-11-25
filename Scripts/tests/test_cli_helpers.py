@@ -1,7 +1,8 @@
 """Tests for standalone helpers in the cli module."""
 import pytest
+import typer
 
-from broforce_tools.cli import _split_editor
+from broforce_tools.cli import _open_in_editor, _split_editor
 
 
 @pytest.fixture
@@ -45,3 +46,11 @@ def test_empty_editor_uses_fallback(monkeypatch):
     monkeypatch.setattr("broforce_tools.cli.is_windows", lambda: False)
     assert _split_editor("", "nano") == ["nano"]
     assert _split_editor("   ", "nano") == ["nano"]
+
+
+def test_a_missing_quoted_editor_is_named_whole(monkeypatch, capsys, tmp_path):
+    missing = tmp_path / "no such dir" / "editor"
+    monkeypatch.setenv("EDITOR", f'"{missing}" --wait')
+    with pytest.raises(typer.Exit):
+        _open_in_editor(str(tmp_path / "file.md"))
+    assert f"Editor '{missing}' not found" in capsys.readouterr().out

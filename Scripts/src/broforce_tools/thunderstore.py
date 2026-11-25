@@ -1,5 +1,6 @@
 """Thunderstore API integration and packaging."""
 import contextlib
+import errno
 import filecmp
 import fnmatch
 import hashlib
@@ -12,6 +13,7 @@ import shutil
 import struct
 import tempfile
 import time
+import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 import zipfile
@@ -23,10 +25,11 @@ import typer
 from . import __version__, prompts
 from .assembly import assembly_references
 from .colors import Colors, CHECK, WARNING_ICON, ARROW
-from .config import get_cache_file, get_defaults, get_release_dir
-from .paths import TemplatesDirNotFound, ensure_dir, get_cache_dir, get_templates_dir
+from .config import (get_cache_file, get_config_file, get_defaults, get_nix_config_file, get_release_dir,
+                     nix_managed_option)
+from .paths import TemplatesDirNotFound, ensure_dir, get_cache_dir, get_templates_dir, is_windows, shell_quote
 from .project import CHANGELOG_NAMES, Project, detect_project_type, find_mod_metadata_dir
-from .project_types import DECLARES_BROMAKER_VERSION, PROJECT_TYPES, README_ANCHORS
+from .project_types import PROJECT_TYPES, README_ANCHORS
 from .templates import copy_file, copyanything, missing_anchors
 
 THUNDERSTORE_PACKAGES = {
@@ -102,12 +105,19 @@ def os_error_text(exc: OSError) -> str:
     return f"{names}: {exc.strerror or exc}"
 
 
+def is_closed_pipe(exc: OSError) -> bool:
+    # Windows reports a write to a pipe whose reader left as EINVAL; a file operation's error names its file
+    return isinstance(exc, BrokenPipeError) or (is_windows() and exc.errno == errno.EINVAL and exc.filename is None)
+
+
 @contextlib.contextmanager
 def exit_on_os_error():
     """Report an OSError as an Error line naming the file and exit 1; also usable as a decorator."""
     try:
         yield
     except OSError as e:
+        if is_closed_pipe(e):
+            raise
         print(f"{Colors.FAIL}Error: {os_error_text(e)}{Colors.ENDC}")
         raise typer.Exit(1)
 
@@ -420,6 +430,24 @@ def validate_package_name(name: str) -> tuple[bool, str]:
     return True, "OK"
 
 
+WEBSITE_URL_SCHEMES = ('http', 'https', 'mailto', 'ipfs')
+
+
+def validate_website_url(url: str) -> tuple[bool, str]:
+    try:
+        scheme = urllib.parse.urlsplit(url.strip()).scheme.lower()
+    except ValueError:
+        scheme = ''
+    if not url.strip() or scheme in WEBSITE_URL_SCHEMES:
+        return True, "OK"
+    return False, "Thunderstore accepts only an empty URL or an http, https, mailto or ipfs one"
+
+
+def website_url_check(text: str):
+    valid, rule = validate_website_url(text)
+    return True if valid else rule
+
+
 def sanitize_package_name(name: str) -> str:
     """Convert project name to valid package name."""
     sanitized = name.replace(' ', '_')
@@ -551,7 +579,7 @@ def get_latest_version_entries(changelog_path: str) -> tuple[Optional[str], bool
 
 def parse_changelog(content: str) -> tuple[Optional[str], bool, list[str]]:
     match = re.search(
-        r'##\s*v?(\d+\.\d+\.\d+)(.*?)\n(.*?)(?=\n##\s|$)',
+        r'##\s*v?(\d+\.\d+\.\d+)([^\n]*)(.*?)(?=\n##\s|$)',
         content,
         re.DOTALL
     )
@@ -783,19 +811,33 @@ def do_init_thunderstore(
         print(f"{Colors.WARNING}Warning: Description truncated to 250 characters{Colors.ENDC}")
         final_description = final_description[:250]
 
+    from_default = False
     if website_url is not None:
         final_website_url = website_url
     elif non_interactive:
         final_website_url = default_website
+        from_default = True
     else:
         if default_website:
             final_website_url = ask(f"Website/GitHub URL [{default_website}]:",
                                     "Pass -w/--website-url, or -y to use the configured default.",
-                                    default=default_website)
+                                    default=default_website, validate=website_url_check)
             if not final_website_url:
                 final_website_url = default_website
+                from_default = True
         else:
-            final_website_url = ask("Website/GitHub URL:", "Pass -w/--website-url, or -y to leave it empty.")
+            final_website_url = ask("Website/GitHub URL:", "Pass -w/--website-url, or -y to leave it empty.",
+                                    validate=website_url_check)
+
+    valid, rule = validate_website_url(final_website_url)
+    if not valid:
+        if from_default:
+            config_file = get_nix_config_file() if nix_managed_option('defaults.website_url') else get_config_file()
+            website_source = f"defaults.website_url in {config_file}"
+        else:
+            website_source = "-w/--website-url"
+        print(f"{Colors.FAIL}Error: Website URL '{final_website_url}' ({website_source}): {rule}{Colors.ENDC}")
+        raise typer.Exit(1)
 
     check_missing_required(missing)
 
@@ -881,7 +923,7 @@ def do_init_thunderstore(
     print(f"  1. Edit {releases_path}/README.md")
     print(f"  2. Replace icon.png with custom icon")
     print(f"  3. Review manifest.json dependencies")
-    print(f"  4. Run: bt package \"{project_name}\"")
+    print(f"  4. Run: bt package {shell_quote(project_name)}")
 
 
 def _copy_to_release_dir(zip_path: str, namespace: str, package_name: str) -> None:
@@ -1007,27 +1049,17 @@ class Packaged(NamedTuple):
     zip_path: str
 
 
-def _check_bromaker_version(report: PackageReport, declared: Optional[str], compiled: Optional[str],
-                            latest: str, file_name: str) -> None:
-    if compiled and declared and compare_versions(compiled, declared) > 0:
-        report.warn(f"the DLL was built against BroMakerLib {compiled}, but {file_name} declares BroMakerVersion "
-                    f"{declared}; on BroMaker {declared} it can fail with MissingMethodException.", newline=True)
-    if compiled and compare_versions(compiled, latest) > 0:
-        report.warn(f"BroMakerLib {compiled} is newer than the latest published BroMaker {latest}: "
-                    f"the DLL was built against an unreleased BroMaker.")
-
-
 def _resolve_dependencies(
     report: PackageReport,
     current_deps: list[str],
     required_deps: list[str],
-    floors: dict[str, list[str]],
+    floors: dict[str, str],
     non_interactive: bool,
     update_deps: Optional[bool],
     add_missing_deps: Optional[bool],
-    from_fallback: list[str],
 ) -> list[str]:
     versions = get_dependency_versions()
+    from_fallback = sorted((_read_dependency_cache() or {}).get('fallbacks') or [])
     key_for = {f"{ns}-{pkg}": key for key, (ns, pkg) in THUNDERSTORE_PACKAGES.items()}
     latest = {key: f"{ns}-{pkg}-{versions[key]}" for key, (ns, pkg) in THUNDERSTORE_PACKAGES.items()}
 
@@ -1077,19 +1109,23 @@ def _resolve_dependencies(
     for i, dep in enumerate(deps):
         name, version = _dependency_parts(dep)
         key = key_for.get(name)
-        published = None
-        for floor in (floors.get(key) or []) if key else []:
-            if compare_versions(floor, version) <= 0:
-                continue
-            if compare_versions(floor, versions[key]) <= 0:
-                if compare_versions(floor, published) > 0:
-                    published = floor
-            else:
-                report.warn(f"the mod needs {key} {floor}, newer than the latest published {versions[key]}. "
-                            f"Run 'bt deps --refresh' if {key} {floor} has been published.")
-        if published:
-            deps[i] = f"{name}-{published}"
-            print(f"{Colors.GREEN}Raising {dep} {ARROW} {deps[i]}: the mod needs {key} {published}{Colors.ENDC}")
+        floor = floors.get(key) if key else None
+        if not floor or compare_versions(floor, version) <= 0:
+            continue
+        if compare_versions(floor, versions[key]) > 0:
+            report.warn(f"the mod needs {key} {floor}, newer than the latest published {versions[key]}. "
+                        f"Run 'bt deps --refresh' if {key} {floor} has been published.")
+            continue
+        deps[i] = f"{name}-{floor}"
+        print(f"{Colors.GREEN}Raising {dep} {ARROW} {deps[i]}: the mod needs {key} {floor}{Colors.ENDC}")
+
+    for dep in deps:
+        name, version = _dependency_parts(dep)
+        key = key_for.get(name)
+        if key and compare_versions(version, versions[key]) > 0:
+            report.warn(f"manifest.json's dependency {dep} pins {key} {version}, above the latest published "
+                        f"{versions[key]}: Thunderstore refuses the upload until {key} {version} is published. Run "
+                        f"'bt deps --refresh' if it has been published since the cache was fetched.")
     return deps
 
 
@@ -1108,11 +1144,14 @@ def png_size(path: str) -> Optional[tuple[int, int]]:
     return struct.unpack('>II', head[16:24])
 
 
-def package_failures(
-    manifest: dict, icon_path: str, project_type: str, metadata_dir: str,
-    declared_bromaker: Optional[str], version_file: Optional[str], latest_bromaker: str,
-) -> list[str]:
+def package_failures(manifest: dict, icon_path: str, readme_path: str, project_type: str,
+                     metadata_dir: str) -> list[str]:
     failures = []
+
+    try:
+        read_text_file(readme_path)
+    except PackageInputError as e:
+        failures.append(str(e))
 
     size = png_size(icon_path)
     if size is None:
@@ -1135,6 +1174,11 @@ def package_failures(
         failures.append("manifest.json description is not text")
     elif len(description) > 250:
         failures.append(f"manifest.json description is {len(description)} characters; Thunderstore allows 250")
+    website_url = manifest.get('website_url')
+    if isinstance(website_url, str):
+        valid, rule = validate_website_url(website_url)
+        if not valid:
+            failures.append(f"manifest.json website_url '{website_url}': {rule}")
     dependencies = manifest.get('dependencies', [])
     if not isinstance(dependencies, list):
         failures.append("manifest.json dependencies is not a list")
@@ -1142,18 +1186,6 @@ def package_failures(
     for dep in dependencies:
         if not isinstance(dep, str) or not DEPENDENCY_RE.match(dep):
             failures.append(f"manifest.json dependency '{dep}' is not Namespace-Name-Major.Minor.Patch")
-
-    if declared_bromaker:
-        bromaker_name = '-'.join(THUNDERSTORE_PACKAGES['BroMaker'])
-        named = [_dependency_parts(d)[1] for d in dependencies
-                 if isinstance(d, str) and _dependency_parts(d)[0] == bromaker_name]
-        bound = (f"BroMaker {named[0]} manifest.json depends on", named[0]) if named else \
-            (f"latest published BroMaker {latest_bromaker}", latest_bromaker)
-        if compare_versions(declared_bromaker, bound[1]) > 0:
-            failures.append(
-                f"{os.path.basename(version_file)} declares BroMakerVersion {declared_bromaker}, above the "
-                f"{bound[0]}, and BroMaker {bound[1]} refuses to load it. Lower BroMakerVersion, or "
-                f"publish BroMaker {declared_bromaker} and run 'bt deps --refresh'")
 
     if project_type == 'wardrobe':
         for f in sorted(os.listdir(metadata_dir)):
@@ -1340,7 +1372,7 @@ def _read_package(
 
     if not releases_path:
         print(f"{Colors.FAIL}Error: '{project_name}' has no Thunderstore metadata (manifest.json){Colors.ENDC}")
-        print(f"Run: bt init-thunderstore \"{project_name}\"")
+        print(f"Run: bt init-thunderstore {shell_quote(project_name)}")
         raise typer.Exit(1)
 
     manifest_path = os.path.join(releases_path, 'manifest.json')
@@ -1468,36 +1500,19 @@ def _read_package(
             else:
                 print(f"{Colors.WARNING}Continuing with 'Unknown' as author (package will be named Unknown-{package_name}-{version}.zip){Colors.ENDC}")
 
-    dep_versions = get_dependency_versions()
-    cache = _read_dependency_cache() or {}
-    floors: dict[str, list[str]] = {}
-    for library, dep_key in CSPROJ_LIBRARY_DEPENDENCIES:
-        if library in compiled_refs:
-            floors[dep_key] = [_three_part(compiled_refs[library])]
-
-    declared_bromaker = None
-    if project_type in DECLARES_BROMAKER_VERSION and version_data is not None:
-        declared_bromaker = version_data.get('BroMakerVersion')
-        if not isinstance(declared_bromaker, str) or not parse_version(declared_bromaker):
-            declared_bromaker = None
-        compiled_bromaker = (floors.get('BroMaker') or [None])[0]
-        _check_bromaker_version(report, declared_bromaker, compiled_bromaker, dep_versions['BroMaker'],
-                                os.path.basename(version_file))
-        if declared_bromaker:
-            floors.setdefault('BroMaker', []).append(declared_bromaker)
+    floors = {dep_key: _three_part(compiled_refs[library])
+              for library, dep_key in CSPROJ_LIBRARY_DEPENDENCIES if library in compiled_refs}
 
     manifest_data['dependencies'] = _resolve_dependencies(
         report,
         manifest_data.get('dependencies', []),
         detect_dependencies(project_path, project_type, report.warn),
         floors, non_interactive, update_deps, add_missing_deps,
-        sorted(cache.get('fallbacks') or []),
     )
     old_manifest_version = manifest_data.get('version_number')
     manifest_data['version_number'] = version
 
-    report.failures.extend(package_failures(manifest_data, icon_path, project_type, metadata_dir, declared_bromaker,
-                                            version_file, dep_versions['BroMaker']))
+    report.failures.extend(package_failures(manifest_data, icon_path, readme_path, project_type, metadata_dir))
 
     return _PackagePlan(
         releases_path=releases_path,
@@ -1565,7 +1580,11 @@ def _write_package(project: Project, plan: _PackagePlan, overwrite: bool, non_in
     try:
         with tempfile.TemporaryDirectory() as temp_dir:
             write_json_file(os.path.join(temp_dir, 'manifest.json'), manifest_data)
-            shutil.copy2(plan.readme_path, os.path.join(temp_dir, 'README.md'))
+            # Thunderstore rejects a README that starts with a UTF-8 BOM
+            with open(plan.readme_path, 'r', encoding='utf-8-sig', newline='') as source:
+                readme_text = source.read()
+            with open(os.path.join(temp_dir, 'README.md'), 'w', encoding='utf-8', newline='') as f:
+                f.write(readme_text)
             shutil.copy2(plan.icon_path, os.path.join(temp_dir, 'icon.png'))
             if changelog_cleaned is not None:
                 with open(os.path.join(temp_dir, 'CHANGELOG.md'), 'w', encoding='utf-8') as f:

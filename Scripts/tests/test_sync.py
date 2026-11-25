@@ -167,7 +167,7 @@ def test_other_worktree_report_lists_only_copies_needing_a_sync(world):
 
     result = world.run_script("--dry-run")
 
-    line = re.search(rf"^\s+worktree\s+{re.escape(str(worktree))} differs: (.*)$", result.stdout, re.M)
+    line = re.search(rf"^\s+worktree\s+{re.escape(worktree.as_posix())} differs: (.*)$", result.stdout, re.M)
     assert line, result.stdout
     listed = line.group(1).split(" (not synced)")[0].split()
     assert sorted(listed) == sorted(["Scripts/BroforceModBuild.targets", "Scripts/BroforceMods.DotSettings",
@@ -182,7 +182,7 @@ def test_sync_tree_reports_other_worktrees_only_when_asked(world):
     asked = sync.sync_tree(sources, world.repo, dry_run=True, report_worktrees=True)
 
     assert unasked.other_worktrees == []
-    assert [wt for wt, _ in asked.other_worktrees] == [str(world.tmp / "wt")]
+    assert [wt for wt, _ in asked.other_worktrees] == [(world.tmp / "wt").as_posix()]
 
 
 def test_other_worktree_holding_only_higher_revision_copies_is_not_listed(tmp_path):
@@ -197,17 +197,13 @@ def test_other_worktree_holding_only_higher_revision_copies_is_not_listed(tmp_pa
     assert not has_line(result.stdout, r"^\s+worktree\s")
 
 
-# ---------------------------------------------------------------- a bare python3
+# ---------------------------------------------------------------- a bare python
 
-def test_sync_script_runs_under_a_bare_python3_without_typer_or_questionary(fake, tmp_path):  # noqa: F811
-    shim = tmp_path / "shim"
-    shim.mkdir()
-    (shim / "python3").write_text(f'#!/bin/sh\nexec "{sys.executable}" -I -S "$@"\n')
-    (shim / "python3").chmod(0o755)
-    fake.env["PATH"] = f"{shim}:{fake.env['PATH']}"
+def test_sync_script_runs_under_a_bare_python_without_typer_or_questionary(fake):  # noqa: F811
+    fake.python = [sys.executable, "-I", "-S"]
     for module in ("typer", "questionary"):
-        probe = subprocess.run(["python3", "-c", f"import {module}"], env=fake.env, capture_output=True)
-        assert probe.returncode != 0, f"the shim's python3 can import {module}"
+        probe = subprocess.run([*fake.python, "-c", f"import {module}"], env=fake.env, capture_output=True)
+        assert probe.returncode != 0, f"the bare python can import {module}"
 
     result = fake.run("--repo", "RocketLib")
 

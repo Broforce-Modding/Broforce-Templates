@@ -63,7 +63,7 @@ def templates_copy(monkeypatch, tmp_path):
     root = tmp_path / "templates"
     root.mkdir()
     for name in ("Mod Template", "Bro Template", "Wardrobe Template", "JSON Bro Template", "ThunderstorePackage"):
-        shutil.copytree(TEMPLATES / name, root / name)
+        shutil.copytree(TEMPLATES / name, root / name, ignore=shutil.ignore_patterns("bin", "obj"))
     os.symlink(TEMPLATES / "Scripts", root / "Scripts")
     monkeypatch.setenv("BROFORCE_TEMPLATES_DIR", str(root))
     return root
@@ -88,11 +88,11 @@ class TestBundledTemplatesHoldTheirAnchors:
         assert get_required_anchors(PROJECT_TYPES["mod"], False) == [
             "Mod Template", "Mod_Template", "AUTHOR_NAME", "<ProjectGuid> or SolutionGuid"]
         assert get_required_anchors(PROJECT_TYPES["bro"], False) == [
-            "Bro Template", "Bro_Template", "BroTemplate", "AUTHOR_NAME", "BROMAKER_VERSION",
+            "Bro Template", "Bro_Template", "BroTemplate", "AUTHOR_NAME",
             "<ProjectGuid> or SolutionGuid"]
         assert get_required_anchors(PROJECT_TYPES["wardrobe"], True) == ["Wardrobe Template"]
         assert get_required_anchors(PROJECT_TYPES["json-bro"], True) == [
-            "JSON Bro Template", "JSONBroTemplate", "AUTHOR_NAME", "BROMAKER_VERSION"]
+            "JSON Bro Template", "JSONBroTemplate", "AUTHOR_NAME"]
         assert README_ANCHORS == ["PROJECT_NAME", "DESCRIPTION_PLACEHOLDER", "FEATURES_PLACEHOLDER", "WEBSITE_URL"]
         assert len(get_required_anchors(PROJECT_TYPES["mod"], True)) == 5
 

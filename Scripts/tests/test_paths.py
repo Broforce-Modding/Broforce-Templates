@@ -1,4 +1,5 @@
 """Tests for paths module - template and repo path resolution."""
+import json
 import os
 from pathlib import Path
 
@@ -25,7 +26,7 @@ class TestGetTemplatesDir:
         templates = tmp_path / "templates"
         (templates / "Mod Template").mkdir(parents=True)
         config_file = isolated_config / "config.json"
-        config_file.write_text(f'{{"templates_dir": "{templates}"}}')
+        config_file.write_text(json.dumps({"templates_dir": str(templates)}))
         result = get_templates_dir()
         assert result == templates
 
@@ -58,7 +59,7 @@ class TestGetReposParent:
         monkeypatch.delenv("BROFORCE_REPOS_PARENT", raising=False)
         monkeypatch.delenv("BROFORCE_TEMPLATES_DIR", raising=False)
         config_file = isolated_config / "config.json"
-        config_file.write_text(f'{{"repos_parent": "{tmp_path}"}}')
+        config_file.write_text(json.dumps({"repos_parent": str(tmp_path)}))
         assert get_repos_parent() == tmp_path
 
     def test_raises_when_templates_not_found(self, tmp_path, monkeypatch, isolated_config):
@@ -84,8 +85,7 @@ class TestGetConfigDir:
         monkeypatch.delenv("BROFORCE_CONFIG_DIR", raising=False)
         monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
         monkeypatch.setattr("broforce_tools.paths.is_windows", lambda: False)
-        result = get_config_dir()
-        assert str(result).endswith(".config/broforce-tools")
+        assert get_config_dir() == Path.home() / ".config" / "broforce-tools"
 
     def test_windows_appdata(self, tmp_path, monkeypatch):
         monkeypatch.delenv("BROFORCE_CONFIG_DIR", raising=False)
@@ -117,8 +117,7 @@ class TestGetCacheDir:
         monkeypatch.delenv("BROFORCE_CACHE_DIR", raising=False)
         monkeypatch.delenv("XDG_CACHE_HOME", raising=False)
         monkeypatch.setattr("broforce_tools.paths.is_windows", lambda: False)
-        result = get_cache_dir()
-        assert str(result).endswith(".cache/broforce-tools")
+        assert get_cache_dir() == Path.home() / ".cache" / "broforce-tools"
 
     def test_windows_localappdata(self, tmp_path, monkeypatch):
         monkeypatch.delenv("BROFORCE_CACHE_DIR", raising=False)

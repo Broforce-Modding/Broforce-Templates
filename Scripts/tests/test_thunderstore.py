@@ -33,6 +33,7 @@ from broforce_tools.thunderstore import (
     get_unreleased_entries,
     get_version_from_changelog,
     has_unreleased_version,
+    parse_changelog,
     parse_version,
     sanitize_package_name,
     read_json_file,
@@ -40,7 +41,12 @@ from broforce_tools.thunderstore import (
     PackageInputError,
     validate_package_name,
 )
-from conftest import png_bytes
+from typer.testing import CliRunner
+
+from broforce_tools.cli import app
+from conftest import make_mod, png_bytes
+
+runner = CliRunner()
 
 
 class TestValidatePackageName:
@@ -722,7 +728,7 @@ def packageable_bro(tmp_path, monkeypatch):
     modcontent.mkdir(parents=True)
     mod_json = modcontent / "MyBro.mod.json"
     mod_json.write_text(
-        json.dumps({"Name": "MyBro", "Version": "1.0.0", "BroMakerVersion": "2.6.1"}),
+        json.dumps({"Name": "MyBro", "Version": "1.0.0"}),
         encoding="utf-8",
     )
     (modcontent / "MyBro.dll").write_bytes(b"")
@@ -778,46 +784,6 @@ class TestAssemblyReferences:
         assert assembly_references(str(tmp_path / "x.dll")) == {}
 
 
-class TestPackageBroMakerVersion:
-    def _declare(self, mod_json, version):
-        mod_json.write_text(json.dumps(dict(_read_json(mod_json), BroMakerVersion=version)), encoding="utf-8")
-
-    def test_declared_version_older_than_latest_is_silent(self, packageable_bro, capsys):
-        project, mod_json = packageable_bro
-        do_package(project, non_interactive=True)
-        assert "BroMakerVersion" not in capsys.readouterr().out
-        assert _read_json(mod_json)["BroMakerVersion"] == "2.6.1"
-
-    def test_declared_version_newer_than_published_is_refused(self, packageable_bro, capsys):
-        project, mod_json = packageable_bro
-        latest = get_dependency_versions()["BroMaker"]
-        self._declare(mod_json, "9.0.0")
-        manifest_path = os.path.join(project.get_releases_path(), "manifest.json")
-        manifest_before = _read_json(manifest_path)
-
-        with pytest.raises(typer.Exit) as excinfo:
-            do_package(project, non_interactive=True)
-        assert excinfo.value.exit_code == 1
-        output = capsys.readouterr().out
-        assert f"declares BroMakerVersion 9.0.0, above the latest published BroMaker {latest}" in output
-        assert _read_json(manifest_path) == manifest_before
-        assert not [f for f in os.listdir(project.get_releases_path()) if f.endswith(".zip")]
-
-    def test_dll_built_against_newer_bromakerlib_than_declared_warns(self, packageable_bro, capsys):
-        project, mod_json = packageable_bro
-        shutil.copyfile(FIXTURE_BRO_DLL, os.path.join(project.project_dir, "_ModContent", "MyBro.dll"))
-        do_package(project, non_interactive=True)
-        output = capsys.readouterr().out
-        assert "built against BroMakerLib 2.7.0, but MyBro.mod.json declares BroMakerVersion 2.6.1" in output
-
-    def test_manifest_bromaker_dependency_is_raised_to_the_declared_version(self, packageable_bro):
-        project, mod_json = packageable_bro
-        self._declare(mod_json, "2.7.0")
-        manifest_path = _set_deps(project, [get_dependencies()["UMM"], "BroMaker-BroMaker-2.6.0"])
-        do_package(project, non_interactive=True, update_deps=False)
-        assert "BroMaker-BroMaker-2.7.0" in _read_json(manifest_path)["dependencies"]
-
-
 class TestPackageDependencies:
     def test_newer_manifest_dependency_is_not_downgraded(self, packageable_project, capsys):
         project, _ = packageable_project
@@ -853,26 +819,23 @@ class TestPackageDependencies:
     def test_compiled_library_version_floors_the_dependency(self, packageable_bro, capsys):
         project, mod_json = packageable_bro
         shutil.copyfile(FIXTURE_BRO_DLL, os.path.join(project.project_dir, "_ModContent", "MyBro.dll"))
-        mod_json.write_text(json.dumps(dict(_read_json(mod_json), BroMakerVersion="2.7.0")), encoding="utf-8")
         manifest_path = _set_deps(project, [get_dependencies()["UMM"], "BroMaker-BroMaker-2.5.0"])
         do_package(project, non_interactive=True, update_deps=False)
         assert "BroMaker-BroMaker-2.7.0" in _read_json(manifest_path)["dependencies"]
 
-    def test_unpublished_compiled_version_still_applies_the_declared_floor(self, packageable_bro, capsys):
-        project, mod_json = packageable_bro
+    def test_unpublished_compiled_version_warns_and_keeps_the_dependency(self, packageable_bro, capsys):
+        project, _ = packageable_bro
         cache = json.loads(get_cache_file().read_text())
         cache["versions"]["BroMaker"] = "2.6.5"
         get_cache_file().write_text(json.dumps(cache))
         shutil.copyfile(FIXTURE_BRO_DLL, os.path.join(project.project_dir, "_ModContent", "MyBro.dll"))
-        mod_json.write_text(json.dumps(dict(_read_json(mod_json), BroMakerVersion="2.6.2")), encoding="utf-8")
         manifest_path = _set_deps(project, [get_dependencies()["UMM"], "BroMaker-BroMaker-2.6.0"])
 
         do_package(project, non_interactive=True, update_deps=False)
 
-        assert "BroMaker-BroMaker-2.6.2" in _read_json(manifest_path)["dependencies"]
+        assert "BroMaker-BroMaker-2.6.0" in _read_json(manifest_path)["dependencies"]
         output = capsys.readouterr().out
         assert "the mod needs BroMaker 2.7.0, newer than the latest published 2.6.5" in output
-        assert "built against an unreleased BroMaker" in output
 
     def test_fallback_versions_are_announced(self, packageable_project, capsys):
         project, _ = packageable_project
@@ -1102,3 +1065,25 @@ class TestPackageVersionFormat:
         do_package(project, non_interactive=True)
         assert "Info.json version '1.5' is not a numeric version" in capsys.readouterr().out
         assert _read_json(info_path)["Version"] == "1.0.0"
+
+
+class TestParseChangelogEmptySection:
+    def test_empty_unreleased_section_has_no_entries(self):
+        assert parse_changelog("## v1.0.4 (unreleased)\n## v1.0.3\n- old fix\n") == ("1.0.4", True, [])
+
+    def test_header_alone(self):
+        assert parse_changelog("## v1.0.4 (unreleased)") == ("1.0.4", True, [])
+
+    def test_entries_stop_at_the_next_header(self):
+        assert parse_changelog("## v1.0.4 (unreleased)\n- new\n## v1.0.3\n- old fix\n") == ("1.0.4", True, ["- new"])
+
+    def test_changelog_show_and_unreleased_list_no_entries(self, bt_env):
+        make_mod(bt_env, "Neighbor", manifest=False)
+        make_mod(bt_env, "Empty", changelog="## v1.0.4 (unreleased)\n## v1.0.3\n- old fix\n")
+        shown = runner.invoke(app, ["changelog", "show", "Empty"])
+        assert shown.exit_code == 0, shown.output
+        assert "old fix" not in shown.output
+        assert "(no entries)" in shown.output
+        listed = runner.invoke(app, ["unreleased", "--json"])
+        assert listed.exit_code == 0, listed.output
+        assert "old fix" not in listed.stdout
