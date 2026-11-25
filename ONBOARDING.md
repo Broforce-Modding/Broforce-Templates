@@ -14,7 +14,7 @@ If you're new to Broforce modding, or you're an AI agent that was given this pag
 
 - **[Broforce-Templates](https://github.com/alexneargarder/Broforce-Templates)** (this repo) has the templates for mods, bros, bros with no code and DresserMod wardrobes, the shared build files (`BroforceModBuild.targets` and `Makefile.common`), and `bt`, a Python CLI that sets up a repo for the build files, creates projects from the templates, packages them for Thunderstore and installs Thunderstore packages into an r2modman profile.
 - **[r2modman](https://github.com/ebkr/r2modmanPlus)** is the mod manager for Thunderstore. It installs mods and keeps the Broforce profiles that your builds install into.
-- **[unity-inspector-mcp](https://github.com/alexneargarder/unity-inspector-mcp)** is an MCP server that lets an AI agent inspect and control the game through the Unity Inspector Mod.
+- **[unity-inspector-mcp](https://github.com/alexneargarder/unity-inspector-mcp)** is an MCP server that lets an AI agent inspect and control the game through the [Unity Inspector Mod](https://github.com/alexneargarder/BroforceMods/tree/master/Unity%20Inspector%20Mod).
 - **[Broforce-Source](https://github.com/alexneargarder/Broforce-Source)** has a script that decompiles your own copy of the game into a C# source tree with folder docs and an IL dump.
 
 ### Mod collections
