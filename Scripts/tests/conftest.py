@@ -231,7 +231,9 @@ def make_mod(repo: Path, name: str, changelog: str = "## v1.0.0 (unreleased)\n- 
 
 @pytest.fixture
 def bt_env(tmp_path, monkeypatch, isolated_home):
-    """repos_parent/TestRepo with no projects yet, configured as bt's only repo; returns the repo path."""
+    """repos_parent/TestRepo with no projects yet, configured as bt's only repo, run from tmp_path outside any
+    checkout; returns the repo path."""
+    monkeypatch.chdir(tmp_path)
     repos_parent = tmp_path / "repos"
     repo = repos_parent / "TestRepo"
     repo.mkdir(parents=True)

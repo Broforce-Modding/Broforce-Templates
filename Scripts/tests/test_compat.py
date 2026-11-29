@@ -419,13 +419,32 @@ class TestReport:
         assert "Still working" not in out
 
 
+PUBLISHED_ROCKETLIB = ("RocketLib-RocketLib", "2.4.3", "UMM", "Mods", "RocketLib", "RocketLib.dll")
+
+PUBLISHED_BROMAKERLIB = ("BroMaker-BroMaker", "2.6.2", "UMM", "Mods", "BroMakerLib", "BroMakerLib.dll")
+
+
+def reference_rocketlib(world, monkeypatch, version) -> str:
+    """Make the fresh BroMakerLib.dll's AssemblyRef table name RocketLib at version; returns the DLL's path."""
+    fresh = os.path.join(world.project.project_dir, "_ModContent", "BroMakerLib.dll")
+    Path(fresh).write_bytes(b"fresh BroMakerLib")
+    real = thunderstore.assembly_references
+    monkeypatch.setattr(thunderstore, "assembly_references",
+                        lambda path: {"RocketLib": version} if path == fresh else real(path))
+    return fresh
+
+
 class TestScanInputs:
-    def test_a_bromaker_check_runs_twice_with_the_published_rocketlib_as_scanner(self, world, scans):
+    @pytest.mark.parametrize("reference", [None, "2.4.3.0", "2.4.0.0"])
+    def test_a_bromaker_check_whose_rocketlib_is_published_scans_with_the_published_rocketlib(
+            self, world, scans, monkeypatch, capsys, reference):
         path = add_consumer(world.corpus, "A-Bro", "1.0.0", "Bro.dll")
         fresh = os.path.join(world.project.project_dir, "_ModContent", "BroMakerLib.dll")
-        rocketlib = str(world.corpus / "RocketLib-RocketLib" / "2.4.3" / "UMM" / "Mods" / "RocketLib" / "RocketLib.dll")
-        published = str(world.corpus / "BroMaker-BroMaker" / "2.6.2" / "UMM" / "Mods" / "BroMakerLib" / "BroMakerLib.dll")
-        world.check()
+        if reference:
+            fresh = reference_rocketlib(world, monkeypatch, reference)
+        rocketlib = str(world.corpus.joinpath(*PUBLISHED_ROCKETLIB))
+        published = str(world.corpus.joinpath(*PUBLISHED_BROMAKERLIB))
+        assert world.check() == 0, capsys.readouterr().out
         this_build, baseline = scans["__calls__"]
         assert this_build["libraries"] == [fresh, rocketlib]
         assert baseline["libraries"] == [published, rocketlib]
@@ -452,13 +471,25 @@ class TestScanInputs:
         assert this_build["libraries"][1] == baseline["libraries"][1] == str(dev)
         assert f"RocketLib (--with {dev})" in capsys.readouterr().out
 
+    def test_with_copy_is_listed_on_from_with_and_not_on_published(self, world, scans, tmp_path, capsys):
+        dev = tmp_path / "dev" / "RocketLib.dll"
+        dev.parent.mkdir()
+        dev.write_bytes(b"")
+        world.check(with_dlls=[str(dev)])
+        lines = capsys.readouterr().out.splitlines()
+        published = next(line for line in lines if line.startswith("Published:"))
+        assert "RocketLib" not in published and "BroMaker 2.6.2" in published
+        assert lines[lines.index(published) + 1] == f"From --with: RocketLib ({dev})"
+
     def test_with_replaces_the_baseline_of_the_library_under_test(self, world, scans, tmp_path, capsys):
         dev = tmp_path / "dev" / "BroMakerLib.dll"
         dev.parent.mkdir()
         dev.write_bytes(b"")
         world.check(with_dlls=[str(dev)])
         assert scans["__calls__"][1]["libraries"][0] == str(dev)
-        assert f"Already broken on published BroMaker (--with {dev})" in capsys.readouterr().out
+        out = capsys.readouterr().out
+        assert f"\nAlready broken on BroMaker (--with {dev})\n" in out
+        assert "Already broken on published" not in out
 
     def test_with_replaces_dnlib(self, world, scans, tmp_path):
         dev = tmp_path / "dev" / "dnlib.dll"
@@ -475,6 +506,41 @@ class TestScanInputs:
         assert "Already broken on published BroMaker 2.7.0" in out
         assert str(second) in out
 
+    def test_spaces_around_each_path_are_dropped(self, world, scans, tmp_path, capsys):
+        dev = tmp_path / "dev" / "RocketLib.dll"
+        dev.parent.mkdir()
+        dev.write_bytes(b"")
+        do_compat_check(world.project, [f" {world.corpus}  "], [f" {dev}\t"], f"  {world.libs} ")
+        this_build, baseline = scans["__calls__"]
+        assert this_build["libraries"][1] == baseline["libraries"][1] == str(dev)
+        assert this_build["game"] == [str(world.libs / name) for name in compat.GAME_ASSEMBLIES]
+        assert this_build["dnlib"] == str(world.corpus / "UMM-UMM" / "1.1.0" / "UMM" / "Core" / "dnlib.dll")
+        assert "Error" not in capsys.readouterr().out
+
+
+class TestReferencedRocketLib:
+    """A BroMakerLib build whose AssemblyRef names a RocketLib newer than the published one."""
+
+    def test_without_with_the_check_stops_before_any_scan(self, world, scans, monkeypatch, capsys):
+        reference_rocketlib(world, monkeypatch, "2.5.0.0")
+        assert world.check() == 1
+        out = capsys.readouterr().out
+        assert ("Error: BroMakerLib.dll references RocketLib 2.5.0, newer than the published RocketLib 2.4.3. "
+                "Pass the RocketLib.dll it was built against with --with <RocketLib.dll>") in out
+        assert scans["__calls__"] == []
+
+    def test_with_rocketlib_serves_both_scans_and_the_scanner(self, world, scans, monkeypatch, tmp_path, capsys):
+        fresh = reference_rocketlib(world, monkeypatch, "2.5.0.0")
+        dev = tmp_path / "dev" / "RocketLib.dll"
+        dev.parent.mkdir()
+        dev.write_bytes(b"")
+        assert world.check(with_dlls=[str(dev)]) == 0, capsys.readouterr().out
+        this_build, baseline = scans["__calls__"]
+        assert this_build["libraries"] == [fresh, str(dev)]
+        assert baseline["libraries"][1] == str(dev)
+        assert this_build["scanner"] == baseline["scanner"] == str(dev)
+        assert f"Scanner: RocketLib (--with {dev})" in capsys.readouterr().out
+
 
 class TestErrors:
     def expect_error(self, world, capsys, message, **kwargs):
@@ -483,7 +549,8 @@ class TestErrors:
         assert "Error: " in out and message in out
         assert "This build breaks" not in out
 
-    @pytest.mark.parametrize("present", [[], ["Assembly-CSharp.dll", "UnityEngine.dll"]])
+    @pytest.mark.parametrize("present", [[], ["Assembly-CSharp.dll", "UnityEngine.dll"],
+                                         ["Assembly-CSharp-firstpass.dll", "UnityEngine.CoreModule.dll"]])
     def test_missing_or_partial_libs_names_what_it_lacks(self, world, scans, capsys, tmp_path, present):
         libs = tmp_path / "partial"
         libs.mkdir()
@@ -492,19 +559,36 @@ class TestErrors:
         assert world.check(libs=str(libs)) == 1
         out = capsys.readouterr().out
         assert "Error: " in out and "--libs" in out
-        for name in compat.GAME_ASSEMBLIES:
+        for name in ("Assembly-CSharp.dll", "UnityEngine.dll", "UnityEngine.CoreModule.dll"):
             assert (name in out) == (name not in present)
+        assert "Assembly-CSharp-firstpass.dll" not in out
 
-    def test_libs_defaults_to_broforcemods_libs_in_repos_parent(self, world, scans, capsys):
-        libs = world.repo.parent / "BroforceMods" / "libs"
-        libs.mkdir(parents=True)
-        for name in compat.GAME_ASSEMBLIES:
-            (libs / name).write_bytes(b"")
+    def test_firstpass_is_optional(self, world, scans, capsys):
+        (world.libs / "Assembly-CSharp-firstpass.dll").unlink()
+        assert world.check() == 0, capsys.readouterr().out
+        assert scans["__calls__"][0]["game"] == [str(world.libs / name) for name in
+                                                 ("Assembly-CSharp.dll", "UnityEngine.dll", "UnityEngine.CoreModule.dll")]
+
+    def check_with_default_libs(self, world, capsys):
         try:
             do_compat_check(world.project, [str(world.corpus)], [], None)
         except typer.Exit as e:
             pytest.fail(f"exited {e.exit_code}: {capsys.readouterr().out}")
+
+    def test_libs_defaults_to_the_targets_default_libpath(self, world, scans, capsys):
+        (world.repo / ".git").mkdir()
+        libs = world.repo.parent / "BroforceMods" / "libs"
+        shutil.copytree(world.libs, libs)
+        self.check_with_default_libs(world, capsys)
         assert scans["__calls__"][0]["game"][0] == str(libs / compat.GAME_ASSEMBLIES[0])
+
+    def test_libs_defaults_to_the_libpath_the_props_set(self, world, scans, capsys, tmp_path):
+        libs = tmp_path / "elsewhere" / "libs"
+        shutil.copytree(world.libs, libs)
+        (world.repo / "LocalBroforcePath.props").write_text(
+            f"<Project><PropertyGroup><LibPath>{libs.as_posix()}/</LibPath></PropertyGroup></Project>", encoding="utf-8")
+        self.check_with_default_libs(world, capsys)
+        assert scans["__calls__"][0]["game"][0] == os.path.join(f"{libs.as_posix()}/", compat.GAME_ASSEMBLIES[0])
 
     def test_a_project_that_builds_neither_library_is_refused(self, world, scans, capsys):
         self.expect_error(world, capsys, "'TestMod' builds TestMod.dll", project=world.make_library("TestMod"))
@@ -530,6 +614,13 @@ class TestErrors:
         assert isinstance(result.exception, SystemExit), repr(result.exception)
         assert f"Error: {cache / 'compat-runner'}" in result.output and "Permission denied" in result.output
         assert "Traceback" not in result.output
+
+    @pytest.mark.parametrize("flag", ["--corpus", "--with", "--libs"])
+    def test_an_empty_path_names_its_flag(self, world, scans, capsys, flag):
+        values = {"--corpus": {"corpus": [str(world.corpus), " "]}, "--with": {"with_dlls": ["\t"]},
+                  "--libs": {"libs": "  "}}[flag]
+        self.expect_error(world, capsys, f"Error: {flag} needs a path, not an empty value", **values)
+        assert scans["__calls__"] == []
 
     def test_with_a_missing_file(self, world, scans, capsys):
         self.expect_error(world, capsys, "no such file", with_dlls=["/absent/RocketLib.dll"])
@@ -598,14 +689,16 @@ class TestThunderstoreCorpus:
         self.thunderstore_world(world, monkeypatch, age=2 * 3600).check(corpus=[])
         assert "cached 2.0h ago" in capsys.readouterr().out
 
-    def test_no_listing_at_all_names_corpus(self, world, scans, monkeypatch, capsys):
+    def test_no_listing_at_all_says_the_check_needs_it(self, world, scans, monkeypatch, capsys):
         def unavailable():
             raise CommunityListingUnavailable("Could not fetch the Thunderstore package list: offline")
 
         monkeypatch.setattr(compat, "load_community_listing", unavailable)
         assert world.check(corpus=[]) == 1
         out = capsys.readouterr().out
-        assert "Error: Could not fetch the Thunderstore package list: offline" in out and "--corpus DIR" in out
+        assert ("Error: Could not fetch the Thunderstore package list: offline. The check needs Thunderstore's package "
+                "list, which it caches the first time it reaches Thunderstore") in out
+        assert "--corpus" not in out
 
     def test_a_failed_mod_is_a_warning_and_never_counted(self, world, scans, monkeypatch, capsys):
         thunderstore_world = self.thunderstore_world(world, monkeypatch, failures={"A-Mod": "https://example.test: boom"})

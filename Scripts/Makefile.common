@@ -1,7 +1,7 @@
 # Makefile.common - Shared build infrastructure for Broforce mods
 # Source: Broforce-Templates/Scripts/Makefile.common
 # Synced to repos via sync.py
-# Revision: 7
+# Revision: 8
 
 # Required variables (must be set before including this file):
 #   PROJECT_NAME  - Display name for help text
@@ -781,8 +781,8 @@ ifdef COMPAT_PROJECT
 BT ?= bt
 _CHECK_BT = $(call _CHECK_TOOL,$(BT),pipx install path/to/Broforce-Templates/Scripts)
 # $(call _compat_paths,<flag>,<comma-separated paths>) - | stands in for a space while foreach splits
-_compat_paths = $(foreach p,$(subst $(_comma), ,$(subst $(_space),|,$(strip $(2)))),$(1) "$(subst |, ,$(p))")
-_COMPAT_ARGS = $(call _compat_paths,--corpus,$(CORPUS)) $(call _compat_paths,--with,$(WITH)) $(if $(strip $(LIBS)),--libs "$(strip $(LIBS))")
+_compat_paths = $(foreach p,$(subst $(_comma), ,$(subst $(_space),|,$(2))),$(1) "$(subst |, ,$(p))")
+_COMPAT_ARGS = $(call _compat_paths,--corpus,$(CORPUS)) $(call _compat_paths,--with,$(WITH)) $(if $(strip $(LIBS)),--libs "$(LIBS)")
 
 .PHONY: compat-check
 ifneq ($(and $(strip $(SOLUTION)),$(if $(_PROJECT_TABLE),,1)),)

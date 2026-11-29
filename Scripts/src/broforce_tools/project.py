@@ -243,6 +243,16 @@ def repo_name_of(checkout: str) -> str:
     return checkout.replace('\\', '/').split('/.worktrees/')[0]
 
 
+def git_output(path: str, *args: str) -> Optional[str]:
+    """git's stdout for args run in path, or None when git fails or can't run."""
+    try:
+        result = subprocess.run(['git', '-C', path, *args], capture_output=True, text=True,
+                                encoding='utf-8', errors='replace', timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return result.stdout if result.returncode == 0 else None
+
+
 def _git_ignored_entries(repo_path: str, names: list[str]) -> set[str]:
     if not names:
         return set()
@@ -396,10 +406,20 @@ def repos_for_named_lookup(repos_parent: str) -> list[str]:
             repos = [d for d in os.listdir(repos_parent) if os.path.isdir(os.path.join(repos_parent, d))]
         except OSError:
             repos = []
-    current = detect_current_repo(repos_parent)
+    current = detect_current_repo(repos_parent) or _unregistered_checkout(repos_parent)
     if current:
         repos = [current] + [r for r in repos if r != repo_name_of(current)]
     return repos
+
+
+def _unregistered_checkout(repos_parent: str) -> Optional[str]:
+    toplevel = (git_output(os.getcwd(), 'rev-parse', '--show-toplevel') or '').strip()
+    if not toplevel:
+        return None
+    entry = repo_entry(repos_parent, toplevel)
+    if not os.path.isabs(entry) or _parts_inside(os.path.abspath(repos_parent), entry) is not None:
+        return None
+    return entry
 
 
 def find_project_by_name(

@@ -1,6 +1,7 @@
 """Repos outside repos_parent, the repos_parent fallback, and the messages that name the next step."""
 import json
 import os
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -52,6 +53,33 @@ class TestAbsoluteRepos:
         assert result.exit_code == 0, result.output
         assert (target / "Outfit").is_dir()
         assert f"bt config add-repo {shell_quoted(target)}" in result.output
+
+
+class TestUnregisteredCheckout:
+    @pytest.fixture
+    def registered_and_clone(self, bt_env, tmp_path, monkeypatch):
+        monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path))
+        make_mod(bt_env, "FarMod")
+        clone = tmp_path / "elsewhere" / "Clone"
+        make_mod(clone, "FarMod")
+        return bt_env, clone
+
+    def test_a_named_project_is_found_in_the_clone_bt_runs_from_first(self, registered_and_clone, monkeypatch):
+        registered, clone = registered_and_clone
+        subprocess.run(["git", "init", "-q", str(clone)], check=True)
+        monkeypatch.chdir(clone / "FarMod" / "_ModContent")
+        project = find_project_by_name(str(registered.parent), "FarMod")
+        assert os.path.normcase(project.project_dir) == os.path.normcase(str(clone / "FarMod"))
+        result = runner.invoke(app, ["package", "NoSuchMod", "-y"])
+        assert f"Searched: {str(clone).replace(os.sep, '/')}, TestRepo" in result.output
+
+    def test_outside_any_checkout_the_registered_repos_are_searched(self, registered_and_clone, monkeypatch):
+        registered, clone = registered_and_clone
+        monkeypatch.chdir(clone / "FarMod")
+        project = find_project_by_name(str(registered.parent), "FarMod")
+        assert project.project_dir == str(registered / "FarMod")
+        result = runner.invoke(app, ["package", "NoSuchMod", "-y"])
+        assert "Searched: TestRepo\n" in result.output
 
 
 class TestReposParentFallback:

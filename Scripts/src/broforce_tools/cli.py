@@ -40,6 +40,7 @@ from .project import (
     find_project_by_name,
     find_projects,
     get_repos_to_search,
+    git_output,
     is_repo_path,
     local_path,
     repo_entry,
@@ -445,12 +446,7 @@ def _other_author(repo_path: str) -> Optional[str]:
     """An author of a commit reachable from HEAD matching neither git's user.name nor user.email, or None when
     every commit is the user's or repo_path isn't the top level of a git repo."""
     def git(*args: str) -> Optional[str]:
-        try:
-            result = subprocess.run(['git', '-C', repo_path, *args], capture_output=True, text=True,
-                                    encoding='utf-8', errors='replace', timeout=30)
-        except (OSError, subprocess.SubprocessError):
-            return None
-        return result.stdout if result.returncode == 0 else None
+        return git_output(repo_path, *args)
 
     def normalized(path: str) -> str:
         return os.path.normcase(os.path.realpath(path))
@@ -1533,8 +1529,8 @@ def unreleased(
 def compat_check(
     project_name: str = typer.Argument(..., help="The library project: RocketLib or BroMakerLib", autocompletion=_complete_project_names_with_metadata),
     corpus: Optional[list[str]] = typer.Option(None, "--corpus", help="Directory of <Namespace-Name>/<version>/ packages to use instead of downloading from Thunderstore, taking each package's highest version Thunderstore lists (repeatable)"),
-    with_dlls: Optional[list[str]] = typer.Option(None, "--with", help="RocketLib.dll, BroMakerLib.dll or dnlib.dll to use instead of the published one (repeatable)"),
-    libs: Optional[str] = typer.Option(None, "--libs", help="Directory holding the game assemblies (default: <repos_parent>/BroforceMods/libs)"),
+    with_dlls: Optional[list[str]] = typer.Option(None, "--with", help="RocketLib.dll, BroMakerLib.dll or dnlib.dll to use instead of the published one in both scans (repeatable)"),
+    libs: Optional[str] = typer.Option(None, "--libs", help="Directory holding the game assemblies (default: the build's LibPath)"),
 ):
     """Name the published mods a fresh library build would break."""
     init_colors()

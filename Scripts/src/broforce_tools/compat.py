@@ -13,13 +13,15 @@ import typer
 from .assembly import assembly_references, has_cli_header
 from .colors import Colors, WARNING_ICON
 from .paths import ensure_dir, get_cache_dir, is_windows
-from .project import Project, detect_project_type, find_mod_metadata_dir
+from .project import Project, detect_project_type, find_mod_metadata_dir, local_path
+from .templates import resolve_build_props
 from .thunderstore import (
     CSPROJ_LIBRARY_DEPENDENCIES,
     THUNDERSTORE_PACKAGES,
     CommunityListingUnavailable,
     PackageInputError,
     compare_versions,
+    compiled_library_versions,
     download_corpus,
     expected_assemblies,
     format_age,
@@ -44,6 +46,8 @@ GAME_ASSEMBLIES = (
     'UnityEngine.dll',
     'UnityEngine.CoreModule.dll',
 )
+
+OPTIONAL_GAME_ASSEMBLIES = frozenset({'Assembly-CSharp-firstpass.dll'})
 
 LIBRARY_KEYS = dict(CSPROJ_LIBRARY_DEPENDENCIES)
 
@@ -78,6 +82,7 @@ class PackagedDll:
 @dataclass(frozen=True)
 class Published:
     """A library or dnlib as the check uses it: from the corpus, or replaced with --with."""
+    library: str
     path: str
     label: str
     package: Optional[CorpusPackage] = None
@@ -284,12 +289,15 @@ def _replacements(with_dlls: list[str]) -> dict[str, str]:
 
 
 def _game_assembly_paths(project: Project, libs_dir: Optional[str]) -> list[str]:
-    libs = os.path.abspath(os.path.expanduser(libs_dir)) if libs_dir \
-        else os.path.join(project.repos_parent, 'BroforceMods', 'libs')
-    missing = [name for name in GAME_ASSEMBLIES if not os.path.isfile(os.path.join(libs, name))]
+    if libs_dir:
+        libs = os.path.abspath(os.path.expanduser(libs_dir))
+    else:
+        libs = local_path(resolve_build_props(os.path.join(project.repo_dir, 'Scripts')).get('LibPath'))
+    present = [name for name in GAME_ASSEMBLIES if os.path.isfile(os.path.join(libs, name))]
+    missing = [name for name in GAME_ASSEMBLIES if name not in present and name not in OPTIONAL_GAME_ASSEMBLIES]
     if missing:
         raise CompatError(f"{libs} lacks {', '.join(missing)}. Pass --libs DIR")
-    return [os.path.join(libs, name) for name in GAME_ASSEMBLIES]
+    return [os.path.join(libs, name) for name in present]
 
 
 def _warn(message: str) -> None:
@@ -306,7 +314,7 @@ def _load_corpus(corpus_dirs: list[str]) -> tuple[list[CorpusPackage], str, list
         hint = "--corpus needs Thunderstore's package list to tell published copies apart"
     else:
         print(f"{Colors.CYAN}Updating the published mods from Thunderstore...{Colors.ENDC}")
-        hint = "Pass --corpus DIR to check against a local copy"
+        hint = "The check needs Thunderstore's package list, which it caches the first time it reaches Thunderstore"
     try:
         listing, age = load_community_listing()
     except CommunityListingUnavailable as e:
@@ -335,13 +343,24 @@ def _load_corpus(corpus_dirs: list[str]) -> tuple[list[CorpusPackage], str, list
 
 
 def _published(packages: list[CorpusPackage], key: str, file_name: str, replacements: dict[str, str]) -> Published:
+    library = os.path.splitext(file_name)[0]
     replacement = replacements.get(file_name.lower())
     if replacement:
-        return Published(replacement, f"{key} (--with {replacement})")
+        return Published(library, replacement, f"{key} (--with {replacement})")
     copy = library_copy(packages, _package_name(key), file_name)
     if copy is None:
         raise CompatError(f"The corpus has no {file_name} in {_package_name(key)}")
-    return Published(copy.path, f"{key} {copy.package.version}", copy.package)
+    return Published(library, copy.path, f"{key} {copy.package.version}", copy.package)
+
+
+def _require_referenced_library(library_path: str, other: str, other_copy: Published) -> None:
+    """Stop when the build's AssemblyRef names a newer other library than the published copy being scanned against."""
+    if other_copy.package is None:
+        return
+    version = compiled_library_versions([library_path]).get(other)
+    if version and compare_versions(version, other_copy.package.version) > 0:
+        raise CompatError(f"{os.path.basename(library_path)} references {other} {version}, newer than the published "
+                          f"{other_copy.label}. Pass the {other}.dll it was built against with --with <{other}.dll>")
 
 
 def _classify(report: Report, dll: PackagedDll, this_build: ScanResult, baseline: ScanResult, library: str) -> None:
@@ -379,11 +398,16 @@ def _print_section(title: str, color: str, findings: list[Finding]) -> None:
                 print(f"      used in {'; '.join(missing.sites)}")
 
 
-def _print_report(report: Report, library: str, library_path: str, published: list[Published], scanner: str,
-                  baseline_label: str, corpus_source: str, passed_over: list[CorpusPackage]) -> None:
+def _print_report(report: Report, library: str, library_path: str, published: list[Published],
+                  scanner: str, baseline: Published, corpus_source: str, passed_over: list[CorpusPackage]) -> None:
     print(f"\n{Colors.HEADER}Compatibility check: {library}{Colors.ENDC}")
     print(f"{Colors.CYAN}Library:{Colors.ENDC} {library_path}")
-    print(f"{Colors.CYAN}Published:{Colors.ENDC} {', '.join(p.label for p in published)}")
+    listed = [p for p in published if p.package]
+    if listed:
+        print(f"{Colors.CYAN}Published:{Colors.ENDC} {', '.join(p.label for p in listed)}")
+    replaced = [p for p in published if not p.package]
+    if replaced:
+        print(f"{Colors.CYAN}From --with:{Colors.ENDC} {', '.join(f'{p.library} ({p.path})' for p in replaced)}")
     print(f"{Colors.CYAN}Scanner:{Colors.ENDC} {scanner}")
     print(f"{Colors.CYAN}Corpus:{Colors.ENDC} {corpus_source}")
     if passed_over:
@@ -391,7 +415,8 @@ def _print_report(report: Report, library: str, library_path: str, published: li
               f"{', '.join(f'{package} ({package.path})' for package in passed_over)}")
 
     _print_section(f"This build breaks {_mod_count(report.breaks)}", Colors.FAIL, report.breaks)
-    _print_section(f"Already broken on published {baseline_label}", Colors.WARNING, report.already_broken)
+    baseline_title = f"published {baseline.label}" if baseline.package else baseline.label
+    _print_section(f"Already broken on {baseline_title}", Colors.WARNING, report.already_broken)
     _print_section("Still working", Colors.GREEN, report.still_working)
 
     print(f"\n{Colors.WARNING}{Colors.BOLD}Warnings{Colors.ENDC}")
@@ -401,7 +426,17 @@ def _print_report(report: Report, library: str, library_path: str, published: li
         print(f"  {warning}")
 
 
+def _stripped(flag: str, values: list[str]) -> list[str]:
+    stripped = [value.strip() for value in values]
+    if '' in stripped:
+        raise CompatError(f"{flag} needs a path, not an empty value")
+    return stripped
+
+
 def _check(project: Project, corpus_dirs: list[str], with_dlls: list[str], libs_dir: Optional[str]) -> bool:
+    corpus_dirs = _stripped('--corpus', corpus_dirs)
+    with_dlls = _stripped('--with', with_dlls)
+    libs_dir = None if libs_dir is None else _stripped('--libs', [libs_dir])[0]
     library, library_path, library_version = _library_under_test(project)
     replacements = _replacements(with_dlls)
     game_assemblies = _game_assembly_paths(project, libs_dir)
@@ -426,6 +461,7 @@ def _check(project: Project, corpus_dirs: list[str], with_dlls: list[str], libs_
                           f"this build's Info.json Version {library_version}. Build from current source, raise "
                           f"Version, or pass the copy to compare against with --with")
     dnlib = _published(packages, 'UMM', DNLIB_FILE, replacements)
+    _require_referenced_library(library_path, other, other_copy)
     scanner = library_path if library == SCANNER_LIBRARY else other_copy.path
 
     command = runner_command()
@@ -442,7 +478,7 @@ def _check(project: Project, corpus_dirs: list[str], with_dlls: list[str], libs_
     for dll, new, old in zip(dlls, this_build, published):
         _classify(report, dll, new, old, library)
     scanner_label = "the fresh build" if library == SCANNER_LIBRARY else other_copy.label
-    _print_report(report, library, library_path, [baseline, other_copy, dnlib], scanner_label, baseline.label,
+    _print_report(report, library, library_path, [baseline, other_copy, dnlib], scanner_label, baseline,
                   corpus_source, passed_over)
     return bool(report.breaks)
 

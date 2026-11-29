@@ -959,6 +959,16 @@ def _three_part(version: str) -> str:
     return '.'.join(version.split('.')[:3])
 
 
+def compiled_library_versions(dll_paths: list[str]) -> dict[str, str]:
+    """The Major.Minor.Patch of each library in CSPROJ_LIBRARY_DEPENDENCIES the DLLs' AssemblyRef tables name, the highest across them."""
+    refs: dict[str, str] = {}
+    for dll_path in dll_paths:
+        for ref, ref_version in assembly_references(dll_path).items():
+            if compare_versions(ref_version, refs.get(ref)) > 0:
+                refs[ref] = ref_version
+    return {library: _three_part(refs[library]) for library, _ in CSPROJ_LIBRARY_DEPENDENCIES if library in refs}
+
+
 def _csproj_property(project_path: str, name: str) -> Optional[str]:
     ns = {'msbuild': 'http://schemas.microsoft.com/developer/msbuild/2003'}
     for csproj in find_csproj_files(project_path):
@@ -1397,19 +1407,17 @@ def _read_package(
     changelog_content = read_text_file(changelog_path) if changelog_path else None
     version_file, version_data = read_version_metadata(metadata_dir, project_type)
 
-    compiled_refs: dict[str, str] = {}
+    compiled: dict[str, str] = {}
     if type_info.get("has_code", True):
         expected = expected_assemblies(project, version_data)
         missing_dlls = [n for n in expected if not os.path.isfile(os.path.join(metadata_dir, n))]
         if missing_dlls:
             raise PackageCheckFailed(f"{', '.join(missing_dlls)} not found in {metadata_dir}", "Build the project first")
-        for name in expected:
-            dll_path = os.path.join(metadata_dir, name)
+        dll_paths = [os.path.join(metadata_dir, name) for name in expected]
+        for dll_path in dll_paths:
             for warning in stale_assembly_warnings(project_path, dll_path):
                 report.warn(warning)
-            for ref, ref_version in assembly_references(dll_path).items():
-                if compare_versions(ref_version, compiled_refs.get(ref)) > 0:
-                    compiled_refs[ref] = ref_version
+        compiled = compiled_library_versions(dll_paths)
 
     icon_template = os.path.join(template_dir, 'ThunderstorePackage', 'icon.png')
     if os.path.exists(icon_template) and filecmp.cmp(icon_path, icon_template, shallow=False):
@@ -1500,8 +1508,7 @@ def _read_package(
             else:
                 print(f"{Colors.WARNING}Continuing with 'Unknown' as author (package will be named Unknown-{package_name}-{version}.zip){Colors.ENDC}")
 
-    floors = {dep_key: _three_part(compiled_refs[library])
-              for library, dep_key in CSPROJ_LIBRARY_DEPENDENCIES if library in compiled_refs}
+    floors = {dep_key: compiled[library] for library, dep_key in CSPROJ_LIBRARY_DEPENDENCIES if library in compiled}
 
     manifest_data['dependencies'] = _resolve_dependencies(
         report,
