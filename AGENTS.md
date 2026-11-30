@@ -25,7 +25,7 @@ Setup, Unity Mod Manager, logs and debugging, multiplayer testing and Thundersto
 
 - **UMM log** (UMM's and every mod logger's output): `UMM/Core/Log.txt` in the r2modman profile the game ran with, under `%AppData%\r2modmanPlus-local\Broforce\profiles\<profile>\` on Windows, and on Linux `~/.config/r2modmanPlus-local/Broforce/profiles/<profile>/` for native r2modman or `~/.var/app/io.github.ebkr.r2modman/config/r2modmanPlus-local/Broforce/profiles/<profile>/` for Flatpak r2modman.
 - `bt log` prints the UMM log, `<BroforcePath>/Core/Log.txt` from the props (for a game folder, `Log.txt` in `Managed/UnityModManager/` under its data folder when Unity Mod Manager's `UnityModManager.dll` is there), or with `--profile <name>` (or no `BroforcePath`, then `Default`) that profile's, under Windows r2modman's folder (`%APPDATA%`) on Windows and WSL, else under the native folder (`$XDG_CONFIG_HOME`, default `~/.config`) when its `r2modmanPlus-local` exists, else the Flatpak one when Flatpak r2modman is installed. `--mod <Id>` keeps that mod's lines and the unprefixed lines after them, `--tail N` the last N, `-f` follows across game starts.
-- **Unity player log** (the engine's log from process start, overwritten each launch): read it when the UMM log is missing, for engine errors and for native crashes. Windows `%USERPROFILE%\AppData\LocalLow\Free Lives\Broforce\output_log.txt`; native Linux `~/.config/unity3d/Free Lives/Broforce/Player.log`; Proton `<Steam library>/steamapps/compatdata/274190/pfx/drive_c/users/steamuser/AppData/LocalLow/Free Lives/Broforce/output_log.txt`.
+- **Unity player log** (the engine's log from process start, overwritten each launch): read it when the UMM log is missing or doesn't record the failure being traced. Windows `%USERPROFILE%\AppData\LocalLow\Free Lives\Broforce\output_log.txt`; native Linux `~/.config/unity3d/Free Lives/Broforce/Player.log`; Proton `<Steam library>/steamapps/compatdata/274190/pfx/drive_c/users/steamuser/AppData/LocalLow/Free Lives/Broforce/output_log.txt`.
 
 ## In-game testing
 
@@ -35,7 +35,7 @@ Setup, Unity Mod Manager, logs and debugging, multiplayer testing and Thundersto
 ## Code style
 
 - Comment only a genuinely complex algorithm or an engine or runtime gotcha the code can't show: at most two lines, at the point of use, never wrapped to a column width. No labels, rationale, ordering or coupling notes, contracts, restatements, deletions or history; keep existing label comments.
-- No doc blocks on files, classes, methods or fields, except a one-sentence XML `///` comment on a public API another project calls.
+- No doc blocks, except a one-sentence XML `///` comment on a public API another project calls.
 
 ## Commits
 
