@@ -1,11 +1,11 @@
 ---
 name: harmony-patch-reference
-description: Harmony 2 patch syntax for Broforce mods — prefixes, postfixes, injected parameters such as __instance, __result and ___fields, patch priority, transpilers with CodeMatcher, and finalizers. Use whenever writing, reading, reviewing or debugging a Harmony patch or a [HarmonyPatch] class in a Broforce mod, including a patch that doesn't apply, never runs, or fails with an IL error, even when Harmony isn't named.
+description: Harmony 2 patch syntax for Broforce mods — prefixes, postfixes, injected parameters such as __instance, __result and ___fields, patch priority, transpilers with CodeMatcher, and finalizers. Use whenever writing, reading, reviewing or debugging a Harmony patch or a [HarmonyPatch] class in a Broforce mod, including a patch that doesn't apply, never runs, fails with an IL error, or crashes only the game's Windows build, and when choosing or updating the Harmony version a mod builds or runs against, even when Harmony isn't named.
 ---
 
 # Harmony Patch Reference
 
-Mods compile against Harmony 2.3.6: use no Harmony API added in a later release.
+Players run Harmony 2.3.6, the version Thunderstore's UMM package ships, and mods compile against it: use no Harmony API added in a later release, and rely on no later Harmony, which doesn't run on Broforce.
 
 ```csharp
 [HarmonyPatch(typeof(TargetClass), "MethodName")]
@@ -45,7 +45,7 @@ An original argument is injected by its name, or as `__n` for zero-based index `
 
 Patches on one method run in descending priority; `[HarmonyPriority(Priority.First)]` (800) runs ahead of the default `Priority.Normal` (400). `[HarmonyBefore("<harmony id>")]` and `[HarmonyAfter("<harmony id>")]` order against another mod's Harmony instance. These go on the patch method or class.
 
-BroMakerLib prefixes `ProjectileController.SpawnGrenadeLocally` and the three `SpawnProjectileLocally` overloads (for a custom projectile prefab, `ICustomProjectile`), and `SpawnGrenadeOverNetwork` and `SpawnProjectileOverNetwork` (for a custom bro, `ICustomHero`). In those cases they spawn the projectile, set `__result` and return `false` at default priority, so a skippable default-priority prefix in a mod loading after BroMakerLib never runs. To observe those spawns, give the prefix `[HarmonyPriority(Priority.First)]`, or use a postfix: it gets the spawned object in `__result`, and `__runOriginal` tells which path produced it.
+BroMakerLib prefixes `ProjectileController.SpawnGrenadeLocally` and the three `SpawnProjectileLocally` overloads (for a custom projectile prefab, `ICustomProjectile`), and `SpawnGrenadeOverNetwork` and `SpawnProjectileOverNetwork` (for any prefab neither on the game's spawn list nor a BroMakerLib copy of one on it). In those cases they spawn the projectile, set `__result` and return `false` at default priority, so a skippable default-priority prefix in a mod loading after BroMakerLib never runs. To observe those spawns, give the prefix `[HarmonyPriority(Priority.First)]`, or use a postfix: it gets the spawned object in `__result`, and `__runOriginal` tells which path produced it.
 
 ## Transpilers
 
@@ -96,6 +96,15 @@ static IEnumerable<CodeInstruction> Transpiler(IEnumerable<CodeInstruction> inst
 A finalizer wraps the original and every other patch in a try/catch and always runs. It takes a postfix's parameters plus `__exception`. Returning `Exception` controls what is thrown: `null` suppresses, `__exception` rethrows. A `void` finalizer only observes.
 
 For code guaranteed to run at a method's start, use a never-skipped prefix.
+
+## Struct Returns on Windows
+
+On Broforce's Windows build, under Proton too, any patch on an instance method that returns a struct whose size isn't 1, 2, 4 or 8 bytes gets a wrong `__instance`, and each call writes its return value over the object, corrupting memory and crashing the game; unpatching doesn't undo it.
+
+A mod that patches such a method requires RocketLib 2.5.0 or later, which corrects this when it loads:
+
+- `"RocketLib-2.5.0"` in `Info.json`'s `Requirements`.
+- `RocketLib-RocketLib-2.5.0` in `manifest.json`'s `dependencies`.
 
 ## Debugging
 
