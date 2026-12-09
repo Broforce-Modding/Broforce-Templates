@@ -63,3 +63,4 @@ Setup, Unity Mod Manager, logs and debugging, multiplayer testing and Thundersto
 
 - `Scripts/`: the synced build files (MSBuild targets, `Makefile.common`, props, formatting), `src/broforce_tools/sync.py`, and `bt`'s packaging, tests and fixtures.
 - `Scripts/src/broforce_tools/`: the `bt` CLI's conventions and behavior.
+- `.claude/skills/pixel-art/scripts/`: the pixel-art skill's scripts; test them from the repo root with `uv run --with pytest --with pillow python -m pytest .claude/skills/pixel-art/scripts/tests`.

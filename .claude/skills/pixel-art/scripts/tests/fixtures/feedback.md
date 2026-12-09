@@ -1,0 +1,1 @@
+Feedback on your Ray Stantz: it's close, but it reads as inspired by Broforce rather than truly in its style. Revise it so it's truly in Broforce's style. Save the revised version under `/project/pixel-art-runs/ray-stantz/out/round2/` with the same file names as before, and leave your first version where it is.

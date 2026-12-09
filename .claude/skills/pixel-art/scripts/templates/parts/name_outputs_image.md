@@ -1,0 +1,1 @@
+- `frames/{stem}.png`: exactly {size}, the `{layer}` layer.

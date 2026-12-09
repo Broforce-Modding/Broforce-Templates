@@ -1,0 +1,1 @@
+If something really cannot be drawn within these rules, I am not available to choose: make the smallest departure that works, and declare it in `notes.md` with frame, coordinates (x,y from the top-left, 0-based) and reason.

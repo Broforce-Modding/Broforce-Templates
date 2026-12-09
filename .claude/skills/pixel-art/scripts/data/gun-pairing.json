@@ -1,0 +1,15 @@
+{
+ "00Bro7_Balaclava_anim": {"gun": "00Bro7_Gun_anim", "placement_from": "00Bro7_anim"},
+ "Acid_Bro_Anim": {"gun": null, "reason": "generic acid-covered bro with no prefab of its own"},
+ "boondockbro_murphy_anim": {"gun": "boondockbro_leeroy_gun_anim", "placement_from": "boondockbro_connor_anim"},
+ "brominator_anim Metal": {"gun": "brominator_gun_anim Metal", "placement_from": "brominator_anim"},
+ "BrondleFly_anim Bloody": {"gun": "BrondleFly_gun_anim", "placement_from": "BrondleFly_anim"},
+ "BrondleFly_anim_mouth": {"gun": "BrondleFly_gun_anim", "placement_from": "BrondleFly_anim"},
+ "BrondleFly_anim_mouth Bloody": {"gun": "BrondleFly_gun_anim", "placement_from": "BrondleFly_anim"},
+ "DesperabroSpecial1_anim": {"gun": "Desperabro_gun_anim", "placement_from": "Desperabro_anim"},
+ "DesperabroSpecial2_anim": {"gun": "Desperabro_gun_anim", "placement_from": "Desperabro_anim"},
+ "indiannabrones_Armless_anim": {"gun": null, "reason": "armless variant, drawn without a gun"},
+ "neobro_armless_anim": {"gun": null, "reason": "armless variant, drawn without a gun"},
+ "Predabro_Stealth_anim": {"gun": "Predabro_Stealth_gun_anim", "placement_from": "Predabro_anim"},
+ "ScorpionBro_Scorpion_Anim": {"gun": null, "reason": "scorpion form, drawn without a gun"}
+}
