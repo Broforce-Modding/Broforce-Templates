@@ -182,7 +182,7 @@ If you use Claude Code and have a `CLAUDE.md`, `CLAUDE.local.md` or `.claude/CLA
 
 Broforce-Templates, RocketLib and unity-inspector-mcp have agent skills in `.claude/skills/`, which Claude Code picks up when you work inside that repo:
 
-- `harmony-patch-reference` in [Broforce-Templates](https://github.com/alexneargarder/Broforce-Templates/tree/master/.claude/skills) is for writing and debugging Harmony patches in a Broforce mod.
+- `harmony-patch-reference` and `broforce-modding` in [Broforce-Templates](https://github.com/alexneargarder/Broforce-Templates/tree/master/.claude/skills) are for writing and debugging Harmony patches in a Broforce mod, and for what the game's code doesn't show about its runtime, Unity Mod Manager, the Unity engine, building and releasing, logs and crashes, multiplayer testing, and assets and sprites.
 - `rocketlib-custom-menus`, `rocketlib-custom-triggers` and `rocketlib-networking` in [RocketLib](https://github.com/Gorzontrok/RocketLib/tree/main/.claude/skills) cover in-game menus, level-editor trigger actions and multiplayer RPCs through the game's networking.
 - `unity-inspector-test-scripts` in [unity-inspector-mcp](https://github.com/alexneargarder/unity-inspector-mcp/tree/master/.claude/skills) is for writing the JSON test scripts the server runs against the game.
 

@@ -1,6 +1,6 @@
 ---
 name: harmony-patch-reference
-description: Harmony 2 patch syntax for Broforce mods — prefixes, postfixes, injected parameters such as __instance, __result and ___fields, patch priority, transpilers with CodeMatcher, and finalizers. Use whenever writing, reading, reviewing or debugging a Harmony patch or a [HarmonyPatch] class in a Broforce mod, including a patch that doesn't apply, never runs, fails with an IL error, or crashes only the game's Windows build, and when choosing or updating the Harmony version a mod builds or runs against, even when Harmony isn't named.
+description: Harmony 2 patch syntax and pitfalls for Broforce mods — prefixes, postfixes, injected parameters such as __instance, __result and ___fields, patch priority, transpilers with CodeMatcher, finalizers, and Traverse. Use whenever writing, reading, reviewing or debugging a Harmony patch or a [HarmonyPatch] class in a Broforce mod, including a patch that doesn't apply, never runs, misses some calls, fails with an IL error, or crashes only the game's Windows build; whenever reading a stack trace, in the UMM log or the player log, with DynamicMethodDefinition _Patch<N> frames; whenever writing a field through Traverse; and when choosing or updating the Harmony version a mod builds or runs against, even when Harmony isn't named.
 ---
 
 # Harmony Patch Reference
@@ -108,7 +108,12 @@ A mod that patches such a method requires RocketLib 2.5.0 or later, which correc
 
 ## Debugging
 
-- **Mod logs `Not loaded.` after an exception from `PatchAll`:** a patch class failed, and `PatchAll` applied none of the classes after it. `Undefined target method for patch method`: the name or overload `Type[]` matches nothing. `Parameter "x" not found in method`: an injected name matches no argument and no special name.
+- **Mod logs `Not loaded.` after an exception from `PatchAll`:** a patch class failed, and `PatchAll` applied none of the classes after it. `Undefined target method for patch method`: the name or overload `Type[]` matches nothing, or the class only inherits the method (patch the declaring class). `Parameter "x" not found in method`: an injected name matches no argument and no special name.
+- **A patch never runs and nothing is logged:** `PatchAll` silently skips a class with no class-level Harmony attribute, never examining its methods' `[HarmonyPatch]`, and in a patch class drops, with no exception, a method neither named `Prefix`, `Postfix`, `Transpiler`, `Finalizer` or `ReversePatch` nor carrying the matching `Harmony<Type>` attribute (a method named `Patch` with only `[HarmonyPatch]`). `Harmony.GetPatchInfo(method)` returns null for a method never patched since launch (empty lists once every patch is removed), and `CreateClassProcessor(type).Patch()` returns null for a class with no class-level Harmony attribute (an empty list when its `Prepare` returns false).
 - **`Wrong null argument: ldfld NULL`:** a null `FieldInfo` reached `CodeInstruction`: a property's name given to `AccessTools.Field`, or a field declared on a subclass of the type passed, or on an unrelated class.
 - **`IL Compile Error`**, or `InvalidProgramException` with `Invalid IL code in …`: an unbalanced stack or an opcode with the wrong operand type.
 - **``ArgumentException: Label #N is not marked in method `…'``** at patch time, possibly inside a `TargetInvocationException`: a label from `DefineLabel` was never added to an instruction's `labels`.
+
+## References
+
+- [references/pitfalls.md](references/pitfalls.md): a patch that misses some calls or targets an inherited method, a write through `Traverse`, a patched method with several catch clauses or an exception filter, a stack trace with `DynamicMethodDefinition` `_Patch<N>` frames.
