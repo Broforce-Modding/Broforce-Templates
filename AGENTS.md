@@ -51,7 +51,7 @@ Setup, Unity Mod Manager, logs and debugging, multiplayer testing and Thundersto
 ## Docs
 
 - Repo docs (`AGENTS.md` files, READMEs, tool descriptions, changelogs) state the current contract only: no other project's defects, transitional caveats or fixes in progress.
-- A change to a `bt` command, a flag or the build files' behavior updates the BroforceMods wiki's [`bt` page](https://github.com/alexneargarder/BroforceMods/wiki/Using-the-broforce-tools-Script) or [The-Build-System](https://github.com/alexneargarder/BroforceMods/wiki/The-Build-System) in the same change, except `bt stamp` and the `.build-stamp*.json` files, documented only in `bt stamp --help` and the `AGENTS.md` files under `Scripts/`.
+- A change to what a modder runs, sets or reads in `bt` or the build files updates the BroforceMods wiki's [`bt` page](https://github.com/alexneargarder/BroforceMods/wiki/Using-the-broforce-tools-Script) or [The-Build-System](https://github.com/alexneargarder/BroforceMods/wiki/The-Build-System), in the same change. Anything else stays off the wiki and goes in this repo's `AGENTS.md` files and, for a `bt` command or flag no modder runs, its `--help`.
 - A change to `bt`, the templates or the build files updates what `ONBOARDING.md` says about them in the same PR.
 
 ## Releases
