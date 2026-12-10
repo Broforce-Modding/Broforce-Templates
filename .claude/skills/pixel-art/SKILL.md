@@ -117,4 +117,4 @@ Drawn by: Claude Opus 5.5
 
 `Scaled:` only for an image larger than its pixel art.
 
-Send with the return: a mod uploaded to Nexus Mods declares its AI use, this image included, with the one tag `broforce-modding`'s [build-and-release.md](https://raw.githubusercontent.com/alexneargarder/Broforce-Templates/master/.claude/skills/broforce-modding/references/build-and-release.md) › AI-use disclosure gives for the whole mod, which is `AI Media` when the image is the mod's icon or page art and nothing else in the mod is AI-made.
+Send with the return: a mod uploaded to Nexus Mods declares its AI use, this image included, with the one tag `broforce-modding`'s [build-and-release.md](https://raw.githubusercontent.com/Broforce-Modding/Broforce-Templates/master/.claude/skills/broforce-modding/references/build-and-release.md) › AI-use disclosure gives for the whole mod, which is `AI Media` when the image is the mod's icon or page art and nothing else in the mod is AI-made.

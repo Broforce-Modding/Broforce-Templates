@@ -52,7 +52,7 @@
 
             meta = with pkgs.lib; {
               description = "Tool for creating Broforce mods and packaging for Thunderstore";
-              homepage = "https://github.com/alexneargarder/Broforce-Templates";
+              homepage = "https://github.com/Broforce-Modding/Broforce-Templates";
               license = licenses.gpl3Only;
               platforms = platforms.linux;
               mainProgram = "bt";

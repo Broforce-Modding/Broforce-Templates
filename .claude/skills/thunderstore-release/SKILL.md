@@ -8,8 +8,8 @@ description: Release a Broforce mod, bro or library on Thunderstore, or a new ve
 A step names a section of one of these docs by its heading: read that section, fetching a doc that has a URL.
 
 - **Wiki:** https://raw.githubusercontent.com/wiki/alexneargarder/BroforceMods/Releasing-on-Thunderstore.md
-- **bt doc:** https://raw.githubusercontent.com/alexneargarder/Broforce-Templates/master/Scripts/src/broforce_tools/AGENTS.md
-- **Modding facts:** https://raw.githubusercontent.com/alexneargarder/Broforce-Templates/master/.claude/skills/broforce-modding/references/build-and-release.md
+- **bt doc:** https://raw.githubusercontent.com/Broforce-Modding/Broforce-Templates/master/Scripts/src/broforce_tools/AGENTS.md
+- **Modding facts:** https://raw.githubusercontent.com/Broforce-Modding/Broforce-Templates/master/.claude/skills/broforce-modding/references/build-and-release.md
 - **Repo rules:** the root `AGENTS.md` of the repo being released, when it has one.
 
 For a release, run every step in order. For part of one, run step 1 and that part's steps, then step 8 when they changed anything the preview shows.

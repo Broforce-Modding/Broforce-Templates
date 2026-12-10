@@ -20,7 +20,7 @@ Requires Python 3.9+. `pipx ensurepath` puts pipx's bin folder on your PATH, ope
 **NixOS:**
 ```nix
 # In flake.nix inputs
-broforce-tools.url = "github:alexneargarder/Broforce-Templates?dir=Scripts";
+broforce-tools.url = "github:Broforce-Modding/Broforce-Templates?dir=Scripts";
 
 # In your nixosSystem modules
 broforce-tools.nixosModules.default
