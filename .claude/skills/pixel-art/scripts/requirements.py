@@ -3,6 +3,7 @@
 Run with plain python3: uv is one of the requirements it checks.
 """
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -57,6 +58,14 @@ def check_aseprite(cfg, environ):
     return Item("aseprite", path is not None, where)
 
 
+def claude_error(text):
+    # A Node or Bun crash prints a source excerpt ending in a caret line, then the message, then `at` frames.
+    lines = text.splitlines()
+    end = next((i for i, line in enumerate(lines) if re.match(r"\s+at \S", line)), len(lines))
+    start = next((i + 1 for i in range(end - 1, -1, -1) if re.fullmatch(r"\s*\^+\s*", lines[i])), 0)
+    return " ".join(" ".join(lines[start:end]).split())
+
+
 def server_commit(server):
     git = shutil.which("git")
     if not git:
@@ -66,7 +75,8 @@ def server_commit(server):
     except (OSError, subprocess.SubprocessError) as e:
         return None, f"git rev-parse failed: {e}"
     if out.returncode != 0:
-        return None, "not a git checkout"
+        said = " ".join((out.stderr or "").split() or (out.stdout or "").split())
+        return None, said or f"git rev-parse HEAD exited {out.returncode}"
     return out.stdout.strip(), None
 
 
@@ -136,7 +146,11 @@ def check_claude():
         return Item(name, False, f"{path}: 'claude --version' failed: {e}")
     version = parse_version(out.stdout)
     wanted = ".".join(map(str, CLAUDE_MIN_VERSION))
-    if out.returncode != 0 or version is None:
+    if out.returncode != 0:
+        reason = claude_error(out.stderr or "") or claude_error(out.stdout or "")
+        return Item(name, False, f"{path}: 'claude --version' gave no version, exit {out.returncode}"
+                    + (f": {reason}" if reason else ""))
+    if version is None:
         return Item(name, False, f"{path}: 'claude --version' gave no version")
     shown = ".".join(map(str, version))
     if version < CLAUDE_MIN_VERSION:

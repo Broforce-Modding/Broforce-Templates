@@ -88,20 +88,23 @@ def test_other_errors_are_not_auth_failures():
 class FakeClaude:
     """Stands in for subprocess.Popen: records each launch and writes the next canned result to stdout."""
 
-    def __init__(self, *results, code=0, writes=()):
+    def __init__(self, *results, code=0, writes=(), err=""):
         self.results = list(results)
         self.code = code
         self.writes = writes
+        self.err = err
         self.launches = []
 
     def __call__(self, args, cwd=None, env=None, stdin=None, stdout=None, stderr=None):
         self.launches.append({"args": args, "cwd": cwd, "env": env, "stdin": stdin})
         result = self.results.pop(0) if len(self.results) > 1 else self.results[0]
-        stdout.write(json.dumps(result).encode())
+        if result is not None:
+            stdout.write(json.dumps(result).encode())
+        stderr.write(self.err.encode())
         for path, data in self.writes:
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(data)
-        code = 1 if result.get("is_error") else self.code
+        code = 1 if result and result.get("is_error") else self.code
         return FakeProcess(4242, code)
 
 
@@ -186,6 +189,44 @@ def test_auth_failure_is_reported_with_the_fix(setup, monkeypatch, capsys):
     assert "--setting-sources is empty" in err
     assert "apiKeyHelper" in err
     assert "/login" in err and "ANTHROPIC_API_KEY" in err
+
+
+def test_a_failed_run_without_json_gives_its_stderr(setup, monkeypatch, capsys):
+    missing = "No conversation found with session ID: 00000000-0000-0000-0000-000000000000"
+    monkeypatch.setattr(run.subprocess, "Popen", FakeClaude(None, code=1, err=missing + "\n"))
+    case = setup["case"]
+    message = case / "feedback-1.md"
+    message.write_text("Closer.\n")
+    assert run.main([str(case), "--feedback", str(message), "--session", "00000000-0000-0000-0000-000000000000"]) == 1
+    assert capsys.readouterr().out.splitlines()[-1] == f"run.py: jump/run-feedback-1 exit 1, no JSON result: {missing}"
+    assert (case / "run-feedback-1.exit").read_text() == "1\n"
+
+
+NODE_CRASH = """file:///usr/lib/node_modules/@anthropic-ai/claude-code/cli.js:4012
+var Q=require("fs");function A(){throw new Error("ENOSPC: no space left on device, write")}
+                                ^
+
+Error: ENOSPC: no space left on device, write
+    at A (file:///usr/lib/node_modules/@anthropic-ai/claude-code/cli.js:4012:33)
+    at Object.<anonymous> (file:///usr/lib/node_modules/@anthropic-ai/claude-code/cli.js:4013:1)
+
+Node.js v24.22.3
+"""
+
+
+def test_a_crashed_run_gives_the_message_without_the_trace(setup, monkeypatch, capsys):
+    monkeypatch.setattr(run.subprocess, "Popen", FakeClaude(None, code=1, err=NODE_CRASH))
+    assert run.main([str(setup["case"])]) == 1
+    assert capsys.readouterr().out.splitlines()[-1] == (
+        "run.py: jump/run exit 1, no JSON result: Error: ENOSPC: no space left on device, write")
+
+
+def test_an_error_result_gives_its_reason(setup, monkeypatch, capsys):
+    limit = dict(OK_RESULT, is_error=True, result="Claude AI usage limit reached.\nTry again later.")
+    monkeypatch.setattr(run.subprocess, "Popen", FakeClaude(limit, err="ignored\n"))
+    assert run.main([str(setup["case"])]) == 1
+    assert capsys.readouterr().out.splitlines()[-1] == (
+        "run.py: jump/run exit 1, session s-new, $3.50, 2m05s: Claude AI usage limit reached. Try again later.")
 
 
 def test_missing_requirements_stop_before_launch(setup, monkeypatch, capsys):

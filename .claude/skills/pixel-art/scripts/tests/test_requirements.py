@@ -16,10 +16,14 @@ NAMES = ["aseprite", "aseprite-mcp server", "aseprite-mcp venv", "uv", "game dat
 class FakeTools:
     """Stands in for PATH lookups and subprocess.run, recording every command."""
 
-    def __init__(self, on_path=None, commit="a89b205bed31930ee141edf319e78c71ef16bba6", claude_version="2.1.302 (Claude Code)"):
+    def __init__(self, on_path=None, commit="a89b205bed31930ee141edf319e78c71ef16bba6", claude_version="2.1.302 (Claude Code)",
+                 git_stderr="", claude_exit=0, claude_stderr=""):
         self.on_path = on_path or {}
         self.commit = commit
         self.claude_version = claude_version
+        self.git_stderr = git_stderr
+        self.claude_exit = claude_exit
+        self.claude_stderr = claude_stderr
         self.calls = []
 
     def which(self, name):
@@ -29,9 +33,9 @@ class FakeTools:
         self.calls.append(list(args))
         if "rev-parse" in args:
             ok = self.commit is not None
-            return subprocess.CompletedProcess(args, 0 if ok else 128, (self.commit or "") + "\n", "")
+            return subprocess.CompletedProcess(args, 0 if ok else 128, (self.commit or "") + "\n", self.git_stderr)
         if args[1:] == ["--version"]:
-            return subprocess.CompletedProcess(args, 0, self.claude_version + "\n", "")
+            return subprocess.CompletedProcess(args, self.claude_exit, self.claude_version + "\n", self.claude_stderr)
         raise AssertionError(f"unexpected command {args}")
 
 
@@ -156,6 +160,55 @@ def test_server_not_a_checkout(tmp_path, scratch, monkeypatch):
     assert "holds no aseprite_mcp package" in item.detail
 
 
+DUBIOUS = ("fatal: detected dubious ownership in repository at '{0}'\n"
+           "To add an exception for this directory, call:\n\n\tgit config --global --add safe.directory {0}\n")
+
+
+def test_server_git_refusal_gives_gits_reason(tmp_path, scratch, monkeypatch):
+    server = server_checkout(tmp_path)
+    scratch.write_text(json.dumps({"server": str(server)}))
+    install(monkeypatch, FakeTools(on_path={"git": "/usr/bin/git"}, commit=None, git_stderr=DUBIOUS.format(server)))
+    line = items()["aseprite-mcp server"].line()
+    assert line == (f"aseprite-mcp server: not found ({server}: fatal: detected dubious ownership in repository at "
+                    f"'{server}' To add an exception for this directory, call: "
+                    f"git config --global --add safe.directory {server})")
+
+
+WINDOWS_SERVER = "C:/Users/Jane Doe/Documents/aseprite-mcp"
+WINDOWS_DUBIOUS = (f"fatal: detected dubious ownership in repository at '{WINDOWS_SERVER}'\n"
+                   f"'{WINDOWS_SERVER}' is owned by:\n\tBUILTIN/Administrators (S-1-5-32-544)\n"
+                   "but the current user is:\n\tDESKTOP-4F2K9QD/Jane Doe (S-1-5-21-3623811015-3361044348-30300820-1001)\n"
+                   "To add an exception for this directory, call:\n\n"
+                   f"\tgit config --global --add safe.directory '{WINDOWS_SERVER}'\n")
+
+
+def test_server_windows_git_refusal_keeps_the_whole_message(scratch, monkeypatch):
+    scratch.write_text(json.dumps({"server": WINDOWS_SERVER}))
+    monkeypatch.setattr(requirements.os.path, "isdir", lambda path: path == os.path.join(WINDOWS_SERVER, "aseprite_mcp"))
+    install(monkeypatch, FakeTools(on_path={"git": "/usr/bin/git"}, commit=None, git_stderr=WINDOWS_DUBIOUS))
+    detail = items()["aseprite-mcp server"].detail
+    assert len(detail) > 400
+    assert detail == f"{WINDOWS_SERVER}: " + " ".join(WINDOWS_DUBIOUS.split())
+    assert detail.endswith(f"git config --global --add safe.directory '{WINDOWS_SERVER}'")
+
+
+def test_server_not_a_repository_says_so(tmp_path, scratch, monkeypatch):
+    server = server_checkout(tmp_path)
+    scratch.write_text(json.dumps({"server": str(server)}))
+    install(monkeypatch, FakeTools(on_path={"git": "/usr/bin/git"}, commit=None,
+                                   git_stderr="fatal: not a git repository (or any of the parent directories): .git\n"))
+    item = items()["aseprite-mcp server"]
+    assert not item.found
+    assert item.detail == f"{server}: fatal: not a git repository (or any of the parent directories): .git"
+
+
+def test_server_git_failure_without_output_gives_exit_code(tmp_path, scratch, monkeypatch):
+    server = server_checkout(tmp_path)
+    scratch.write_text(json.dumps({"server": str(server)}))
+    install(monkeypatch, FakeTools(on_path={"git": "/usr/bin/git"}, commit=None))
+    assert items()["aseprite-mcp server"].detail == f"{server}: git rev-parse HEAD exited 128"
+
+
 def test_venv_not_synced(tmp_path, scratch, monkeypatch):
     server = server_checkout(tmp_path, synced=False)
     scratch.write_text(json.dumps({"server": str(server)}))
@@ -203,6 +256,51 @@ def test_game_data_found(tmp_path, scratch, monkeypatch):
 def test_claude_version_floor(scratch, monkeypatch, version, found):
     install(monkeypatch, FakeTools(on_path={"claude": "/usr/bin/claude"}, claude_version=version))
     assert items()["claude code"].found is found
+
+
+def test_claude_version_failure_gives_its_reason(scratch, monkeypatch):
+    install(monkeypatch, FakeTools(on_path={"claude": "/usr/bin/claude"}, claude_version="", claude_exit=1,
+                                   claude_stderr="Error: Invalid MCP configuration:\nMCP config file not found: /x.json\n"))
+    item = items()["claude code"]
+    assert not item.found
+    assert item.detail == ("/usr/bin/claude: 'claude --version' gave no version, exit 1: "
+                           "Error: Invalid MCP configuration: MCP config file not found: /x.json")
+
+
+BUN_CRASH = """1 | var Q=require("fs");function A(){throw new Error("EACCES: permission denied, open '/home/j/.claude.json'")}
+                                ^
+error: EACCES: permission denied, open '/home/j/.claude.json'
+      at A (/$bunfs/root/claude:1:33)
+      at /$bunfs/root/claude:2:1
+
+Bun v1.4.4 (Linux x64)
+"""
+
+
+def test_claude_version_crash_gives_its_message_without_the_trace(scratch, monkeypatch):
+    install(monkeypatch, FakeTools(on_path={"claude": "/usr/bin/claude"}, claude_version="", claude_exit=1,
+                                   claude_stderr=BUN_CRASH))
+    assert items()["claude code"].detail == ("/usr/bin/claude: 'claude --version' gave no version, exit 1: "
+                                             "error: EACCES: permission denied, open '/home/j/.claude.json'")
+
+
+NODE_SYNTAX_ERROR = """/usr/lib/node_modules/@anthropic-ai/claude-code/cli.js:1
+const x = foo bar;
+              ^^^
+
+SyntaxError: Unexpected identifier 'bar'
+    at wrapSafe (node:internal/modules/cjs/loader:1713:18)
+    at Module._compile (node:internal/modules/cjs/loader:1755:20)
+
+Node.js v22.23.5
+"""
+
+
+def test_claude_version_syntax_error_keeps_only_the_message(scratch, monkeypatch):
+    install(monkeypatch, FakeTools(on_path={"claude": "/usr/bin/claude"}, claude_version="", claude_exit=1,
+                                   claude_stderr=NODE_SYNTAX_ERROR))
+    assert items()["claude code"].detail == ("/usr/bin/claude: 'claude --version' gave no version, exit 1: "
+                                             "SyntaxError: Unexpected identifier 'bar'")
 
 
 def test_unreadable_config_still_reports(scratch, monkeypatch):

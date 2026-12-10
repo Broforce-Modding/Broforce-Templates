@@ -254,7 +254,7 @@ class Stager:
         except (OSError, subprocess.SubprocessError) as exc:
             raise CaseError(f"Aseprite ({aseprite}) could not build the source {out}: {exc}") from None
         if done.returncode != 0 or not out.is_file():
-            said = " ".join(((done.stderr or "") + (done.stdout or "")).split())[-400:]
+            said = " ".join(((done.stderr or "") + (done.stdout or "")).split())
             raise CaseError(f"Aseprite ({aseprite}) failed to build the source {out}, exit {done.returncode}"
                             + (f": {said}" if said else ""))
         return out

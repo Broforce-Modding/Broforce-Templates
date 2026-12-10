@@ -252,13 +252,23 @@ def launch(case_dir, prompt, stem, session=None, environ=None, platform=None):
                 set_color_chunks(Path(folder) / name, color)
     exit_file.write_text(f"{code}\n")
     result_text = out.read_text(encoding="utf-8", errors="replace")
-    reason = auth_failure(result_text, err.read_text(encoding="utf-8", errors="replace")) if code else None
+    err_text = err.read_text(encoding="utf-8", errors="replace")
+    reason = auth_failure(result_text, err_text) if code else None
     if reason:
         for ext in ("start", "json", "err", "exit", "mcp.json"):
             (case_dir / f"{stem}.{ext}").unlink()
         print(AUTH_HELP.format(reason=reason), file=sys.stderr)
         return code
-    print(f"run.py: {case_dir.name}/{stem} exit {code}, {summary(result_text)}")
+    cause = ""
+    if code:
+        try:
+            result = json.loads(result_text)
+        except ValueError:
+            result = None
+        failed = isinstance(result, dict) and result.get("is_error")
+        cause = " ".join(str(result.get("result") or "").split()) if failed else ""
+        cause = cause or requirements.claude_error(err_text)
+    print(f"run.py: {case_dir.name}/{stem} exit {code}, {summary(result_text)}" + (f": {cause}" if cause else ""))
     return code
 
 
