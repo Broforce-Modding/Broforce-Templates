@@ -28,6 +28,5 @@ r2modman installs a mod's Thunderstore dependencies at their latest version what
 
 ## AI-use disclosure
 
-- Thunderstore's wiki requires a mod made with an LLM or other AI to say so in its README, and a mod with generated code to name the model in the README and in the `.csproj`'s `AssemblyMetadata`.
-- Thunderstore's Global Rules ask for an `AI Generated` category only where a community has one, and Broforce's categories (Audio, Misc, Libraries, Tools, Bros, Modpacks, Mods) have none.
-- Nexus Mods requires an AI-use disclosure, through its AI tags, when a mod is uploaded.
+- Thunderstore's Global Rules ask for an `AI Generated` category only where a community has one, and Broforce has no `AI Generated` category.
+- Nexus Mods requires a mod that used generative AI for any file, asset or page text to declare it at upload with one tag for the whole mod: `AI-Generated Content` when AI made most of the mod's code or in-game assets, `AI Media` when it made only art or text outside the game, and `AI Assisted` for limited AI involvement in the mod itself, whose main mod page must also list the AI tools or models used and the AI output in the mod.

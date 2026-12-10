@@ -182,7 +182,11 @@ If you use Claude Code and have a `CLAUDE.md`, `CLAUDE.local.md` or `.claude/CLA
 
 Broforce-Templates, RocketLib and unity-inspector-mcp have agent skills in `.claude/skills/`, which Claude Code picks up when you work inside that repo:
 
-- `harmony-patch-reference`, `broforce-modding` and `pixel-art` in [Broforce-Templates](https://github.com/alexneargarder/Broforce-Templates/tree/master/.claude/skills) are for writing and debugging Harmony patches in a Broforce mod, for what the game's code doesn't show about its runtime, Unity Mod Manager, the Unity engine, building and releasing, logs and crashes, multiplayer testing, and assets and sprites, and for drawing or changing a mod's pixel-art image in the game's style through a headless Claude run in Aseprite.
+- [Broforce-Templates](https://github.com/alexneargarder/Broforce-Templates/tree/master/.claude/skills) has four:
+  - `harmony-patch-reference` is for writing and debugging Harmony patches in a Broforce mod.
+  - `broforce-modding` is for what the game's code doesn't show about its runtime, Unity Mod Manager, the Unity engine, building and releasing, logs and crashes, multiplayer testing, and assets and sprites.
+  - `pixel-art` is for drawing or changing a mod's pixel-art image in the game's style through a headless Claude run in Aseprite.
+  - `thunderstore-release` is for releasing a mod on Thunderstore, from its icon and README to a preview of its page.
 - `rocketlib-custom-menus`, `rocketlib-custom-triggers` and `rocketlib-networking` in [RocketLib](https://github.com/Gorzontrok/RocketLib/tree/main/.claude/skills) cover in-game menus, level-editor trigger actions and multiplayer RPCs through the game's networking.
 - `unity-inspector-test-scripts` in [unity-inspector-mcp](https://github.com/alexneargarder/unity-inspector-mcp/tree/master/.claude/skills) is for writing the JSON test scripts the server runs against the game.
 
