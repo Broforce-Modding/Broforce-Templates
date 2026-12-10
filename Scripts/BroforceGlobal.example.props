@@ -41,7 +41,7 @@
     <!-- Show detailed build messages (default: false) -->
     <VerboseBuildOutput>false</VerboseBuildOutput>
 
-    <!-- Library path for DLL references (uncomment to override - default points to BroforceMods/libs) -->
+    <!-- Library path for DLL references (uncomment to override - default: the repo's own libs folder when it holds Assembly-CSharp.dll, where a LibPath set here doesn't apply, else BroforceMods/libs beside the repo) -->
     <!-- <LibPath>$(MSBuildThisFileDirectory)BroforceMods/libs</LibPath> -->
 
     <!-- BroMakerLibPath and RocketLibPath (uncomment only to override - by default the build looks

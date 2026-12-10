@@ -7,12 +7,13 @@ import pytest
 from broforce_tools.templates import (
     TemplateAnchorError,
     copy_file,
+    copy_template,
     copyanything,
     regenerate_guids,
     find_replace,
-    rename_files,
     resolve_build_props,
 )
+from conftest import NO_FOLDER_PERMISSIONS, game_libs
 
 
 class TestFindReplace:
@@ -50,30 +51,90 @@ class TestFindReplace:
         assert (tmp_path / "b.txt").read_text() == "new value"
 
 
-class TestRenameFiles:
-    def test_renames_files(self, tmp_path):
-        (tmp_path / "OldName.cs").write_text("code")
-        (tmp_path / "OldName.csproj").write_text("project")
-        rename_files(str(tmp_path), "OldName", "NewName")
-        assert (tmp_path / "NewName.cs").exists()
-        assert (tmp_path / "NewName.csproj").exists()
-        assert not (tmp_path / "OldName.cs").exists()
+class TestCopyTemplate:
+    RENAMES = [("Mod Template", "My Mod"), ("ModTemplate", "MyMod")]
 
-    def test_renames_directories(self, tmp_path):
-        sub = tmp_path / "OldName"
-        sub.mkdir()
-        (sub / "file.txt").write_text("content")
-        rename_files(str(tmp_path), "OldName", "NewName")
-        assert (tmp_path / "NewName").is_dir()
-        assert (tmp_path / "NewName" / "file.txt").exists()
+    def test_file_names_are_replaced(self, tmp_path):
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "Mod Template.sln").write_text("solution")
+        (src / "ModTemplate.cs").write_text("code")
+        (src / "Bro Template.mod.json").write_text("{}")
+        dst = tmp_path / "dst"
+        copy_template(str(src), str(dst), self.RENAMES + [("Bro Template", "My Bro")])
+        assert sorted(p.name for p in dst.iterdir()) == ["My Bro.mod.json", "My Mod.sln", "MyMod.cs"]
+        assert (dst / "My Mod.sln").read_text() == "solution"
 
-    def test_recursive_rename(self, tmp_path):
-        outer = tmp_path / "OldName"
-        inner = outer / "OldName"
+    def test_folder_names_are_replaced_at_any_depth(self, tmp_path):
+        src = tmp_path / "src"
+        inner = src / "Mod Template" / "Mod Template"
         inner.mkdir(parents=True)
-        (inner / "OldName.txt").write_text("data")
-        rename_files(str(tmp_path), "OldName", "NewName")
-        assert (tmp_path / "NewName" / "NewName" / "NewName.txt").exists()
+        (inner / "Mod Template.csproj").write_text("project")
+        (src / "ModTemplate").mkdir()
+        dst = tmp_path / "dst"
+        copy_template(str(src), str(dst), self.RENAMES)
+        assert (dst / "My Mod" / "My Mod" / "My Mod.csproj").read_text() == "project"
+        assert (dst / "MyMod").is_dir()
+        assert sorted(p.name for p in dst.iterdir()) == ["My Mod", "MyMod"]
+
+    def test_names_without_the_placeholder_are_left(self, tmp_path):
+        src = tmp_path / "src"
+        (src / "Properties").mkdir(parents=True)
+        (src / "Properties" / "AssemblyInfo.cs").write_text("info")
+        (src / "Mod Templates").mkdir()
+        (src / "Mod Template").write_text("no extension")
+        (src / "Main.cs").write_text("main")
+        dst = tmp_path / "dst"
+        copy_template(str(src), str(dst), self.RENAMES)
+        assert sorted(p.name for p in dst.iterdir()) == ["Main.cs", "Mod Template", "Mod Templates", "Properties"]
+        assert (dst / "Properties" / "AssemblyInfo.cs").read_text() == "info"
+
+    def test_renames_apply_in_order(self, tmp_path):
+        src = tmp_path / "src"
+        (src / "A").mkdir(parents=True)
+        (src / "A.cs").write_text("code")
+        dst = tmp_path / "dst"
+        copy_template(str(src), str(dst), [("A", "B"), ("B", "C")])
+        assert sorted(p.name for p in dst.iterdir()) == ["C", "C.cs"]
+
+    def test_build_output_ide_files_and_assemblies_are_left_out(self, tmp_path):
+        src = tmp_path / "src"
+        for name in ("bin", "obj", ".idea", ".vs"):
+            (src / name).mkdir(parents=True)
+            (src / name / "artifact.txt").write_text("ignore")
+        (src / "Sub" / "obj").mkdir(parents=True)
+        (src / "Sub" / "code.cs").write_text("keep")
+        for name in ("Mod.dll", "Mod.pdb", "Mod.suo", "Mod.csproj.user"):
+            (src / name).write_bytes(b"x")
+        (src / "Info.json").write_text("{}")
+        dst = tmp_path / "dst"
+        copy_template(str(src), str(dst), self.RENAMES)
+        assert sorted(p.name for p in dst.iterdir()) == ["Info.json", "Sub"]
+        assert sorted(p.name for p in (dst / "Sub").iterdir()) == ["code.cs"]
+
+    def test_copies_of_read_only_files_are_writable(self, tmp_path):
+        src = tmp_path / "src"
+        src.mkdir()
+        f = src / "Mod Template.csproj"
+        f.write_text("data")
+        f.chmod(stat.S_IRUSR)
+        dst = tmp_path / "dst"
+        copy_template(str(src), str(dst), self.RENAMES)
+        assert (dst / "My Mod.csproj").stat().st_mode & stat.S_IWUSR
+
+    @NO_FOLDER_PERMISSIONS
+    def test_copies_of_read_only_folders_are_writable(self, tmp_path):
+        src = tmp_path / "src"
+        sub = src / "Mod Template"
+        sub.mkdir(parents=True)
+        (sub / "Main.cs").write_text("code")
+        sub.chmod(stat.S_IRUSR | stat.S_IXUSR)
+        try:
+            dst = tmp_path / "dst"
+            copy_template(str(src), str(dst), self.RENAMES)
+        finally:
+            sub.chmod(stat.S_IRWXU)
+        assert (dst / "My Mod").stat().st_mode & stat.S_IWUSR
 
 
 class TestCopyanything:
@@ -134,17 +195,12 @@ class TestCopyanything:
         dst_file = dst / "readonly.txt"
         assert dst_file.stat().st_mode & stat.S_IWUSR
 
-
-    def test_exclude_built_skips_assemblies(self, tmp_path):
+    def test_keeps_assemblies(self, tmp_path):
         src = tmp_path / "src"
         src.mkdir()
         (src / "Mod.dll").write_bytes(b"x")
-        (src / "Mod.pdb").write_bytes(b"x")
-        (src / "Info.json").write_text("{}")
-        copyanything(str(src), str(tmp_path / "plain"))
-        copyanything(str(src), str(tmp_path / "clean"), exclude_built=True)
-        assert (tmp_path / "plain" / "Mod.dll").exists()
-        assert sorted(p.name for p in (tmp_path / "clean").iterdir()) == ["Info.json"]
+        copyanything(str(src), str(tmp_path / "dst"))
+        assert (tmp_path / "dst" / "Mod.dll").exists()
 
 
 class TestCopyFile:
@@ -371,6 +427,58 @@ class TestResolveBuildPropsDefaults:
         props = resolve_build_props(str(project))
         assert props.props_files == []
         assert props.get("LibPath") == str(layout.parent / "BroforceMods" / "libs")
+
+    @pytest.mark.parametrize("source", ["global props", "local props", "environment"])
+    def test_the_repos_own_libs_win_over_a_set_libpath(self, layout, monkeypatch, source):
+        game_libs(layout)
+        if source == "global props":
+            write_props(layout.parent / "BroforceGlobal.props", "<PropertyGroup><LibPath>/g</LibPath></PropertyGroup>")
+        elif source == "local props":
+            write_props(layout / "LocalBroforcePath.props", "<PropertyGroup><LibPath>/l</LibPath></PropertyGroup>")
+        else:
+            monkeypatch.setenv("LibPath", "/e")
+        props = resolve_build_props(str(layout / "Scripts"))
+        assert props.get("LibPath") == str(layout / "libs")
+
+    def test_the_repos_own_libs_are_found_from_a_project_folder(self, layout):
+        game_libs(layout)
+        project = layout / "Proj" / "Proj"
+        project.mkdir(parents=True)
+        assert resolve_build_props(str(project)).get("LibPath") == str(layout / "libs")
+
+    def test_a_worktree_takes_its_own_libs_over_the_main_checkouts(self, layout):
+        game_libs(layout)
+        write_props(layout.parent / "BroforceGlobal.props",
+                    f"<PropertyGroup><LibPath>{layout / 'libs'}</LibPath></PropertyGroup>")
+        worktree = layout / ".worktrees" / "wt"
+        (worktree / "Scripts").mkdir(parents=True)
+        (worktree / "Scripts" / "BroforceModBuild.targets").write_text("<Project/>")
+        game_libs(worktree)
+        assert resolve_build_props(str(worktree / "Scripts")).get("LibPath") == str(worktree / "libs")
+
+    def test_a_worktree_without_libs_keeps_the_props_libpath(self, layout):
+        game_libs(layout)
+        write_props(layout / "LocalBroforcePath.props", "<PropertyGroup><LibPath>/l</LibPath></PropertyGroup>")
+        worktree = layout / ".worktrees" / "wt"
+        (worktree / "Scripts").mkdir(parents=True)
+        (worktree / "Scripts" / "BroforceModBuild.targets").write_text("<Project/>")
+        props = resolve_build_props(str(worktree / "Scripts"))
+        assert props.get("LibPath") == "/l"
+        assert props.get("_LibPathUserSet") == "true"
+
+    def test_own_libs_without_the_game_dll_keep_the_props_libpath(self, layout):
+        (layout / "libs").mkdir()
+        (layout / "libs" / "Other.dll").write_bytes(b"")
+        write_props(layout / "LocalBroforcePath.props", "<PropertyGroup><LibPath>/l</LibPath></PropertyGroup>")
+        props = resolve_build_props(str(layout / "Scripts"))
+        assert props.get("LibPath") == "/l"
+        assert props.get("_LibPathUserSet") == "true"
+
+    def test_own_libs_without_the_game_dll_keep_the_default(self, layout):
+        (layout / "libs").mkdir()
+        props = resolve_build_props(str(layout / "Scripts"))
+        assert props.get("LibPath") == str(layout.parent / "BroforceMods" / "libs")
+        assert props.get("_LibPathUserSet") is None
 
     def library_at(self, layout, tmp_path, *installed):
         """The resolved BroMakerLibPath and RocketLibPath with empty DLLs at the given paths under Mods."""

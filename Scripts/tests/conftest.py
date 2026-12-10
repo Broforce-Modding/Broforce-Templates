@@ -2,6 +2,7 @@
 import json
 import os
 import shlex
+import shutil
 import struct
 import subprocess
 import sys
@@ -42,6 +43,34 @@ def fake_platform(monkeypatch, windows: bool) -> None:
     """The platform bt's commands, and the command lines they print, take for Windows or not."""
     monkeypatch.setattr("broforce_tools.paths.is_windows", lambda: windows)
     monkeypatch.setattr("broforce_tools.cli.is_windows", lambda: windows)
+
+
+TEMPLATE_FOLDERS = ("Mod Template", "Bro Template", "Wardrobe Template", "JSON Bro Template", "ThunderstorePackage")
+
+
+def templates_checkout(path: Path, main: Path = None, template_folders: bool = False) -> Path:
+    """Make path a Broforce-Templates checkout as bt tells one from a bundle: a `.git` folder, or with main a linked
+    worktree's `.git` file pointing into main's, and `Mod Template/`, with template_folders the real template folders."""
+    path.mkdir(parents=True, exist_ok=True)
+    if main is None:
+        (path / ".git").mkdir(exist_ok=True)
+    else:
+        (path / ".git").write_text(f"gitdir: {main / '.git' / 'worktrees' / path.name}\n")
+    if template_folders:
+        real = Path(__file__).parent.parent.parent
+        for folder in TEMPLATE_FOLDERS:
+            shutil.copytree(real / folder, path / folder, ignore=shutil.ignore_patterns("bin", "obj"))
+    else:
+        (path / "Mod Template").mkdir(exist_ok=True)
+    return path
+
+
+def game_libs(repo: Path) -> Path:
+    """repo's own libs folder holding the game's Assembly-CSharp.dll, which a build there takes as LibPath."""
+    libs = repo / "libs"
+    libs.mkdir(parents=True, exist_ok=True)
+    (libs / "Assembly-CSharp.dll").write_bytes(b"")
+    return libs
 
 
 def png_bytes(width: int = 256, height: int = 256) -> bytes:

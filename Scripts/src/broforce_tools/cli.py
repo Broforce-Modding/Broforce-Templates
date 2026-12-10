@@ -18,7 +18,7 @@ import typer
 from . import __version__, doctor, output, prompts, r2modman, stamp, sync, umm_log
 from .colors import ARROW, CHECK, Colors, init_colors
 from .compat import do_compat_check
-from .paths import TemplatesDirNotFound
+from .paths import TemplatesDirNotFound, _checkout_parent
 from .config import (
     config_file_problem,
     get_config_file,
@@ -56,13 +56,13 @@ from .templates import (
     TemplateAnchorError,
     add_rocketlib_reference,
     copy_file,
-    copyanything,
+    copy_template,
     ensure_local_props_ignored,
     find_replace,
     missing_anchors,
     regenerate_guids,
-    rename_files,
     local_props_text,
+    own_libs_dir,
     resolve_build_props,
     sibling_libs_repo,
     write_default_gitignore,
@@ -342,22 +342,33 @@ def _makefile_uses_projects_list(repo_path: str) -> bool:
         return False
 
 
+def _shared_build_file_roots(template_dir: Optional[str], repos_parent: Optional[str]) -> list[tuple[str, bool]]:
+    """Where shared build files are taken from, in order, each with whether it is a Broforce-Templates checkout."""
+    running_checkout = template_dir is not None and _checkout_parent(Path(template_dir)) is not None
+    roots = [(template_dir, True)] if running_checkout else []
+    if repos_parent:
+        roots.append((os.path.join(repos_parent, 'Broforce-Templates'), True))
+    if template_dir and not running_checkout:
+        roots.append((template_dir, False))
+    return roots
+
+
 def _shared_build_file_source(canonical_rel: str, template_dir: Optional[str],
                               repos_parent: Optional[str]) -> Optional[str]:
-    checkout = os.path.join(repos_parent, 'Broforce-Templates') if repos_parent else None
-    for root in (checkout, template_dir):
-        if not root:
-            continue
+    for root, _ in _shared_build_file_roots(template_dir, repos_parent):
         path = os.path.join(root, *canonical_rel.split('/'))
         if os.path.isfile(path):
             return path
     return None
 
 
-def _newer_copy_hint(source: str, canonical_rel: str, repos_parent: Optional[str]) -> str:
+def _newer_copy_hint(source: str, canonical_rel: str, template_dir: Optional[str],
+                     repos_parent: Optional[str]) -> str:
     """What brings source up to a repo copy at a higher revision than source's."""
-    checkout = os.path.join(repos_parent, 'Broforce-Templates', *canonical_rel.split('/')) if repos_parent else None
-    return "update the Broforce-Templates checkout" if source == checkout else "reinstall bt"
+    for root, checkout in _shared_build_file_roots(template_dir, repos_parent):
+        if checkout and source == os.path.join(root, *canonical_rel.split('/')):
+            return f"update the Broforce-Templates checkout at {root}"
+    return "reinstall bt"
 
 
 def _shared_build_files(repo_path: str, template_dir: Optional[str],
@@ -429,7 +440,8 @@ def _local_props_text(repo_path: str, broforce_path: str, template_dir: str, rep
     with open(source, encoding='utf-8-sig') as f:
         example = f.read()
     try:
-        return local_props_text(example, broforce_path, sibling_libs_repo(repo_path))
+        libs_repo = None if own_libs_dir(repo_path) else sibling_libs_repo(repo_path)
+        return local_props_text(example, broforce_path, libs_repo)
     except TemplateAnchorError as e:
         print(f"{Colors.FAIL}Error: {source} has no {e.anchor} line to set, so {LOCAL_PROPS_NAME} "
               f"can't be written{Colors.ENDC}")
@@ -859,10 +871,8 @@ def do_create_project(
 
     try:
         os.makedirs(newReleaseFolder, exist_ok=True)
-        copyanything(templatePath, newRepoPath, exclude_built=True)
-
-        rename_files(newRepoPath, source_template_name, newName)
-        rename_files(newRepoPath, type_info["class_prefix"], newNameNoSpaces)
+        copy_template(templatePath, newRepoPath,
+                      [(source_template_name, newName), (type_info["class_prefix"], newNameNoSpaces)])
 
         fileTypes = type_info["file_patterns"]
 

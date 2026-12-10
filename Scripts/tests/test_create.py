@@ -400,7 +400,7 @@ class TestCreateDriftWarning:
         warnings = _warnings(result.output)
         assert len(warnings) == 1
         assert f"above {checkout / 'Scripts/LocalBroforcePath.example.props'} at revision" in warnings[0]
-        assert _fix_line("update the Broforce-Templates checkout") in result.output.splitlines()
+        assert _fix_line(f"update the Broforce-Templates checkout at {checkout}") in result.output.splitlines()
 
     def test_matching_copies_are_up_to_date(self, synced_repo):
         result = _create("-t", "mod", "-n", "TestMod")

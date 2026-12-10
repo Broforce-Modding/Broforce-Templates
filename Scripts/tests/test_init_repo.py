@@ -1,6 +1,7 @@
 """bt init-repo, and create seeding a repo new to the build system through the same path."""
 import json
 import os
+import shutil
 import subprocess
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -12,7 +13,7 @@ from typer.testing import CliRunner
 from broforce_tools import r2modman, sync
 from broforce_tools.cli import app
 from broforce_tools.templates import LICENSE_TEXT, resolve_build_props
-from conftest import run_bt, shell_quoted
+from conftest import game_libs, run_bt, shell_quoted, templates_checkout
 
 runner = CliRunner()
 
@@ -35,6 +36,17 @@ def env(tmp_path, monkeypatch, isolated_home, r2modman_config):
     monkeypatch.setenv("NO_COLOR", "1")
     return SimpleNamespace(tmp=tmp_path, repos=repos, config=config, home=isolated_home, repo=repos / "NewRepo",
                            r2modman_config=r2modman_config)
+
+
+@pytest.fixture
+def bundle(env, monkeypatch):
+    """bt's templates in a folder that is no checkout, as an installed bt's are, holding the real synced files."""
+    bundle = env.tmp / "bundle"
+    for f in sync.SYNCED_FILES:
+        (bundle / f.templates).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(TEMPLATES / f.templates, bundle / f.templates)
+    monkeypatch.setenv("BROFORCE_TEMPLATES_DIR", str(bundle))
+    return bundle
 
 
 def make_profile(config_home: Path) -> Path:
@@ -119,7 +131,7 @@ class TestFromTheExample:
         assert "<!-- <CloseBroforceOnBuild>true</CloseBroforceOnBuild> -->" in text
         assert props_value(env.repo, "BroforcePath") == (env.tmp / "game").as_posix()
 
-    def test_a_templates_checkout_under_repos_parent_is_the_example_source(self, env):
+    def test_a_templates_checkout_under_repos_parent_is_the_example_source_over_the_bundle(self, env, bundle):
         scripts = env.repos / "Broforce-Templates" / "Scripts"
         scripts.mkdir(parents=True)
         (scripts / "LocalBroforcePath.example.props").write_text(
@@ -134,7 +146,7 @@ class TestFromTheExample:
         assert props_value(env.repo, "BroforcePath") == (env.tmp / "game").as_posix()
         assert props_value(env.repo, "LibPath") == "$(MSBuildThisFileDirectory)../BroforceMods/libs"
 
-    def test_an_example_without_a_broforcepath_line_writes_nothing(self, env):
+    def test_an_example_without_a_broforcepath_line_writes_nothing(self, env, bundle):
         scripts = env.repos / "Broforce-Templates" / "Scripts"
         scripts.mkdir(parents=True)
         (scripts / "LocalBroforcePath.example.props").write_text("<Project><PropertyGroup/></Project>\n")
@@ -155,6 +167,25 @@ class TestLibPath:
             (env.repos / clone / "libs").mkdir(parents=True)
         result = init_repo(str(env.repo), "--game-path", str(env.tmp / "game"))
         assert props_value(env.repo, "LibPath") == f"$(MSBuildThisFileDirectory)../{expected}/libs"
+        assert BRO0003_FIX not in result.output
+
+    def test_a_repo_with_its_own_libs_gets_no_libpath_line(self, env):
+        (env.repos / "BroforceMods" / "libs").mkdir(parents=True)
+        game_libs(env.repo)
+        result = init_repo(str(env.repo), "--game-path", str(env.tmp / "game"))
+        assert result.exit_code == 0, result.output
+        assert props_value(env.repo, "LibPath") is None
+        assert resolve_build_props(str(env.repo / "Scripts")).get("LibPath") == str(env.repo / "libs")
+        assert "BRO0003" not in result.output
+
+    def test_a_repo_whose_libs_lack_the_game_dll_gets_the_clones_libpath(self, env):
+        (env.repos / "BroforceMods" / "libs").mkdir(parents=True)
+        (env.repo / "libs").mkdir(parents=True)
+        result = init_repo(str(env.repo), "--game-path", str(env.tmp / "game"))
+        assert result.exit_code == 0, result.output
+        assert props_value(env.repo, "LibPath") == "$(MSBuildThisFileDirectory)../BroforceMods/libs"
+        assert os.path.samefile(resolve_build_props(str(env.repo / "Scripts")).get("LibPath"),
+                                env.repos / "BroforceMods" / "libs")
         assert BRO0003_FIX not in result.output
 
     def test_a_clone_without_libs_does_not_count(self, env):
@@ -355,6 +386,30 @@ def license_source() -> bytes:
 def create_type(type_name: str, *args):
     return runner.invoke(app, ["create", "-t", type_name, "-n", "Fresh", "-a", "A", "-o", "TestRepo", "-y",
                                "--no-thunderstore", *args])
+
+
+class TestFromATemplatesCheckout:
+    @pytest.mark.parametrize("command", ["init-repo", "create"])
+    @pytest.mark.parametrize("running", ["main", "worktree"])
+    def test_seeds_the_running_checkouts_files(self, create_world, monkeypatch, command, running):
+        main = templates_checkout(create_world.repos / "Broforce-Templates", template_folders=True)
+        worktree = templates_checkout(main / ".worktrees" / "wt", main, template_folders=True)
+        for checkout in (main, worktree):
+            for f in sync.SYNCED_FILES:
+                (checkout / f.templates).parent.mkdir(parents=True, exist_ok=True)
+                marker = f"<!-- {checkout.name} copy -->\n</Project>".encode()
+                (checkout / f.templates).write_bytes((TEMPLATES / f.templates).read_bytes().replace(b"</Project>", marker)
+                                                     + f"\n# {checkout.name} copy\n".encode())
+        source = {"main": main, "worktree": worktree}[running]
+        monkeypatch.setenv("BROFORCE_TEMPLATES_DIR", str(source))
+        repo, game = create_world.repo, str(create_world.tmp / "game")
+
+        result = init_repo(str(repo), "--game-path", game) if command == "init-repo" else create("--game-path", game)
+
+        assert result.exit_code == 0, result.output
+        for f in sync.SYNCED_FILES:
+            assert (repo / f.consumer).read_bytes() == (source / f.templates).read_bytes(), f.consumer
+        assert f"<!-- {source.name} copy -->" in (repo / "LocalBroforcePath.props").read_text()
 
 
 class TestLicense:

@@ -6,8 +6,8 @@ import shutil
 import pytest
 
 from broforce_tools.sync import SYNCED_FILES
-from conftest import run_bt
-from sync_world import CONSUMER, SCRIPTS, World
+from conftest import run_bt, templates_checkout
+from sync_world import CONSUMER, SCRIPTS, SOURCE_REVISION, World, source_text
 
 TARGETS = "Scripts/BroforceModBuild.targets"
 
@@ -55,7 +55,8 @@ def test_a_newer_copy_is_left_naming_the_templates_checkout(world):
     result = world.run_bt()
 
     assert result.returncode == 0, result.all
-    assert has_line(result.all, rf"^\s+newer\s+{re.escape(TARGETS)} \(revision 7.*update the Broforce-Templates checkout\)$")
+    assert has_line(result.all, rf"^\s+newer\s+{re.escape(TARGETS)} \(revision 7.*update the Broforce-Templates checkout "
+                                rf"at {re.escape(str(world.templates))}\)$")
     assert world.snapshot() == before
 
 
@@ -71,6 +72,23 @@ def test_a_newer_copy_than_the_bundle_names_reinstalling_bt(tmp_path):
     assert has_line(result.all, rf"^\s+newer\s+{re.escape(TARGETS)} \(revision 6.*reinstall bt\)$")
     assert "Broforce-Templates checkout" not in result.all
     assert world.snapshot() == before
+
+
+@pytest.mark.parametrize("running", ["main", "worktree"])
+def test_run_from_a_templates_checkout_copies_its_files(world, running):
+    main = templates_checkout(world.templates)
+    worktree = templates_checkout(main / ".worktrees" / "wt", main)
+    for f in SYNCED_FILES:
+        path = worktree / f.templates
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(source_text(f"worktree {f.consumer}", SOURCE_REVISION + 1))
+    source = {"main": main, "worktree": worktree}[running]
+
+    result = world.run_bt(templates=source)
+
+    assert result.returncode == 0, result.all
+    for f in SYNCED_FILES:
+        assert (world.repo / f.consumer).read_bytes() == (source / f.templates).read_bytes(), f.consumer
 
 
 def test_a_same_revision_edited_copy_is_left_naming_overwrite(world):

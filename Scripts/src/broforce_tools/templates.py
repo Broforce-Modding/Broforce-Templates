@@ -101,6 +101,13 @@ def sibling_libs_repo(repo_path: str) -> Optional[str]:
     return next((name for name in SIBLING_LIBS_REPOS if os.path.isdir(os.path.join(parent, name, 'libs'))), None)
 
 
+def own_libs_dir(repo_path: str) -> Optional[str]:
+    """repo_path's own libs folder when it holds Assembly-CSharp.dll, which its build then takes as LibPath over any
+    props value; else None."""
+    path = os.path.join(os.path.abspath(repo_path), 'libs')
+    return path if os.path.isfile(os.path.join(path, 'Assembly-CSharp.dll')) else None
+
+
 _REVISION_LINE_RE = re.compile(r'^[ \t]*<!--\s*Revision:\s*\d+\s*-->[ \t]*\r?\n', re.MULTILINE)
 _BROFORCE_PATH_LINE_RE = re.compile(r'^([ \t]*)<BroforcePath>[^<]*</BroforcePath>', re.MULTILINE)
 _LIB_PATH_LINE_RE = re.compile(r'^([ \t]*)(?:<!--\s*)?<LibPath>[^<]*</LibPath>(?:\s*-->)?', re.MULTILINE)
@@ -224,14 +231,12 @@ IGNORED_COPY_SUFFIXES = ('.suo', '.user')
 BUILT_FILE_SUFFIXES = ('.dll', '.pdb')
 
 
-def copyanything(src: str, dst: str, exclude_built: bool = False) -> None:
-    """Copy directory tree, ignoring build output and IDE files, and with exclude_built compiled assemblies."""
-    suffixes = IGNORED_COPY_SUFFIXES + (BUILT_FILE_SUFFIXES if exclude_built else ())
-
+def copyanything(src: str, dst: str) -> None:
+    """Copy directory tree, ignoring build output and IDE files."""
     def ignore_patterns(path, names):
         ignored = []
         for name in names:
-            if name in IGNORED_COPY_NAMES or name.endswith(suffixes):
+            if name in IGNORED_COPY_NAMES or name.endswith(IGNORED_COPY_SUFFIXES):
                 ignored.append(name)
         return ignored
 
@@ -259,21 +264,29 @@ def find_replace(directory: str, find: str, replace: str, file_pattern: str) -> 
                 f.write(s)
 
 
-def rename_files(directory: str, find: str, replace: str) -> None:
-    """Rename files and directories matching pattern."""
-    for path, dirs, files in os.walk(os.path.abspath(directory)):
-        for filename in fnmatch.filter(files, find + '.*'):
-            filepath = os.path.join(path, filename)
-            os.rename(filepath, os.path.join(path, replace) + '.' + filename.partition('.')[2])
-        for dir in dirs:
-            filepath = os.path.join(path, dir)
-            if dir == find:
-                os.rename(filepath, os.path.join(path, replace))
-                rename_files(os.path.join(path, replace), find, replace)
-            else:
-                rename_files(filepath, find, replace)
-
-
+def copy_template(src: str, dst: str, renames: list[tuple[str, str]]) -> None:
+    """Copy src's tree to dst without build output, IDE files or compiled assemblies, applying renames in order to
+    each name below dst: a folder named find becomes replace, a file named find.<rest> becomes replace.<rest>."""
+    skipped_suffixes = IGNORED_COPY_SUFFIXES + BUILT_FILE_SUFFIXES
+    targets = {src: dst}
+    for path, dirs, files in os.walk(src):
+        target = targets[path]
+        os.makedirs(target, exist_ok=True)
+        dirs[:] = [d for d in dirs if d not in IGNORED_COPY_NAMES and not d.endswith(skipped_suffixes)]
+        for name in dirs:
+            new = name
+            for find, replace in renames:
+                if new == find:
+                    new = replace
+            targets[os.path.join(path, name)] = os.path.join(target, new)
+        for name in files:
+            if name in IGNORED_COPY_NAMES or name.endswith(skipped_suffixes):
+                continue
+            new = name
+            for find, replace in renames:
+                if fnmatch.fnmatch(new, find + '.*'):
+                    new = replace + '.' + new.partition('.')[2]
+            copy_file(os.path.join(path, name), os.path.join(target, new))
 
 
 GLOBAL_PROPS_NAME = 'BroforceGlobal.props'
@@ -496,7 +509,8 @@ def resolve_build_props(start_dir: str) -> BuildProps:
 
     BroforceGlobal.props and LocalBroforcePath.props are each the nearest at or above start_dir, read
     in that order, then the targets' defaults fill BroforcePath, LibPath, BroMakerLibPath and RocketLibPath. A LibPath
-    equal to the environment's LIBPATH takes the default, as in the targets.
+    equal to the environment's LIBPATH takes the default, as in the targets, and the libs folder beside the targets'
+    Scripts folder, when there is one, replaces any other LibPath.
     """
     global_props = _find_above(start_dir, GLOBAL_PROPS_NAME)
     local_props = _find_above(start_dir, LOCAL_PROPS_NAME)
@@ -532,6 +546,10 @@ def resolve_build_props(start_dir: str) -> BuildProps:
             else props.expand('$(HOME)/.steam/steam/steamapps/common/Broforce'))
     if props.lookup('LibPath', ''):
         props.set(LIBPATH_USER_SET, 'true')
+    targets = _find_above(start_dir, TARGETS_REL)
+    own_libs = own_libs_dir(os.path.dirname(os.path.dirname(targets))) if targets else None
+    if own_libs:
+        props.set('LibPath', own_libs)
     default('LibPath', lambda: os.path.join(repos_root, 'BroforceMods', 'libs'))
     broforce_path = props.lookup('BroforcePath', '')
     mods = os.path.join(broforce_path, 'Mods')

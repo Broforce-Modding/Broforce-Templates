@@ -118,9 +118,10 @@ class World:
         result.all = result.stdout + result.stderr
         return result
 
-    def run_bt(self, *args, cwd: Optional[Path] = None) -> subprocess.CompletedProcess:
+    def run_bt(self, *args, cwd: Optional[Path] = None, templates: Optional[Path] = None) -> subprocess.CompletedProcess:
+        """bt update-build-files run with its templates in templates, else the bundle."""
         env = dict(self.env, BROFORCE_CONFIG_DIR=str(self.config), BROFORCE_REPOS_PARENT=str(self.root),
-                   BROFORCE_TEMPLATES_DIR=str(self.bundle), NO_COLOR="1")
+                   BROFORCE_TEMPLATES_DIR=str(templates or self.bundle), NO_COLOR="1")
         result = run_bt(["update-build-files", *args], cwd or self.repo, env=env)
         result.all = result.stdout
         return result

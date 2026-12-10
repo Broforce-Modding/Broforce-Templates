@@ -27,7 +27,7 @@ from .assembly import assembly_references
 from .colors import Colors, CHECK, WARNING_ICON, ARROW
 from .config import (get_cache_file, get_config_file, get_defaults, get_nix_config_file, get_release_dir,
                      nix_managed_option)
-from .paths import TemplatesDirNotFound, ensure_dir, get_cache_dir, get_templates_dir, is_windows, shell_quote
+from .paths import TemplatesDirNotFound, ensure_dir, get_cache_dir, get_templates_dir, is_windows, is_wsl, shell_quote
 from .project import CHANGELOG_NAMES, Project, detect_project_type, find_mod_metadata_dir
 from .project_types import PROJECT_TYPES, README_ANCHORS
 from .templates import copy_file, copyanything, missing_anchors
@@ -261,8 +261,18 @@ def download_package(download_url: str, dest: str) -> None:
     try:
         _extract_package(_get(download_url, timeout=DOWNLOAD_TIMEOUT), partial)
         os.chmod(partial, umask_mode(0o777))
+        retry_seconds, retry_interval = 1, 0.01
+        deadline = time.monotonic() + retry_seconds
         try:
-            os.rename(partial, dest)
+            while True:
+                try:
+                    os.rename(partial, dest)
+                    break
+                except PermissionError:
+                    # Windows refuses to rename a folder while Defender's on-close scan holds a file just written into it open
+                    if not (is_windows() or is_wsl()) or time.monotonic() + retry_interval > deadline:
+                        raise
+                    time.sleep(retry_interval)
         except OSError:
             if not os.path.isdir(dest):
                 raise

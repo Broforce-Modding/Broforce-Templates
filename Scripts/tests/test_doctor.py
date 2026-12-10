@@ -11,8 +11,8 @@ import pytest
 from broforce_tools import cli
 from broforce_tools.colors import ARROW
 from broforce_tools.project import repo_name_of
-from broforce_tools.sync import SYNCED_FILES
-from conftest import WINDOWS, shell_quoted
+from broforce_tools.sync import SYNCED_FILES, read_revision
+from conftest import WINDOWS, shell_quoted, templates_checkout
 
 TARGETS = "Scripts/BroforceModBuild.targets"
 BUNDLE_REVISION = 5
@@ -792,7 +792,31 @@ class TestOneSource:
 
         assert code == 1
         assert failing(document) == [TARGETS]
-        assert checks[TARGETS]["fix"] == "update the Broforce-Templates checkout"
+        assert checks[TARGETS]["fix"] == f"update the Broforce-Templates checkout at {checkout}"
+
+    @pytest.mark.parametrize("running", ["main", "worktree"])
+    def test_run_from_a_templates_checkout_compares_against_its_files(self, world, monkeypatch, capfd, running):
+        main = templates_checkout(world.root / "Broforce-Templates")
+        checkouts = {"main": main, "worktree": templates_checkout(main / ".worktrees" / "wt", main)}
+        for offset, (name, checkout) in enumerate(checkouts.items(), 1):
+            for f in SYNCED_FILES:
+                path = checkout / f.templates
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(revision_text(BUNDLE_REVISION + offset, f"{name} {f.consumer}"))
+        source = checkouts[running]
+        monkeypatch.setenv("BROFORCE_TEMPLATES_DIR", str(source))
+        world.write_build_file(TARGETS, revision_text(BUNDLE_REVISION + 3, "newer"))
+
+        code, document, checks = checks_of(monkeypatch, capfd)
+
+        assert code == 1
+        assert failing(document) == [f.consumer for f in SYNCED_FILES]
+        for f in SYNCED_FILES[1:]:
+            assert checks[f.consumer]["message"] == (f"revision {BUNDLE_REVISION}, behind {source / f.templates} at "
+                                                     f"revision {read_revision(source / f.templates)}")
+        assert checks[TARGETS]["message"].endswith(f"above {source / TARGETS} at revision "
+                                                   f"{read_revision(source / TARGETS)}")
+        assert checks[TARGETS]["fix"] == f"update the Broforce-Templates checkout at {source}"
 
 
 @NO_WSL_ON_WINDOWS

@@ -281,6 +281,89 @@ class TestDownloadPackage:
         assert siblings(dest) == ["1.0.0"]
 
 
+class FakeClock:
+    """time's monotonic and sleep, with sleep advancing the clock instead of waiting."""
+
+    def __init__(self):
+        self.now = 0.0
+        self.sleeps = []
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.sleeps.append(seconds)
+        self.now += seconds
+
+
+class TestDownloadPackageRetry:
+    @pytest.fixture
+    def clock(self, monkeypatch):
+        clock = FakeClock()
+        monkeypatch.setattr(thunderstore, "time", clock)
+        return clock
+
+    @staticmethod
+    def refusing_rename(monkeypatch, refusals):
+        """os.rename raising PermissionError refusals times, then renaming; returns the errors it raised."""
+        real = os.rename
+        raised = []
+
+        def rename(src, dst):
+            if len(raised) < refusals:
+                raised.append(PermissionError(13, "Access is denied", str(src)))
+                raise raised[-1]
+            real(src, dst)
+
+        monkeypatch.setattr(os, "rename", rename)
+        return raised
+
+    @staticmethod
+    def platform(monkeypatch, tmp_path, name):
+        monkeypatch.setattr(thunderstore, "is_windows", lambda: name == "windows")
+        proc_version = tmp_path / "proc_version"
+        proc_version.write_text("Linux version 6.6.87.2-microsoft-standard-WSL2\n" if name == "wsl"
+                                else "Linux version 6.18.59 (nixbld@localhost)\n")
+        monkeypatch.setattr("broforce_tools.paths.PROC_VERSION", str(proc_version))
+
+    def download(self, monkeypatch, tmp_path):
+        serve(monkeypatch, zip_bytes({"Mod.dll": b"dll"}))
+        dest = str(tmp_path / "A-Mod" / "1.0.0")
+        download_package("https://example.test/mod", dest)
+        return dest
+
+    @pytest.mark.parametrize("name", ["windows", "wsl"])
+    def test_a_refused_rename_is_retried_until_it_succeeds(self, name, clock, monkeypatch, tmp_path):
+        self.platform(monkeypatch, tmp_path, name)
+        raised = self.refusing_rename(monkeypatch, 3)
+        dest = self.download(monkeypatch, tmp_path)
+        assert len(raised) == 3
+        assert clock.sleeps == [0.01] * 3
+        with open(os.path.join(dest, "Mod.dll"), "rb") as f:
+            assert f.read() == b"dll"
+        assert siblings(dest) == ["1.0.0"]
+
+    @pytest.mark.parametrize("name", ["windows", "wsl"])
+    def test_a_rename_refused_past_the_bound_raises_the_last_error(self, name, clock, monkeypatch, tmp_path):
+        self.platform(monkeypatch, tmp_path, name)
+        raised = self.refusing_rename(monkeypatch, 10_000)
+        with pytest.raises(PackageDownloadFailed) as error:
+            self.download(monkeypatch, tmp_path)
+        assert error.value.__cause__ is raised[-1]
+        assert len(raised) > 1
+        assert clock.now <= 1 < clock.now + 0.01
+        assert siblings(str(tmp_path / "A-Mod" / "1.0.0")) == []
+
+    def test_elsewhere_a_refused_rename_raises_at_once(self, clock, monkeypatch, tmp_path):
+        self.platform(monkeypatch, tmp_path, "linux")
+        raised = self.refusing_rename(monkeypatch, 1)
+        with pytest.raises(PackageDownloadFailed) as error:
+            self.download(monkeypatch, tmp_path)
+        assert error.value.__cause__ is raised[0]
+        assert len(raised) == 1 and clock.sleeps == []
+        assert siblings(str(tmp_path / "A-Mod" / "1.0.0")) == []
+
+
 class TestDownloadCorpus:
     def serve_packages(self, monkeypatch, *names):
         serve_by_url(monkeypatch, {f"https://example.test/{name}": zip_bytes({"Mod.dll": name.encode()}) for name in names})

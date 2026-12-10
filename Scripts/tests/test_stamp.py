@@ -390,16 +390,26 @@ class TestRemap:
         assert result.stdout == ""
         assert path.stat().st_mtime_ns == mtime
 
-    def test_the_rewrite_keeps_the_stamps_times(self, folded, tmp_path):
+    def test_the_rewrite_keeps_the_stamps_mtime(self, folded, tmp_path):
         repo, original, copy, stored = folded
         path = write_stamp(tmp_path / "UMM" / "Mods" / "M" / ".build-stamp.json",
                            stamp_text(commit=original, **stored))
         os.utime(path, ns=(1_600_000_000_123_456_789, 1_700_000_000_987_654_321))
         before = path.stat()
         assert remap(path).exit_code == 0
-        times = path.stat()
-        assert (times.st_atime_ns, times.st_mtime_ns) == (before.st_atime_ns, before.st_mtime_ns)
+        assert path.stat().st_mtime_ns == before.st_mtime_ns
         assert copy in path.read_text()
+
+    @pytest.mark.skipif(sys.platform == "win32",
+                        reason="Windows' real-time scan reads the rewritten file after bt restores its access time")
+    def test_the_rewrite_keeps_the_stamps_access_time(self, folded, tmp_path):
+        repo, original, copy, stored = folded
+        path = write_stamp(tmp_path / "UMM" / "Mods" / "M" / ".build-stamp.json",
+                           stamp_text(commit=original, **stored))
+        os.utime(path, ns=(1_600_000_000_123_456_789, 1_700_000_000_987_654_321))
+        before = path.stat()
+        assert remap(path).exit_code == 0
+        assert path.stat().st_atime_ns == before.st_atime_ns
 
     def test_stamps_naming_no_commit_are_skipped_silently(self, repos, tmp_path):
         folder = tmp_path / "UMM" / "Mods" / "M"

@@ -33,8 +33,9 @@ class Check:
 
 # Given the canonical path of a shared build file, the bt templates folder and repos_parent: the file's source.
 SharedSource = Callable[[str, Optional[str], Optional[str]], Optional[str]]
-# Given a source, its canonical path and repos_parent: what brings the source up to a higher-revision repo copy.
-NewerHint = Callable[[str, str, Optional[str]], str]
+# Given a source, its canonical path, the bt templates folder and repos_parent: what brings the source up to a
+# higher-revision repo copy.
+NewerHint = Callable[[str, str, Optional[str], Optional[str]], str]
 
 
 def _config_check() -> tuple[Check, Optional[str]]:
@@ -325,7 +326,7 @@ def shared_build_files(repo_path: str, template_dir: Optional[str], repos_parent
             continue
         status, source_revision, target_revision = sync.compare(source, target)
         files.append(SharedBuildFile(synced, target, present, source, status, source_revision, target_revision,
-                                     newer_hint(source, synced.templates, repos_parent)))
+                                     newer_hint(source, synced.templates, template_dir, repos_parent)))
     return files
 
 
